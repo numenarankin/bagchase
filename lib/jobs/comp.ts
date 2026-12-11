@@ -407,3 +407,45 @@ export function formatRelativeTime(iso: string | null | undefined): string {
   const months = Math.floor(days / 30);
   return `${months}mo ago`;
 }
+
+/**
+ * Formats an original job posting ISO timestamp into a clean human date (e.g. "Dec 6, 2026").
+ */
+export function formatPostedDate(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return null;
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(new Date(ts));
+}
+
+/**
+ * Formats how long a job posting has been open since its original publish timestamp
+ * (e.g., "Open <1d", "Open 3d", "Open 2w", "Open 45d").
+ */
+export function formatOpenDuration(iso: string | null | undefined): {
+  label: string | null;
+  daysOpen: number | null;
+} {
+  if (!iso) return { label: null, daysOpen: null };
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return { label: null, daysOpen: null };
+
+  const diffMs = Math.max(0, Date.now() - ts);
+  const hours = Math.floor(diffMs / 3_600_000);
+  const days = Math.floor(hours / 24);
+  if (hours < 24) {
+    return {
+      label: hours <= 1 ? "Open <1h" : `Open ${hours}h`,
+      daysOpen: 0,
+    };
+  }
+  if (days === 1) return { label: "Open 1 day", daysOpen: 1 };
+  if (days < 60) return { label: `Open ${days} days`, daysOpen: days };
+  const months = Math.floor(days / 30);
+  return { label: `Open ${months}mo+`, daysOpen: days };
+}

@@ -4,7 +4,11 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { normalizeAffiliations, normalizeDreamJobRubric } from "@/lib/config/data";
 import type { ProfileAffiliations } from "@/lib/config/types";
 import { isSupabaseConfigured } from "@/lib/env";
-import { formatRelativeTime } from "@/lib/jobs/comp";
+import {
+  formatOpenDuration,
+  formatPostedDate,
+  formatRelativeTime,
+} from "@/lib/jobs/comp";
 import {
   DEFAULT_JOBS_SEARCH_CONFIG,
   INITIAL_AGENT_MEMORY,
@@ -58,6 +62,12 @@ export function mapDbRowToDiscoveredJob(
       : typeof row.created_at === "string"
         ? row.created_at
         : new Date().toISOString();
+  const postedAt =
+    typeof row.exa_published_date === "string" && row.exa_published_date.trim()
+      ? row.exa_published_date.trim()
+      : null;
+  const postedDateLabel = formatPostedDate(postedAt);
+  const openDuration = formatOpenDuration(postedAt);
 
   const fitScore = clampScore(row.fit_score);
   const conversionScore = clampScore(row.conversion_score);
@@ -138,6 +148,10 @@ export function mapDbRowToDiscoveredJob(
     skills: toStringArray(row.skills),
     discoveredAt,
     discoveredAgo: formatRelativeTime(discoveredAt),
+    postedAt,
+    postedDateLabel,
+    openDurationLabel: openDuration.label,
+    daysOpen: openDuration.daysOpen,
   };
 }
 

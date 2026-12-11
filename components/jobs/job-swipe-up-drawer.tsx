@@ -630,6 +630,12 @@ export function JobSwipeUpDrawer({
                       Priority {job.priorityScore} (F {job.fitScore} · C{" "}
                       {job.conversionScore})
                     </span>
+                    <span className="opacity-40">·</span>
+                    <span className="font-mono text-foreground/85 tabular-nums">
+                      {job.postedDateLabel
+                        ? `Posted ${job.postedDateLabel}${job.openDurationLabel ? ` (${job.openDurationLabel})` : ""}`
+                        : `Found ${job.discoveredAgo} (post date unlisted)`}
+                    </span>
                     {job.sourceKind === "buying_trigger" && (
                       <span className="inline-flex items-center gap-1 rounded-sm border border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-600 dark:text-violet-400">
                         <Sparkles className="size-2.5" />

@@ -451,7 +451,9 @@ export function JobsWorkspace({
       if (sortMode === "fit") return b.fitScore - a.fitScore;
       if (sortMode === "conversion") return b.conversionScore - a.conversionScore;
       if (sortMode === "newest") {
-        return Date.parse(b.discoveredAt) - Date.parse(a.discoveredAt);
+        const bTs = Date.parse(b.postedAt ?? b.discoveredAt) || 0;
+        const aTs = Date.parse(a.postedAt ?? a.discoveredAt) || 0;
+        return bTs - aTs;
       }
       if (sortMode === "comp") {
         return (
@@ -2155,16 +2157,17 @@ export function JobsWorkspace({
             )}
           </div>
         ) : (
-          <table className="w-full min-w-[780px] border-collapse text-left">
+          <table className="w-full min-w-[860px] border-collapse text-left">
             <thead className="sticky top-0 z-10 border-b border-border/70 bg-background/95 backdrop-blur-xs">
               <tr className="font-mono text-[10.5px] font-medium tracking-wider text-muted-foreground uppercase">
-                <th className="w-[39%] py-2.5 pr-3 pl-4 md:pl-6">
+                <th className="w-[34%] py-2.5 pr-3 pl-4 md:pl-6">
                   Role &amp; Company
                 </th>
-                <th className="w-[13%] px-3 py-2.5">Comp</th>
-                <th className="w-[22%] px-3 py-2.5">EA Gates</th>
-                <th className="w-[13%] px-3 py-2.5">Fit &amp; Conv</th>
-                <th className="w-[13%] py-2.5 pr-4 pl-3 text-right md:pr-6">
+                <th className="w-[12%] px-3 py-2.5">Comp</th>
+                <th className="w-[13%] px-3 py-2.5">Posted</th>
+                <th className="w-[18%] px-3 py-2.5">EA Gates</th>
+                <th className="w-[12%] px-3 py-2.5">Fit &amp; Conv</th>
+                <th className="w-[11%] py-2.5 pr-4 pl-3 text-right md:pr-6">
                   Actions
                 </th>
               </tr>
@@ -2263,7 +2266,39 @@ export function JobsWorkspace({
                       </span>
                     </td>
 
-                    {/* Column 3: EA Gates (max 2-3 crisp pills) */}
+                    {/* Column 3: Posted date & how long open */}
+                    <td className="px-3 py-3 whitespace-nowrap">
+                      {job.postedDateLabel ? (
+                        <div className="flex flex-col">
+                          <span
+                            className={cn(
+                              "font-mono text-xs font-medium tabular-nums",
+                              typeof job.daysOpen === "number" && job.daysOpen <= 3
+                                ? "text-emerald-600 dark:text-emerald-400"
+                                : typeof job.daysOpen === "number" && job.daysOpen > 21
+                                  ? "text-amber-600 dark:text-amber-400"
+                                  : "text-foreground"
+                            )}
+                          >
+                            {job.openDurationLabel ?? "Open"}
+                          </span>
+                          <span className="font-mono text-[10.5px] text-muted-foreground/75 tabular-nums">
+                            {job.postedDateLabel}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="flex flex-col">
+                          <span className="font-mono text-xs text-muted-foreground/70">
+                            Date unlisted
+                          </span>
+                          <span className="font-mono text-[10.5px] text-muted-foreground/60">
+                            Found {job.discoveredAgo}
+                          </span>
+                        </div>
+                      )}
+                    </td>
+
+                    {/* Column 4: EA Gates (max 2-3 crisp pills) */}
                     <td className="px-3 py-3">
                       <div className="flex flex-wrap items-center gap-1">
                         <RemoteVerificationPill
@@ -2313,10 +2348,6 @@ export function JobsWorkspace({
                       onClick={(e) => e.stopPropagation()}
                     >
                       <div className="inline-flex items-center justify-end gap-1">
-                        <span className="mr-1 hidden font-mono text-[11px] text-muted-foreground/65 xl:inline">
-                          {job.discoveredAgo}
-                        </span>
-
                         {/* Open in Outbound Queue */}
                         <Tooltip>
                           <TooltipTrigger

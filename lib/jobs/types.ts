@@ -142,6 +142,10 @@ export interface DiscoveredJob {
   skills: string[];
   discoveredAt: string;
   discoveredAgo: string;
+  postedAt?: string | null;
+  postedDateLabel?: string | null;
+  openDurationLabel?: string | null;
+  daysOpen?: number | null;
 }
 
 export interface DiscoveryRunSummary {
