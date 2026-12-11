@@ -131,6 +131,7 @@ export async function searchJSearchJobs(params: {
   fullTimeOnly?: boolean;
   datePosted?: "all" | "today" | "3days" | "week" | "month";
   maxQueries?: number;
+  numPages?: number;
   hydrateAtsLinks?: boolean;
 }): Promise<JSearchDiscoveryResult> {
   if (!isJSearchConfigured()) {
@@ -149,7 +150,8 @@ export async function searchJSearchJobs(params: {
   const queries = params.queries
     .map((q) => q.trim())
     .filter(Boolean)
-    .slice(0, params.maxQueries ?? 2);
+    .slice(0, params.maxQueries ?? 5);
+  const numPages = Math.max(1, Math.min(10, Math.round(params.numPages ?? 5)));
 
   if (queries.length === 0) {
     return {
@@ -186,58 +188,66 @@ export async function searchJSearchJobs(params: {
 
   const jobs: RawCandidateJob[] = [];
   const queriesExecuted: string[] = [];
+  let spendCapHit = false;
+  let spendCapReason: string | undefined;
 
-  for (const query of queries) {
-    // MANDATORY spend circuit breaker BEFORE every single JSearch HTTP request
-    const spendCheck = await checkAndRecordJSearchSpend({
-      userId: params.userId ?? null,
-      endpoint: "/search",
-      requestUnits: 1,
-      metadata: {
-        query,
-        variant: endpoint.variant,
-        datePosted: params.datePosted ?? "week",
-      },
-    });
+  const queryResults = await Promise.allSettled(
+    queries.map(async (query) => {
+      // MANDATORY spend circuit breaker BEFORE every single JSearch HTTP request
+      const spendCheck = await checkAndRecordJSearchSpend({
+        userId: params.userId ?? null,
+        endpoint: "/search",
+        requestUnits: numPages,
+        metadata: {
+          query,
+          variant: endpoint.variant,
+          datePosted: params.datePosted ?? "month",
+          numPages,
+        },
+      });
 
-    if (!spendCheck.allowed) {
-      return {
-        jobs,
-        providerVariant: endpoint.variant,
-        spendCapHit: true,
-        skipped: jobs.length === 0,
-        reason: spendCheck.reason ?? "JSearch weekly spend limit reached.",
-        queriesExecuted,
-      };
-    }
+      if (!spendCheck.allowed) {
+        return {
+          query,
+          spendCapHit: true,
+          reason: spendCheck.reason ?? "JSearch weekly spend limit reached.",
+          executed: false,
+          jobs: [] as RawCandidateJob[],
+        };
+      }
 
-    const url = new URL(endpoint.baseUrl);
-    url.searchParams.set("query", query);
-    url.searchParams.set("page", "1");
-    url.searchParams.set("num_pages", "1");
-    url.searchParams.set("date_posted", params.datePosted ?? "week");
-    if (params.remoteOnly !== false) {
-      url.searchParams.set("remote_jobs_only", "true");
-    }
-    if (strictFullTime) {
-      url.searchParams.set("employment_types", "FULLTIME");
-    }
+      const url = new URL(endpoint.baseUrl);
+      url.searchParams.set("query", query);
+      url.searchParams.set("page", "1");
+      url.searchParams.set("num_pages", String(numPages));
+      url.searchParams.set("date_posted", params.datePosted ?? "month");
+      if (params.remoteOnly !== false) {
+        url.searchParams.set("remote_jobs_only", "true");
+      }
+      if (strictFullTime) {
+        url.searchParams.set("employment_types", "FULLTIME");
+      }
 
-    try {
       const response = await fetch(url.toString(), {
         method: "GET",
         headers: endpoint.headers,
         signal: AbortSignal.timeout(15_000),
       });
 
-      queriesExecuted.push(query);
-
       if (!response.ok) {
-        continue;
+        return {
+          query,
+          spendCapHit: false,
+          reason: undefined,
+          executed: true,
+          jobs: [] as RawCandidateJob[],
+        };
       }
 
       const payload = (await response.json()) as { data?: JSearchRawJob[] };
       const items = Array.isArray(payload.data) ? payload.data : [];
+      const queryJobs: RawCandidateJob[] = [];
+      const shouldHydrate = params.hydrateAtsLinks === true && items.length <= 15;
 
       for (const item of items) {
         const title = item.job_title?.trim();
@@ -245,8 +255,8 @@ export async function searchJSearchJobs(params: {
         const applyLink = item.job_apply_link?.trim();
         if (!title || !company || !applyLink) continue;
 
-        // If external link points directly to Greenhouse/Ashby/Lever, try hydrating exact ATS JSON
-        if (params.hydrateAtsLinks !== false) {
+        // Only hydrate individual ATS JSON links when explicitly requested on small batches
+        if (shouldHydrate) {
           const atsParsed = parseAtsBoardUrl(applyLink);
           if (
             atsParsed &&
@@ -257,7 +267,7 @@ export async function searchJSearchJobs(params: {
           ) {
             const hydrated = await hydrateSingleAtsJobUrl(applyLink);
             if (hydrated) {
-              jobs.push({
+              queryJobs.push({
                 ...hydrated,
                 company: hydrated.company || company,
                 companyDomain: extractDomainFromWebsite(item.employer_website, company),
@@ -292,7 +302,7 @@ export async function searchJSearchJobs(params: {
           ? "LinkedIn"
           : publisher || "LinkedIn";
 
-        jobs.push({
+        queryJobs.push({
           canonicalUrl: canonicalizeJobUrl(applyLink),
           applyUrl: applyLink,
           externalJobId: item.job_id ?? null,
@@ -312,9 +322,41 @@ export async function searchJSearchJobs(params: {
           publishedAt: item.job_posted_at_datetime_utc ?? null,
         });
       }
-    } catch {
-      // Isolate individual query network errors
+
+      return {
+        query,
+        spendCapHit: false,
+        reason: undefined,
+        executed: true,
+        jobs: queryJobs,
+      };
+    })
+  );
+
+  for (const res of queryResults) {
+    if (res.status !== "fulfilled") continue;
+    const val = res.value;
+    if (val.spendCapHit) {
+      spendCapHit = true;
+      spendCapReason = val.reason;
     }
+    if (val.executed) {
+      queriesExecuted.push(val.query);
+    }
+    if (val.jobs.length > 0) {
+      jobs.push(...val.jobs);
+    }
+  }
+
+  if (spendCapHit) {
+    return {
+      jobs,
+      providerVariant: endpoint.variant,
+      spendCapHit: true,
+      skipped: jobs.length === 0,
+      reason: spendCapReason ?? "JSearch weekly spend limit reached.",
+      queriesExecuted,
+    };
   }
 
   return {

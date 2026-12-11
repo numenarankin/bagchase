@@ -7,16 +7,32 @@ import { loadGoalsWorkspaceData } from "@/lib/goals/queries";
 
 export const metadata: Metadata = { title: "Goals" };
 
-async function GoalsLoader() {
-  await connection();
-  const initialData = await loadGoalsWorkspaceData();
-  return <GoalsWorkspace initialData={initialData} />;
+interface GoalsPageProps {
+  searchParams: Promise<{ action?: string }>;
 }
 
-export default function GoalsPage() {
+async function GoalsLoader({
+  searchParams,
+}: {
+  searchParams: Promise<{ action?: string }>;
+}) {
+  await connection();
+  const [params, initialData] = await Promise.all([
+    searchParams,
+    loadGoalsWorkspaceData(),
+  ]);
+  return (
+    <GoalsWorkspace
+      initialData={initialData}
+      initialOpenAdd={params.action === "add"}
+    />
+  );
+}
+
+export default function GoalsPage({ searchParams }: GoalsPageProps) {
   return (
     <Suspense fallback={<GoalsSkeleton />}>
-      <GoalsLoader />
+      <GoalsLoader searchParams={searchParams} />
     </Suspense>
   );
 }

@@ -55,7 +55,6 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import {
-  CompPill,
   ConnectionTierPill,
   DualScoreBadge,
   EmployerKindPill,
@@ -67,7 +66,11 @@ import {
   type FeedbackSubmitPayload,
   type FeedbackSubmitResult,
 } from "@/components/jobs/job-swipe-up-drawer";
-import { formatRelativeTime, formatUsdK } from "@/lib/jobs/comp";
+import {
+  formatRelativeTime,
+  formatUsdK,
+  formatUsdRange,
+} from "@/lib/jobs/comp";
 import type {
   AgentFeedbackEntry,
   ConnectionTier,
@@ -82,7 +85,18 @@ import type {
 
 const COMP_MIN_USD = 50_000;
 const COMP_STEP_USD = 5_000;
-const THRESHOLD_OPTIONS = [60, 70, 75, 80, 85, 90] as const;
+const THRESHOLD_OPTIONS = [0, 50, 60, 70, 75, 80, 85, 90] as const;
+
+function normalizeExternalUrlInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
+
+function pickThresholdForFitScore(fitScore: number): number {
+  const candidates = THRESHOLD_OPTIONS.filter((opt) => opt <= fitScore);
+  return candidates.length > 0 ? candidates[candidates.length - 1] : 0;
+}
 
 const REMOTE_VERIFICATION_OPTIONS: Array<{
   value: RemoteVerification;
@@ -115,6 +129,7 @@ const SORT_OPTIONS: Array<{ value: JobSortMode; label: string }> = [
 interface PipelineToastState {
   id: number;
   message: string;
+  tone?: "default" | "error";
   href?: string;
   linkLabel?: string;
 }
@@ -184,7 +199,11 @@ export function JobsWorkspace({
     paramJobId
   );
 
-  // Filters
+  const configuredMatchThreshold =
+    initialData.searchConfig.matchScoreThreshold || 75;
+
+  // Filters — default to showing ALL inbox roles sorted by priority so freshly
+  // discovered matches are never hidden behind a strict 75+ score cutoff.
   const [search, setSearch] = useState("");
   const [remoteFilters, setRemoteFilters] = useState<RemoteVerification[]>([]);
   const [connectionFilters, setConnectionFilters] = useState<ConnectionTier[]>(
@@ -198,14 +217,13 @@ export function JobsWorkspace({
   const [compRangeUsd, setCompRangeUsd] = useState<[number, number] | null>(
     null
   );
-  const [scoreThreshold, setScoreThreshold] = useState<number>(
-    initialData.searchConfig.matchScoreThreshold || 75
-  );
+  const [scoreThreshold, setScoreThreshold] = useState<number>(0);
   const [sortMode, setSortMode] = useState<JobSortMode>("priority");
 
-  // Scan state
+  // Scan & action state
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [promotingJobId, setPromotingJobId] = useState<string | null>(null);
 
   // Memory inline edit state
   const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
@@ -265,15 +283,19 @@ export function JobsWorkspace({
   const toastSeqRef = useRef(1);
 
   const showToast = useCallback(
-    (message: string, link?: { href: string; label: string }) => {
+    (
+      message: string,
+      opts?: { href?: string; label?: string; tone?: "default" | "error" }
+    ) => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
       setToast({
         id: toastSeqRef.current++,
         message,
-        href: link?.href,
-        linkLabel: link?.label,
+        tone: opts?.tone ?? "default",
+        href: opts?.href,
+        linkLabel: opts?.label,
       });
       toastTimerRef.current = window.setTimeout(() => {
         setToast(null);
@@ -343,6 +365,8 @@ export function JobsWorkspace({
   const eaGatesActiveCount =
     (directHireOnly ? 1 : 0) + (w2Only ? 1 : 0) + (healthcareOnly ? 1 : 0);
 
+  const highMatchOnly = scoreThreshold >= configuredMatchThreshold;
+
   const activeFilterCount =
     remoteFilters.length +
     connectionFilters.length +
@@ -350,16 +374,15 @@ export function JobsWorkspace({
     (w2Only ? 1 : 0) +
     (healthcareOnly ? 1 : 0) +
     (!directHireOnly && initialData.searchConfig.excludeAgencies ? 1 : 0) +
-    (scoreThreshold !== (initialData.searchConfig.matchScoreThreshold || 75)
-      ? 1
-      : 0);
+    (scoreThreshold > 0 ? 1 : 0) +
+    (search.trim().length > 0 ? 1 : 0);
 
   const counts = useMemo(() => {
     let inbox = 0;
     let pipeline = 0;
     let dismissed = 0;
     for (const job of jobs) {
-      if (job.status === "inbox" && job.fitScore >= scoreThreshold) {
+      if (job.status === "inbox") {
         inbox += 1;
       } else if (job.status === "pipeline") {
         pipeline += 1;
@@ -368,7 +391,14 @@ export function JobsWorkspace({
       }
     }
     return { inbox, pipeline, dismissed };
-  }, [jobs, scoreThreshold]);
+  }, [jobs]);
+
+  const tabTotalCount =
+    statusTab === "inbox"
+      ? counts.inbox
+      : statusTab === "pipeline"
+        ? counts.pipeline
+        : counts.dismissed;
 
   const filteredJobs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -446,18 +476,96 @@ export function JobsWorkspace({
   ]);
 
   function clearFilters() {
+    setSearch("");
     setRemoteFilters([]);
     setConnectionFilters([]);
     setDirectHireOnly(initialData.searchConfig.excludeAgencies);
     setW2Only(false);
     setHealthcareOnly(false);
     setCompRangeUsd(null);
-    setScoreThreshold(initialData.searchConfig.matchScoreThreshold || 75);
+    setScoreThreshold(0);
   }
 
-  async function handleTogglePipeline(jobId: string) {
+  function ensureJobsVisibleInTable(returnedJobs: DiscoveredJob[]): string[] {
+    const adjusted: string[] = [];
+    const inboxReturned = returnedJobs.filter((j) => j.status === "inbox");
+    const targetPool = inboxReturned.length > 0 ? inboxReturned : returnedJobs;
+    if (targetPool.length === 0) return adjusted;
+
+    const maxFit = Math.max(...targetPool.map((j) => j.fitScore));
+    if (inboxReturned.length > 0 && maxFit < scoreThreshold) {
+      const nextThreshold = pickThresholdForFitScore(maxFit);
+      setScoreThreshold(nextThreshold);
+      adjusted.push(
+        nextThreshold === 0 ? "Fit filter set to All" : `Fit ≥${nextThreshold}`
+      );
+    }
+
+    if (directHireOnly && targetPool.every((j) => j.employerKind !== "direct_hire")) {
+      setDirectHireOnly(false);
+      adjusted.push("Direct-hire filter relaxed");
+    }
+    if (
+      w2Only &&
+      targetPool.every(
+        (j) =>
+          j.employmentType !== "w2_full_time" &&
+          j.employmentType !== "w2_part_time"
+      )
+    ) {
+      setW2Only(false);
+      adjusted.push("W-2 filter relaxed");
+    }
+    if (healthcareOnly && targetPool.every((j) => j.healthcareStatus !== "confirmed")) {
+      setHealthcareOnly(false);
+      adjusted.push("Healthcare filter relaxed");
+    }
+    if (
+      remoteFilters.length > 0 &&
+      targetPool.every((j) => !remoteFilters.includes(j.remoteVerification))
+    ) {
+      setRemoteFilters([]);
+      adjusted.push("Remote filter cleared");
+    }
+    if (
+      connectionFilters.length > 0 &&
+      targetPool.every((j) => !connectionFilters.includes(j.bestConnectionTier))
+    ) {
+      setConnectionFilters([]);
+      adjusted.push("Affinity filter cleared");
+    }
+    if (compRangeUsd) {
+      const [lo, hi] = compRangeUsd;
+      const anyInRange = targetPool.some((j) => {
+        const jMax = j.salaryMaxUsd ?? j.salaryMinUsd;
+        const jMin = j.salaryMinUsd ?? j.salaryMaxUsd;
+        return jMax !== null && jMin !== null && jMax >= lo && jMin <= hi;
+      });
+      if (!anyInRange) {
+        setCompRangeUsd(null);
+        adjusted.push("Comp filter cleared");
+      }
+    }
+    if (search.trim()) {
+      const q = search.trim().toLowerCase();
+      const anyMatchesSearch = targetPool.some((j) =>
+        `${j.title} ${j.company} ${j.location} ${j.agentSummary} ${j.connectionSummary ?? ""} ${j.skills.join(" ")}`
+          .toLowerCase()
+          .includes(q)
+      );
+      if (!anyMatchesSearch) {
+        setSearch("");
+        adjusted.push("Search query cleared");
+      }
+    }
+    return adjusted;
+  }
+
+  async function handleTogglePipeline(
+    jobId: string
+  ): Promise<{ ok: boolean; error?: string }> {
     const target = jobs.find((j) => j.id === jobId);
-    if (!target) return;
+    if (!target) return { ok: false, error: "Job not found." };
     const promoting = target.status !== "pipeline";
 
     if (initialData.persistenceMode === "demo") {
@@ -479,79 +587,145 @@ export function JobsWorkspace({
           label: "View in Pipeline →",
         });
       }
-      return;
+      return { ok: true };
     }
 
-    if (promoting) {
-      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/promote`, {
-        method: "POST",
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        opportunityId?: string;
-        code?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.opportunityId) {
-        showToast(data.error ?? "Failed to promote job to Pipeline.");
-        return;
-      }
-      setJobs((prev) =>
-        prev.map((j) =>
-          j.id === jobId
-            ? {
-                ...j,
-                status: "pipeline",
-                opportunityId: data.opportunityId,
-                opportunityCode: data.code ?? null,
-              }
-            : j
-        )
-      );
-      showToast(
-        `Promoted ${target.company} (${data.code ?? "Pipeline"})`,
-        {
+    setPromotingJobId(jobId);
+    try {
+      if (promoting) {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/promote`, {
+          method: "POST",
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          opportunityId?: string;
+          code?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.opportunityId) {
+          const msg = data.error ?? "Failed to promote job to Pipeline.";
+          showToast(msg, { tone: "error" });
+          return { ok: false, error: msg };
+        }
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobId
+              ? {
+                  ...j,
+                  status: "pipeline",
+                  opportunityId: data.opportunityId,
+                  opportunityCode: data.code ?? null,
+                }
+              : j
+          )
+        );
+        showToast(`Promoted ${target.company} (${data.code ?? "Pipeline"})`, {
           href: `/pipeline?card=${encodeURIComponent(data.opportunityId)}`,
           label: "View in Pipeline →",
+        });
+        return { ok: true };
+      } else {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/promote`, {
+          method: "DELETE",
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          const msg = data.error ?? "Could not move job back to Inbox.";
+          showToast(msg, { tone: "error" });
+          return { ok: false, error: msg };
         }
-      );
-    } else {
-      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/promote`, {
-        method: "DELETE",
-      });
-      if (!res.ok) {
-        showToast("Could not move job back to Inbox.");
-        return;
+        setJobs((prev) =>
+          prev.map((j) => (j.id === jobId ? { ...j, status: "inbox" } : j))
+        );
+        showToast(`Moved ${target.company} back to Inbox.`);
+        return { ok: true };
       }
-      setJobs((prev) =>
-        prev.map((j) => (j.id === jobId ? { ...j, status: "inbox" } : j))
-      );
+    } catch {
+      const msg = "Network error updating pipeline status.";
+      showToast(msg, { tone: "error" });
+      return { ok: false, error: msg };
+    } finally {
+      setPromotingJobId((prev) => (prev === jobId ? null : prev));
     }
   }
 
-  async function handleDismiss(jobId: string) {
+  async function handleDismiss(
+    jobId: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const prevJob = jobs.find((j) => j.id === jobId);
+    if (!prevJob) return { ok: false, error: "Job not found." };
+    const prevStatus = prevJob.status;
+
     setJobs((prev) =>
       prev.map((j) => (j.id === jobId ? { ...j, status: "dismissed" } : j))
     );
+
     if (initialData.persistenceMode === "supabase") {
-      await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ status: "dismissed" }),
-      });
+      try {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ status: "dismissed" }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          setJobs((prev) =>
+            prev.map((j) => (j.id === jobId ? { ...j, status: prevStatus } : j))
+          );
+          const msg = data.error ?? "Could not dismiss job.";
+          showToast(msg, { tone: "error" });
+          return { ok: false, error: msg };
+        }
+      } catch {
+        setJobs((prev) =>
+          prev.map((j) => (j.id === jobId ? { ...j, status: prevStatus } : j))
+        );
+        const msg = "Network error dismissing job.";
+        showToast(msg, { tone: "error" });
+        return { ok: false, error: msg };
+      }
     }
+    showToast(`Dismissed ${prevJob.title} at ${prevJob.company}.`);
+    return { ok: true };
   }
 
-  async function handleRestore(jobId: string) {
+  async function handleRestore(
+    jobId: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const prevJob = jobs.find((j) => j.id === jobId);
+    if (!prevJob) return { ok: false, error: "Job not found." };
+    const prevStatus = prevJob.status;
+
     setJobs((prev) =>
       prev.map((j) => (j.id === jobId ? { ...j, status: "inbox" } : j))
     );
+
     if (initialData.persistenceMode === "supabase") {
-      await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ status: "inbox" }),
-      });
+      try {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ status: "inbox" }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          setJobs((prev) =>
+            prev.map((j) => (j.id === jobId ? { ...j, status: prevStatus } : j))
+          );
+          const msg = data.error ?? "Could not restore job to Inbox.";
+          showToast(msg, { tone: "error" });
+          return { ok: false, error: msg };
+        }
+      } catch {
+        setJobs((prev) =>
+          prev.map((j) => (j.id === jobId ? { ...j, status: prevStatus } : j))
+        );
+        const msg = "Network error restoring job.";
+        showToast(msg, { tone: "error" });
+        return { ok: false, error: msg };
+      }
     }
+    showToast(`Restored ${prevJob.title} to Inbox.`);
+    return { ok: true };
   }
 
   async function handleRunScan() {
@@ -559,9 +733,10 @@ export function JobsWorkspace({
     setScanError(null);
 
     if (initialData.persistenceMode === "demo") {
-      setScanError(
-        "Configure Supabase env vars in .env.local to run live 3-channel discovery scans."
-      );
+      const msg =
+        "Configure Supabase env vars in .env.local to run live 3-channel discovery scans.";
+      setScanError(msg);
+      showToast(msg, { tone: "error" });
       return;
     }
 
@@ -570,7 +745,7 @@ export function JobsWorkspace({
       const res = await fetch("/api/jobs/scan", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ maxJobs: 15 }),
+        body: JSON.stringify({ maxJobs: 10 }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -586,23 +761,25 @@ export function JobsWorkspace({
       };
 
       if (!res.ok) {
-        setScanError(data.error ?? "Discovery scan failed.");
+        const msg = data.error ?? "Discovery scan failed.";
+        setScanError(msg);
+        showToast(msg, { tone: "error" });
         return;
       }
 
-      if (Array.isArray(data.jobs) && data.jobs.length > 0) {
+      const returnedJobs = Array.isArray(data.jobs) ? data.jobs : [];
+      let filterNotes: string[] = [];
+
+      if (returnedJobs.length > 0) {
         setJobs((prev) => {
           const byId = new Map(prev.map((j) => [j.id, j]));
-          for (const j of data.jobs!) {
+          for (const j of returnedJobs) {
             byId.set(j.id, j);
           }
           return Array.from(byId.values());
         });
-        // Ensure newly discovered jobs are immediately visible even if below default threshold
-        const maxReturnedFit = Math.max(...data.jobs.map((j) => j.fitScore));
-        if (maxReturnedFit < scoreThreshold) {
-          setScoreThreshold(Math.max(40, Math.floor(maxReturnedFit / 5) * 5));
-        }
+        setStatusTab("inbox");
+        filterNotes = ensureJobsVisibleInTable(returnedJobs);
       }
 
       setLatestRun({
@@ -618,19 +795,29 @@ export function JobsWorkspace({
         completedAt: new Date().toISOString(),
       });
 
+      if (returnedJobs.length === 0 && data.warnings && data.warnings.length > 0) {
+        setScanError(data.warnings.slice(0, 2).join(" · "));
+      }
+
+      const summarySuffix =
+        filterNotes.length > 0 ? ` (${filterNotes.join(", ")})` : "";
       showToast(
-        `Scan complete: ${data.evaluatedCount ?? 0} evaluated · ${data.matchedCount ?? 0} matched · ${data.dedupedCount ?? 0} deduped`
+        returnedJobs.length > 0
+          ? `Added ${returnedJobs.length} role${returnedJobs.length === 1 ? "" : "s"} · ${data.evaluatedCount ?? returnedJobs.length} evaluated · ${data.dedupedCount ?? 0} deduped${summarySuffix}`
+          : `Scan complete: ${data.evaluatedCount ?? 0} evaluated · ${data.dedupedCount ?? 0} already seen`
       );
     } catch {
-      setScanError("Network error while running discovery scan.");
+      const msg = "Network error while running discovery scan.";
+      setScanError(msg);
+      showToast(msg, { tone: "error" });
     } finally {
       setScanning(false);
     }
   }
 
   async function handlePreviewUrl() {
-    const trimmed = newJobUrl.trim();
-    if (!trimmed || previewLoading) return;
+    const normalized = normalizeExternalUrlInput(newJobUrl);
+    if (!normalized || previewLoading) return;
     setPreviewLoading(true);
     setImportError(null);
     setUrlPreview(null);
@@ -639,7 +826,7 @@ export function JobsWorkspace({
       const res = await fetch("/api/jobs/preview-url", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ url: trimmed }),
+        body: JSON.stringify({ url: normalized }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         preview?: UrlPreviewData;
@@ -649,6 +836,7 @@ export function JobsWorkspace({
         setImportError(data.error ?? "Unable to preview this URL.");
         return;
       }
+      setNewJobUrl(normalized);
       setUrlPreview(data.preview);
       if (!newJobCompany.trim() && data.preview.company) {
         setNewJobCompany(data.preview.company);
@@ -657,7 +845,7 @@ export function JobsWorkspace({
         setNewJobTitle(data.preview.title);
       }
     } catch {
-      setImportError("Could not reach preview endpoint.");
+      setImportError("Network error reaching preview endpoint.");
     } finally {
       setPreviewLoading(false);
     }
@@ -668,10 +856,13 @@ export function JobsWorkspace({
     if (importing) return;
     setImportError(null);
 
+    const normalizedUrl =
+      importMode === "url" ? normalizeExternalUrlInput(newJobUrl) : "";
+
     const payload =
       importMode === "url"
         ? {
-            url: newJobUrl.trim(),
+            url: normalizedUrl,
             company: newJobCompany.trim() || undefined,
             title: newJobTitle.trim() || undefined,
           }
@@ -681,9 +872,17 @@ export function JobsWorkspace({
             title: newJobTitle.trim() || undefined,
           };
 
-    if (importMode === "url" && !payload.url) {
-      setImportError("Paste a valid job URL.");
-      return;
+    if (importMode === "url") {
+      if (!normalizedUrl) {
+        setImportError("Paste a valid job URL.");
+        return;
+      }
+      try {
+        new URL(normalizedUrl);
+      } catch {
+        setImportError("Enter a valid http(s) URL (e.g. https://boards.greenhouse.io/...).");
+        return;
+      }
     }
     if (importMode === "paste" && (!payload.rawJd || payload.rawJd.length < 20)) {
       setImportError("Paste at least 20 characters of the job description.");
@@ -720,6 +919,7 @@ export function JobsWorkspace({
         ...prev.filter((existing) => existing.id !== imported.id),
       ]);
       setStatusTab(imported.status);
+      ensureJobsVisibleInTable([imported]);
       setNewJobUrl("");
       setNewJobRawJd("");
       setNewJobCompany("");
@@ -766,54 +966,61 @@ export function JobsWorkspace({
       return { ok: true, memoryRule: demoRule, suggestDealbreakerPromotion: false };
     }
 
-    const res = await fetch(
-      `/api/jobs/${encodeURIComponent(payload.job.id)}/feedback`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          sentiment: payload.sentiment,
-          userScore: payload.userScore,
-          tags: payload.tags,
-          note: payload.note,
-        }),
+    try {
+      const res = await fetch(
+        `/api/jobs/${encodeURIComponent(payload.job.id)}/feedback`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sentiment: payload.sentiment,
+            userScore: payload.userScore,
+            tags: payload.tags,
+            note: payload.note,
+          }),
+        }
+      );
+
+      const data = (await res.json().catch(() => ({}))) as {
+        memoryRule?: AgentFeedbackEntry;
+        supersededRuleId?: string | null;
+        suggestDealbreakerPromotion?: boolean;
+        error?: string;
+      };
+
+      if (!res.ok || !data.memoryRule) {
+        return {
+          ok: false,
+          error: data.error ?? "Failed to save feedback.",
+        };
       }
-    );
 
-    const data = (await res.json().catch(() => ({}))) as {
-      memoryRule?: AgentFeedbackEntry;
-      supersededRuleId?: string | null;
-      suggestDealbreakerPromotion?: boolean;
-      error?: string;
-    };
+      const rule = data.memoryRule;
+      setMemory((prev) => {
+        const withoutSuperseded = data.supersededRuleId
+          ? prev.filter((item) => item.id !== data.supersededRuleId)
+          : prev;
+        const idx = withoutSuperseded.findIndex((item) => item.id === rule.id);
+        if (idx >= 0) {
+          const copy = [...withoutSuperseded];
+          copy[idx] = rule;
+          return copy;
+        }
+        return [rule, ...withoutSuperseded];
+      });
+      setFeedbackJobIds((prev) => new Set(prev).add(payload.job.id));
 
-    if (!res.ok || !data.memoryRule) {
+      return {
+        ok: true,
+        memoryRule: rule,
+        suggestDealbreakerPromotion: Boolean(data.suggestDealbreakerPromotion),
+      };
+    } catch {
       return {
         ok: false,
-        error: data.error ?? "Failed to save feedback.",
+        error: "Network error while saving feedback.",
       };
     }
-
-    const rule = data.memoryRule;
-    setMemory((prev) => {
-      const withoutSuperseded = data.supersededRuleId
-        ? prev.filter((item) => item.id !== data.supersededRuleId)
-        : prev;
-      const idx = withoutSuperseded.findIndex((item) => item.id === rule.id);
-      if (idx >= 0) {
-        const copy = [...withoutSuperseded];
-        copy[idx] = rule;
-        return copy;
-      }
-      return [rule, ...withoutSuperseded];
-    });
-    setFeedbackJobIds((prev) => new Set(prev).add(payload.job.id));
-
-    return {
-      ok: true,
-      memoryRule: rule,
-      suggestDealbreakerPromotion: Boolean(data.suggestDealbreakerPromotion),
-    };
   }
 
   async function handleSaveEditMemory(ruleId: string) {
@@ -821,16 +1028,24 @@ export function JobsWorkspace({
     if (!trimmed) return;
 
     if (initialData.persistenceMode === "supabase") {
-      const res = await fetch(`/api/memory/${encodeURIComponent(ruleId)}`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          summary: trimmed,
-          sentiment: editingMemorySentiment,
-        }),
-      });
-      if (!res.ok) {
-        showToast("Failed to update memory rule.");
+      try {
+        const res = await fetch(`/api/memory/${encodeURIComponent(ruleId)}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            summary: trimmed,
+            sentiment: editingMemorySentiment,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          showToast(data.error ?? "Failed to update memory rule.", {
+            tone: "error",
+          });
+          return;
+        }
+      } catch {
+        showToast("Network error updating memory rule.", { tone: "error" });
         return;
       }
     }
@@ -853,11 +1068,19 @@ export function JobsWorkspace({
 
   async function handleDeleteMemory(ruleId: string) {
     if (initialData.persistenceMode === "supabase") {
-      const res = await fetch(`/api/memory/${encodeURIComponent(ruleId)}`, {
-        method: "DELETE",
-      });
-      if (!res.ok) {
-        showToast("Failed to delete memory rule.");
+      try {
+        const res = await fetch(`/api/memory/${encodeURIComponent(ruleId)}`, {
+          method: "DELETE",
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          showToast(data.error ?? "Failed to delete memory rule.", {
+            tone: "error",
+          });
+          return;
+        }
+      } catch {
+        showToast("Network error deleting memory rule.", { tone: "error" });
         return;
       }
     }
@@ -868,16 +1091,26 @@ export function JobsWorkspace({
     }
   }
 
-  async function handlePromoteDealbreaker(ruleId: string) {
+  async function handlePromoteDealbreaker(
+    ruleId: string
+  ): Promise<{ ok: boolean; error?: string }> {
     if (initialData.persistenceMode === "supabase") {
-      const res = await fetch(`/api/memory/${encodeURIComponent(ruleId)}`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ promoteToDealbreaker: true }),
-      });
-      if (!res.ok) {
-        showToast("Failed to promote rule to dealbreaker.");
-        return;
+      try {
+        const res = await fetch(`/api/memory/${encodeURIComponent(ruleId)}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ promoteToDealbreaker: true }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          const msg = data.error ?? "Failed to promote rule to dealbreaker.";
+          showToast(msg, { tone: "error" });
+          return { ok: false, error: msg };
+        }
+      } catch {
+        const msg = "Network error promoting rule to dealbreaker.";
+        showToast(msg, { tone: "error" });
+        return { ok: false, error: msg };
       }
     }
     setMemory((prev) => prev.filter((item) => item.id !== ruleId));
@@ -885,6 +1118,7 @@ export function JobsWorkspace({
       href: "/config?section=context",
       label: "View in Config →",
     });
+    return { ok: true };
   }
 
   const dreamPromptSnippet =
@@ -1182,24 +1416,36 @@ export function JobsWorkspace({
             </PopoverContent>
           </Popover>
 
+          {/* High Match Only quick toggle pill */}
+          <button
+            type="button"
+            aria-pressed={highMatchOnly}
+            onClick={() =>
+              setScoreThreshold(highMatchOnly ? 0 : configuredMatchThreshold)
+            }
+            className={cn(triggerClass(highMatchOnly), "font-mono tabular-nums")}
+            title={`Toggle roles scoring at least ${configuredMatchThreshold} Fit`}
+          >
+            <Sparkles className="size-3" />
+            <span>High Match (≥{configuredMatchThreshold})</span>
+          </button>
+
           {/* Threshold & Sort dropdown */}
           <DropdownMenu>
             <DropdownMenuTrigger
               className={cn(
-                triggerClass(
-                  scoreThreshold !==
-                    (initialData.searchConfig.matchScoreThreshold || 75) ||
-                    sortMode !== "priority"
-                ),
+                triggerClass(scoreThreshold > 0 || sortMode !== "priority"),
                 "font-mono tabular-nums"
               )}
             >
-              <span>≥{scoreThreshold}</span>
+              <span>
+                {scoreThreshold > 0 ? `Fit ≥${scoreThreshold}` : "All Fit"}
+              </span>
               <ChevronDown className="size-3 opacity-70" strokeWidth={1.8} />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="min-w-44">
               <div className="px-2 py-1 font-mono text-[10px] text-muted-foreground uppercase">
-                Priority threshold
+                Fit score threshold
               </div>
               <DropdownMenuRadioGroup
                 value={String(scoreThreshold)}
@@ -1214,7 +1460,7 @@ export function JobsWorkspace({
                     value={String(val)}
                     className="cursor-pointer font-mono text-xs tabular-nums"
                   >
-                    ≥{val} priority
+                    {val === 0 ? "All roles (0+)" : `Fit ≥${val}`}
                   </DropdownMenuRadioItem>
                 ))}
               </DropdownMenuRadioGroup>
@@ -1250,8 +1496,23 @@ export function JobsWorkspace({
           )}
         </div>
 
-        {/* Right: + Add URL / Paste JD · Autopilot & Memory · Status Tabs */}
+        {/* Right: Run Scan · + Add URL / Paste JD · Autopilot & Memory · Status Tabs */}
         <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            disabled={scanning}
+            onClick={handleRunScan}
+            className="h-7 gap-1.5 px-2.5 text-xs"
+          >
+            <RefreshCw01
+              className={cn("size-3", scanning && "animate-spin")}
+              strokeWidth={1.7}
+            />
+            <span>{scanning ? "Scanning..." : "Run Scan"}</span>
+          </Button>
+
           {/* Add URL / Paste JD Dialog */}
           <Dialog
             open={addUrlOpen}
@@ -1330,13 +1591,15 @@ export function JobsWorkspace({
                       </span>
                       <div className="flex gap-1.5">
                         <input
-                          type="url"
+                          type="text"
+                          inputMode="url"
                           required
                           autoFocus
                           value={newJobUrl}
                           onChange={(e) => {
                             setNewJobUrl(e.target.value);
                             setUrlPreview(null);
+                            setImportError(null);
                           }}
                           placeholder="https://boards.greenhouse.io/company/jobs/..."
                           className="h-8 flex-1 rounded-md border border-input bg-transparent px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
@@ -1345,11 +1608,11 @@ export function JobsWorkspace({
                           type="button"
                           size="sm"
                           variant="secondary"
-                          disabled={!newJobUrl.trim() || previewLoading}
+                          disabled={!newJobUrl.trim() || previewLoading || importing}
                           onClick={handlePreviewUrl}
                           className="h-8 px-2.5 text-xs"
                         >
-                          {previewLoading ? "..." : "Preview"}
+                          {previewLoading ? "Previewing..." : "Preview"}
                         </Button>
                       </div>
                     </label>
@@ -1361,7 +1624,10 @@ export function JobsWorkspace({
                         </p>
                         <p className="text-[11px] text-muted-foreground">
                           {urlPreview.source} · {urlPreview.location} ·{" "}
-                          {urlPreview.remoteVerification}
+                          {urlPreview.remoteVerification.replace(/_/g, " ")}
+                          {urlPreview.salaryMinUsd || urlPreview.salaryMaxUsd
+                            ? ` · ${formatUsdRange(urlPreview.salaryMinUsd, urlPreview.salaryMaxUsd)}`
+                            : ""}
                         </p>
                       </div>
                     )}
@@ -1375,7 +1641,10 @@ export function JobsWorkspace({
                       rows={6}
                       required
                       value={newJobRawJd}
-                      onChange={(e) => setNewJobRawJd(e.target.value)}
+                      onChange={(e) => {
+                        setNewJobRawJd(e.target.value);
+                        setImportError(null);
+                      }}
                       placeholder="Paste the full job posting text here (including compensation, remote policy, and benefits)..."
                       className="text-xs"
                     />
@@ -1412,7 +1681,9 @@ export function JobsWorkspace({
                 </div>
 
                 {importError && (
-                  <p className="text-xs text-destructive">{importError}</p>
+                  <div className="rounded-md border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                    {importError}
+                  </div>
                 )}
 
                 <div className="flex items-center justify-between pt-1">
@@ -1428,12 +1699,13 @@ export function JobsWorkspace({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      disabled={importing}
                       onClick={() => setAddUrlOpen(false)}
                     >
                       Cancel
                     </Button>
                     <Button type="submit" size="sm" disabled={importing}>
-                      {importing ? "Scoring..." : "Import & score"}
+                      {importing ? "Importing & scoring..." : "Import & score"}
                     </Button>
                   </div>
                 </div>
@@ -1750,265 +2022,426 @@ export function JobsWorkspace({
         </div>
       </div>
 
-      {/* Main Dense Job Rows */}
-      <div className="quiet-scrollbar min-h-0 flex-1 overflow-y-auto">
+      {/* Live Scan Progress & Error Banners */}
+      {scanning && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-2.5 border-b border-primary/25 bg-primary/8 px-4 py-2 text-xs text-foreground md:px-6"
+        >
+          <RefreshCw01
+            className="size-3.5 shrink-0 animate-spin text-primary"
+            strokeWidth={1.8}
+          />
+          <span>
+            Searching Exa, JSearch &amp; ATS feeds and scoring matches (~15–25s)...
+          </span>
+        </div>
+      )}
+
+      {scanError && !scanning && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive md:px-6"
+        >
+          <span>{scanError}</span>
+          <button
+            type="button"
+            onClick={() => setScanError(null)}
+            className="shrink-0 cursor-pointer font-medium hover:underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Main Jobs Table */}
+      <div className="quiet-scrollbar min-h-0 flex-1 overflow-auto">
         {filteredJobs.length === 0 ? (
-          <div className="flex h-full min-h-[260px] flex-col items-center justify-center gap-2 px-4 text-center">
-            <Inbox01
-              className="size-6 text-muted-foreground/40"
-              strokeWidth={1.4}
-            />
-            <p className="text-xs font-medium text-foreground/90">
-              No matching roles in {statusTab}
-            </p>
-            <p className="max-w-sm text-xs text-muted-foreground">
-              Lower the priority threshold, relax EA gate filters, paste a job
-              URL, or trigger a fresh 3-channel discovery scan.
-            </p>
-            <div className="flex items-center gap-2 pt-1">
-              {activeFilterCount > 0 && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={clearFilters}
-                >
-                  Reset filters
-                </Button>
-              )}
-              <Button
-                type="button"
-                size="xs"
-                disabled={scanning}
-                onClick={handleRunScan}
-              >
-                {scanning ? "Scanning..." : "Run discovery scan"}
-              </Button>
+          <div className="flex h-full min-h-[300px] flex-col items-center justify-center gap-3 px-6 py-12 text-center">
+            <div className="flex size-10 items-center justify-center rounded-lg border border-border/70 bg-muted/30">
+              <Inbox01
+                className="size-5 text-muted-foreground/60"
+                strokeWidth={1.5}
+              />
             </div>
+
+            {tabTotalCount > 0 ? (
+              <>
+                <div className="space-y-1">
+                  <p className="text-sm font-medium text-foreground">
+                    No roles match your current filters
+                  </p>
+                  <p className="max-w-md text-xs text-muted-foreground">
+                    {tabTotalCount} role{tabTotalCount === 1 ? "" : "s"} in{" "}
+                    {statusTab} {tabTotalCount === 1 ? "is" : "are"} hidden by
+                    active filters. Reset filters to view all discovered roles.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={clearFilters}
+                  >
+                    Reset filters
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setImportMode("url");
+                      setImportError(null);
+                      setAddUrlOpen(true);
+                    }}
+                  >
+                    <Plus className="size-3.5" strokeWidth={1.8} />
+                    Paste a Job URL
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="space-y-1">
+                  <p className="text-sm font-medium text-foreground">
+                    {statusTab === "inbox"
+                      ? "Your Jobs Inbox is ready"
+                      : statusTab === "pipeline"
+                        ? "No jobs promoted to Pipeline yet"
+                        : "No dismissed jobs"}
+                  </p>
+                  <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
+                    {scanning
+                      ? "Searching Exa, JSearch & ATS feeds and scoring matches (~15–25s)..."
+                      : statusTab === "inbox"
+                        ? "Run a 3-channel discovery scan across Exa, JSearch, and ATS feeds — or paste any job URL to score it against your Dream Job rubric."
+                        : statusTab === "pipeline"
+                          ? "Promote top matches from your Inbox to track outreach, decision-makers, and interviews in Pipeline."
+                          : "Jobs you dismiss from your Inbox will appear here so you can restore them anytime."}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={scanning}
+                    onClick={handleRunScan}
+                    className="gap-1.5"
+                  >
+                    <RefreshCw01
+                      className={cn("size-3.5", scanning && "animate-spin")}
+                      strokeWidth={1.8}
+                    />
+                    {scanning ? "Scanning (~15–25s)..." : "Run Discovery Scan"}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setImportMode("url");
+                      setImportError(null);
+                      setAddUrlOpen(true);
+                    }}
+                    className="gap-1.5"
+                  >
+                    <Plus className="size-3.5" strokeWidth={1.8} />
+                    Paste a Job URL
+                  </Button>
+                </div>
+              </>
+            )}
           </div>
         ) : (
-          <div className="divide-y divide-border/50">
-            {filteredJobs.map((job) => {
-              const inPipeline = job.status === "pipeline";
-              const isSelected = selectedJobId === job.id;
-              const trained = feedbackJobIds.has(job.id);
+          <table className="w-full min-w-[780px] border-collapse text-left">
+            <thead className="sticky top-0 z-10 border-b border-border/70 bg-background/95 backdrop-blur-xs">
+              <tr className="font-mono text-[10.5px] font-medium tracking-wider text-muted-foreground uppercase">
+                <th className="w-[39%] py-2.5 pr-3 pl-4 md:pl-6">
+                  Role &amp; Company
+                </th>
+                <th className="w-[13%] px-3 py-2.5">Comp</th>
+                <th className="w-[22%] px-3 py-2.5">EA Gates</th>
+                <th className="w-[13%] px-3 py-2.5">Fit &amp; Conv</th>
+                <th className="w-[13%] py-2.5 pr-4 pl-3 text-right md:pr-6">
+                  Actions
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/50">
+              {filteredJobs.map((job) => {
+                const inPipeline = job.status === "pipeline";
+                const isSelected = selectedJobId === job.id;
+                const trained = feedbackJobIds.has(job.id);
+                const isPromoting = promotingJobId === job.id;
+                const isStrongMatch = job.fitScore >= configuredMatchThreshold;
+                const compText = formatUsdRange(
+                  job.salaryMinUsd,
+                  job.salaryMaxUsd
+                );
+                const hasComp =
+                  job.salaryMinUsd !== null || job.salaryMaxUsd !== null;
 
-              return (
-                <div
-                  key={job.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setSelectedJobId(job.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setSelectedJobId(job.id);
-                    }
-                  }}
-                  className={cn(
-                    "group flex cursor-pointer items-center gap-4 px-4 py-3.5 transition-colors hover:bg-card/80 focus-visible:bg-card/80 focus-visible:outline-none md:px-6",
-                    isSelected && "bg-accent/40"
-                  )}
-                >
-                  {/* Dual-Axis Priority + Fit × Conversion */}
-                  <DualScoreBadge job={job} />
+                return (
+                  <tr
+                    key={job.id}
+                    tabIndex={0}
+                    onClick={() => setSelectedJobId(job.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedJobId(job.id);
+                      }
+                    }}
+                    className={cn(
+                      "group cursor-pointer align-middle transition-colors hover:bg-card/80 focus-visible:bg-card/80 focus-visible:outline-none",
+                      isSelected && "bg-accent/40"
+                    )}
+                  >
+                    {/* Column 1: Role & Company */}
+                    <td className="max-w-0 py-3 pr-3 pl-4 md:pl-6">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[13.5px] font-medium text-foreground">
+                          {job.title}
+                        </span>
+                        {job.opportunityCode && (
+                          <span className="shrink-0 rounded-sm bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary">
+                            {job.opportunityCode}
+                          </span>
+                        )}
+                        {job.sourceKind === "buying_trigger" && (
+                          <span className="inline-flex shrink-0 items-center gap-0.5 rounded-sm border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-600 dark:text-violet-400">
+                            <Sparkles className="size-2.5" />
+                            Trigger
+                          </span>
+                        )}
+                        {job.isExpired && (
+                          <span className="shrink-0 rounded-sm border border-border bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                            Expired
+                          </span>
+                        )}
+                        {trained && (
+                          <span
+                            className="size-1.5 shrink-0 rounded-full bg-primary"
+                            title="Feedback saved to agent memory"
+                          />
+                        )}
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+                        <span className="truncate font-medium text-foreground/80">
+                          {job.company}
+                        </span>
+                        <span className="opacity-40">·</span>
+                        <span className="truncate">{job.location}</span>
+                      </div>
+                      {job.agentSummary && (
+                        <p className="mt-0.5 truncate text-[11.5px] text-muted-foreground/75">
+                          {job.agentSummary}
+                        </p>
+                      )}
+                    </td>
 
-                  {/* Main Job Content */}
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-[13.5px] font-medium text-foreground">
-                        {job.title}
+                    {/* Column 2: Comp */}
+                    <td className="px-3 py-3 whitespace-nowrap">
+                      <span
+                        title={
+                          job.compRawText
+                            ? `Normalized from: ${job.compRawText}`
+                            : hasComp
+                              ? `Annualized USD: ${compText}`
+                              : "Compensation not listed in posting"
+                        }
+                        className={cn(
+                          "font-mono text-xs tabular-nums",
+                          hasComp
+                            ? "font-medium text-foreground"
+                            : "text-muted-foreground/65"
+                        )}
+                      >
+                        {compText}
                       </span>
-                      <span className="shrink-0 text-xs text-muted-foreground">
-                        {job.company}
-                      </span>
-                      {job.opportunityCode && (
-                        <span className="rounded-sm bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary">
-                          {job.opportunityCode}
-                        </span>
-                      )}
-                      {job.sourceKind === "buying_trigger" && (
-                        <span className="inline-flex items-center gap-0.5 rounded-sm border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-600 dark:text-violet-400">
-                          <Sparkles className="size-2.5" />
-                          Trigger
-                        </span>
-                      )}
-                      {job.isExpired && (
-                        <span className="rounded-sm border border-border bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                          Expired
-                        </span>
-                      )}
-                      {trained && (
-                        <span
-                          className="size-1.5 shrink-0 rounded-full bg-primary"
-                          title="Feedback saved to agent memory"
+                    </td>
+
+                    {/* Column 3: EA Gates (max 2-3 crisp pills) */}
+                    <td className="px-3 py-3">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <RemoteVerificationPill
+                          verification={job.remoteVerification}
+                          remoteStatus={job.remoteStatus}
+                          compact
                         />
-                      )}
-                    </div>
+                        <EmploymentHealthcarePill
+                          employmentType={job.employmentType}
+                          healthcareStatus={job.healthcareStatus}
+                          benefitsSummary={job.benefitsSummary}
+                          compact
+                        />
+                        {job.employerKind !== "direct_hire" && (
+                          <EmployerKindPill employerKind={job.employerKind} />
+                        )}
+                      </div>
+                    </td>
 
-                    <p className="line-clamp-1 text-xs text-muted-foreground/80">
-                      {job.agentSummary}
-                    </p>
+                    {/* Column 4: Fit & Conv */}
+                    <td className="px-3 py-3 whitespace-nowrap">
+                      <div className="flex items-center gap-2">
+                        <DualScoreBadge job={job} />
+                        <div className="flex flex-col items-start gap-0.5">
+                          <span
+                            className={cn(
+                              "rounded-sm px-1 py-px font-mono text-[9.5px] font-medium",
+                              isStrongMatch
+                                ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                                : "bg-muted/70 text-muted-foreground"
+                            )}
+                          >
+                            {isStrongMatch ? "Strong" : "Review"}
+                          </span>
+                          <ConnectionTierPill
+                            tier={job.bestConnectionTier}
+                            summary={job.connectionSummary}
+                            compact
+                          />
+                        </div>
+                      </div>
+                    </td>
 
-                    {/* EA Verification & 4-Tier Affinity Strip */}
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                      <CompPill
-                        salaryMinUsd={job.salaryMinUsd}
-                        salaryMaxUsd={job.salaryMaxUsd}
-                        compRawText={job.compRawText}
-                      />
-                      <RemoteVerificationPill
-                        verification={job.remoteVerification}
-                        remoteStatus={job.remoteStatus}
-                      />
-                      <EmploymentHealthcarePill
-                        employmentType={job.employmentType}
-                        healthcareStatus={job.healthcareStatus}
-                        benefitsSummary={job.benefitsSummary}
-                      />
-                      <EmployerKindPill employerKind={job.employerKind} />
-                      <ConnectionTierPill
-                        tier={job.bestConnectionTier}
-                        summary={job.connectionSummary}
-                      />
-                      <span className="hidden text-[11px] text-muted-foreground/65 lg:inline">
-                        · {job.location}
-                      </span>
-                    </div>
-                  </div>
+                    {/* Column 5: Actions */}
+                    <td
+                      className="py-3 pr-4 pl-3 text-right whitespace-nowrap md:pr-6"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="inline-flex items-center justify-end gap-1">
+                        <span className="mr-1 hidden font-mono text-[11px] text-muted-foreground/65 xl:inline">
+                          {job.discoveredAgo}
+                        </span>
 
-                  {/* Right Actions */}
-                  <div className="flex shrink-0 items-center gap-1">
-                    <span className="mr-1.5 hidden font-mono text-[11px] text-muted-foreground/65 md:inline">
-                      {job.discoveredAgo}
-                    </span>
-
-                    {/* Open in Outbound Queue */}
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <Link
-                            href={
-                              job.opportunityId
-                                ? `/inbox?folder=outbound&opportunity=${encodeURIComponent(job.opportunityId)}`
-                                : `/inbox?folder=outbound&company=${encodeURIComponent(job.company)}`
+                        {/* Open in Outbound Queue */}
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Link
+                                href={
+                                  job.opportunityId
+                                    ? `/inbox?folder=outbound&opportunity=${encodeURIComponent(job.opportunityId)}`
+                                    : `/inbox?folder=outbound&company=${encodeURIComponent(job.company)}`
+                                }
+                                aria-label={`Open ${job.company} in Outbound Queue`}
+                                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground/75 opacity-70 transition-opacity group-hover:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100"
+                              />
                             }
-                            onClick={(e) => e.stopPropagation()}
-                            aria-label={`Open ${job.company} in Outbound Queue`}
-                            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground/70 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100"
-                          />
-                        }
-                      >
-                        <Send className="size-3.5" />
-                      </TooltipTrigger>
-                      <TooltipContent side="top" sideOffset={6}>
-                        Open in Outbound Queue
-                      </TooltipContent>
-                    </Tooltip>
+                          >
+                            <Send className="size-3.5" />
+                          </TooltipTrigger>
+                          <TooltipContent side="top" sideOffset={6}>
+                            Open in Outbound Queue
+                          </TooltipContent>
+                        </Tooltip>
 
-                    {/* Copy AI Browser Prompt */}
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <Link
-                            href={`/cover-letters?tab=browser-prompts&job=${encodeURIComponent(job.id)}`}
-                            onClick={(e) => e.stopPropagation()}
-                            aria-label={`AI Browser Prompt for ${job.title}`}
-                            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground/70 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100"
-                          />
-                        }
-                      >
-                        <Copy className="size-3.5" />
-                      </TooltipTrigger>
-                      <TooltipContent side="top" sideOffset={6}>
-                        Copy AI Browser Prompt
-                      </TooltipContent>
-                    </Tooltip>
+                        {/* Copy AI Browser Prompt */}
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Link
+                                href={`/cover-letters?tab=browser-prompts&job=${encodeURIComponent(job.id)}`}
+                                aria-label={`AI Browser Prompt for ${job.title}`}
+                                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground/75 opacity-70 transition-opacity group-hover:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100"
+                              />
+                            }
+                          >
+                            <Copy className="size-3.5" />
+                          </TooltipTrigger>
+                          <TooltipContent side="top" sideOffset={6}>
+                            Copy AI Browser Prompt
+                          </TooltipContent>
+                        </Tooltip>
 
-                    {job.status === "dismissed" && (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        aria-label={`Restore ${job.title} to inbox`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleRestore(job.id);
-                        }}
-                        className="h-7 gap-1 px-2 text-xs text-foreground"
-                      >
-                        <RefreshCcw01 className="size-3" strokeWidth={1.7} />
-                        Restore
-                      </Button>
-                    )}
-
-                    {job.status === "inbox" && (
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <Button
-                              type="button"
-                              size="icon-sm"
-                              variant="ghost"
-                              aria-label={`Dismiss ${job.title}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleDismiss(job.id);
-                              }}
-                              className="size-7 text-muted-foreground/70 opacity-0 transition-opacity group-hover:opacity-100 hover:text-destructive focus-visible:opacity-100"
-                            />
-                          }
-                        >
-                          <XClose className="size-3.5" strokeWidth={1.6} />
-                        </TooltipTrigger>
-                        <TooltipContent side="top" sideOffset={6}>
-                          Dismiss
-                        </TooltipContent>
-                      </Tooltip>
-                    )}
-
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
+                        {job.status === "dismissed" && (
                           <Button
                             type="button"
-                            size="icon-sm"
-                            variant="ghost"
-                            aria-label={
-                              inPipeline
-                                ? `${job.title} in pipeline`
-                                : `Promote ${job.title} to pipeline`
-                            }
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleTogglePipeline(job.id);
-                            }}
-                            className={cn(
-                              "size-7 transition-colors",
-                              inPipeline
-                                ? "bg-primary/10 text-primary hover:bg-primary/15"
-                                : "text-muted-foreground hover:bg-accent hover:text-primary"
-                            )}
-                          />
-                        }
-                      >
-                        {inPipeline ? (
-                          <Check className="size-3.5" strokeWidth={2} />
-                        ) : (
-                          <Plus className="size-3.5" strokeWidth={1.8} />
+                            size="xs"
+                            variant="outline"
+                            aria-label={`Restore ${job.title} to inbox`}
+                            onClick={() => void handleRestore(job.id)}
+                            className="h-7 gap-1 px-2 text-xs text-foreground"
+                          >
+                            <RefreshCcw01 className="size-3" strokeWidth={1.7} />
+                            Restore
+                          </Button>
                         )}
-                      </TooltipTrigger>
-                      <TooltipContent side="top" sideOffset={6}>
-                        {inPipeline
-                          ? "In pipeline (click to move back)"
-                          : "Promote to pipeline"}
-                      </TooltipContent>
-                    </Tooltip>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+
+                        {job.status === "inbox" && (
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  size="icon-sm"
+                                  variant="ghost"
+                                  aria-label={`Dismiss ${job.title}`}
+                                  onClick={() => void handleDismiss(job.id)}
+                                  className="size-7 text-muted-foreground/75 opacity-70 transition-opacity group-hover:opacity-100 hover:text-destructive focus-visible:opacity-100"
+                                />
+                              }
+                            >
+                              <XClose className="size-3.5" strokeWidth={1.6} />
+                            </TooltipTrigger>
+                            <TooltipContent side="top" sideOffset={6}>
+                              Dismiss
+                            </TooltipContent>
+                          </Tooltip>
+                        )}
+
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Button
+                                type="button"
+                                size="icon-sm"
+                                variant="ghost"
+                                disabled={isPromoting}
+                                aria-label={
+                                  inPipeline
+                                    ? `${job.title} in pipeline`
+                                    : `Promote ${job.title} to pipeline`
+                                }
+                                onClick={() => void handleTogglePipeline(job.id)}
+                                className={cn(
+                                  "size-7 transition-colors",
+                                  inPipeline
+                                    ? "bg-primary/10 text-primary hover:bg-primary/15"
+                                    : "text-muted-foreground hover:bg-accent hover:text-primary"
+                                )}
+                              />
+                            }
+                          >
+                            {isPromoting ? (
+                              <RefreshCw01
+                                className="size-3.5 animate-spin"
+                                strokeWidth={1.8}
+                              />
+                            ) : inPipeline ? (
+                              <Check className="size-3.5" strokeWidth={2} />
+                            ) : (
+                              <Plus className="size-3.5" strokeWidth={1.8} />
+                            )}
+                          </TooltipTrigger>
+                          <TooltipContent side="top" sideOffset={6}>
+                            {isPromoting
+                              ? "Updating..."
+                              : inPipeline
+                                ? "In pipeline (click to move back)"
+                                : "Promote to pipeline"}
+                          </TooltipContent>
+                        </Tooltip>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         )}
       </div>
 
@@ -2030,16 +2463,26 @@ export function JobsWorkspace({
         {toast ? (
           <motion.div
             key={toast.id}
-            role="status"
+            role={toast.tone === "error" ? "alert" : "status"}
             aria-live="polite"
             initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 10 }}
             animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
             exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
             transition={{ duration: reducedMotion ? 0 : 0.16, ease: "easeOut" }}
-            className="fixed bottom-5 left-5 z-[110] flex items-center gap-3 rounded-md border border-border bg-popover/95 px-3.5 py-2 text-xs shadow-lg backdrop-blur-md"
+            className={cn(
+              "fixed bottom-5 left-5 z-[110] flex items-center gap-3 rounded-md border px-3.5 py-2 text-xs shadow-lg backdrop-blur-md",
+              toast.tone === "error"
+                ? "border-destructive/40 bg-destructive/12 text-destructive"
+                : "border-border bg-popover/95 text-foreground"
+            )}
           >
-            <span className="size-1.5 shrink-0 rounded-full bg-primary" />
-            <span className="text-foreground">{toast.message}</span>
+            <span
+              className={cn(
+                "size-1.5 shrink-0 rounded-full",
+                toast.tone === "error" ? "bg-destructive" : "bg-primary"
+              )}
+            />
+            <span>{toast.message}</span>
             {toast.href && toast.linkLabel && (
               <Link
                 href={toast.href}

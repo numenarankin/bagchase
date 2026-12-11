@@ -326,6 +326,7 @@ ${voiceRules || "- Concise, direct, and respectful of executive time."}
 
 ${fewShotExamples ? `User's Past Actually-Sent Emails (mirror this voice):\n${fewShotExamples}` : ""}`,
         temperature: 0.4,
+        maxOutputTokens: 4096,
       });
 
       draft = {

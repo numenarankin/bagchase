@@ -360,9 +360,23 @@ export async function resetPasswordAction(input: {
     return { ok: false, error: "Authentication service is unavailable." };
   }
 
-  await supabase.auth.resetPasswordForEmail(parsed.data.email, {
+  const { error } = await supabase.auth.resetPasswordForEmail(parsed.data.email, {
     redirectTo: `${AUTH_SITE_URL}/auth/callback?next=/settings`,
   });
+
+  if (error) {
+    const msg = error.message.toLowerCase();
+    if (msg.includes("rate") || msg.includes("limit") || msg.includes("seconds")) {
+      return {
+        ok: false,
+        error: "Too many reset requests. Please wait a minute and try again.",
+      };
+    }
+    return {
+      ok: false,
+      error: "Unable to send password reset email right now. Please try again shortly.",
+    };
+  }
 
   return {
     ok: true,

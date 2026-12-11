@@ -374,7 +374,7 @@ export async function loadJobsWorkspaceData(): Promise<JobsWorkspaceHydration> {
       .eq("user_id", user.id)
       .order("priority_score", { ascending: false })
       .order("discovered_at", { ascending: false })
-      .limit(120),
+      .limit(500),
     supabase
       .from("opportunities")
       .select("id, code, discovered_job_id")

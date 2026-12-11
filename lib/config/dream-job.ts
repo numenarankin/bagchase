@@ -297,7 +297,10 @@ export async function distillDreamJobPrompt(
     "- mustHaves: hard requirements (work mode, W-2/employment type, healthcare/benefits, direct-hire vs agency, comp floor, scope).",
     "- idealTraits: desirable leadership style, team culture, responsibilities, and positive signals.",
     "- redFlags: disqualifiers to penalize or exclude (e.g., VA/staffing mills, 1099 without benefits, hybrid disguised as remote, under-floor pay).",
-    "- searchQueries: 3–5 concrete natural-language queries ready for Exa semantic search and LinkedIn Jobs.",
+    "- searchQueries: 4–6 clean, industry-broad search queries ready for LinkedIn/Indeed aggregators and Exa search.",
+    "CRITICAL RULES FOR searchQueries:",
+    "1. NEVER inject 'startup', 'venture-backed', 'SaaS', 'tech', or 'Chief of Staff' unless the candidate EXPLICITLY wrote those words. 'High-growth company' spans ALL industries (healthcare, finance, insurance, consumer, real estate, professional services, enterprise, nonprofits, tech).",
+    "2. Keep queries clean and job-board friendly (e.g. 'Executive Assistant remote', 'Senior Executive Assistant remote W-2', 'Executive Business Partner remote', 'C-Suite Executive Assistant remote') — do NOT stuff long boolean clauses or salary strings into aggregator queries because job boards drop matches when queries are overly narrow.",
     "Keep each chip crisp (under 10–14 words), faithful to what the candidate wrote, and never invent engineering/tech requirements unless the prompt asks for them.",
   ].join("\n");
 

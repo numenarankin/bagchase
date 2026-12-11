@@ -1,5 +1,6 @@
 import "server-only";
 
+import { executeComposioSessionTool } from "@/lib/composio/session";
 import { getEnv, isComposioConfigured, isFirecrawlConfigured } from "@/lib/env";
 import {
   canonicalizeJobUrl,
@@ -230,32 +231,26 @@ async function executeComposioFirecrawlSearch(
       };
     }
 
-    const execRes = await fetch(
-      `https://backend.composio.dev/api/v3/tools/execute/${encodeURIComponent(searchTool.slug)}`,
-      {
-        method: "POST",
-        headers: {
-          "x-api-key": apiKey,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          user_id: userId,
-          arguments: { query: `${query} remote job`, limit },
-        }),
-        signal: AbortSignal.timeout(15_000),
-      }
-    );
+    const exec = await executeComposioSessionTool({
+      composioApiKey: apiKey,
+      userId,
+      toolkitSlug: "firecrawl",
+      toolSlug: searchTool.slug,
+      arguments: { query: `${query} remote job`, limit },
+      estimatedCostUsd: 0.004,
+      timeoutMs: 12_000,
+    });
 
-    if (!execRes.ok) {
+    if (!exec.ok || !exec.data) {
       return {
         jobs: [],
         mode: "skipped",
         skipped: true,
-        reason: `Composio Firecrawl execution skipped (HTTP ${execRes.status}).`,
+        reason: exec.errorMessage ?? `Composio Firecrawl execution skipped (HTTP ${exec.status}).`,
       };
     }
 
-    const execPayload = (await execRes.json()) as {
+    const execPayload = exec.data as {
       data?: { data?: FirecrawlSearchItem[]; results?: FirecrawlSearchItem[] };
       successful?: boolean;
     };

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { generateStructuredJson } from "@/lib/ai/openrouter";
 import { isOpenRouterConfigured } from "@/lib/env";
@@ -44,8 +45,13 @@ export async function POST(request: Request) {
     );
   }
 
-  const { baseVariantId, opportunityId, discoveredJobId, forceRegenerate } =
-    parsed.data;
+  const {
+    baseVariantId,
+    opportunityId,
+    discoveredJobId,
+    customJob,
+    forceRegenerate,
+  } = parsed.data;
 
   const [variantRes, contextRes, configRes] = await Promise.all([
     supabase
@@ -144,6 +150,28 @@ export async function POST(request: Request) {
       jobRow as Record<string, unknown>,
       variant.id
     );
+  } else if (customJob) {
+    targetRole = {
+      id: "__custom__",
+      opportunityId: null,
+      discoveredJobId: null,
+      isInboxJob: false,
+      company: customJob.company,
+      companyDomain: "",
+      title: customJob.title,
+      location: customJob.location?.trim() || "Remote",
+      remoteMode: "Remote",
+      compRange: "Comp unlisted",
+      compMidK: 100,
+      stage: "Saved",
+      recommendedArchetype: variant.archetype,
+      preferredVariantId: variant.id,
+      requiredSkills: [],
+      preferredSignals: [],
+      roleSummary: customJob.description.slice(0, 360),
+      description: customJob.description,
+      tweaks: [],
+    };
   }
 
   if (!targetRole) {
@@ -153,8 +181,10 @@ export async function POST(request: Request) {
     );
   }
 
+  const isCustomTarget = !resolvedOpportunityId && !resolvedDiscoveredJobId;
+
   // Return cached pending suggestions if content hash matches and not regenerating
-  if (!forceRegenerate) {
+  if (!forceRegenerate && !isCustomTarget) {
     let existingQuery = supabase
       .from("resume_tailoring_suggestions")
       .select("*")
@@ -246,6 +276,7 @@ export async function POST(request: Request) {
     feature: "resume_tailor_suggest",
     userId: user.id,
     zdr: true,
+    maxOutputTokens: 4096,
     schema: aiTailorOutputSchema,
     schemaName: "ResumeTailoringPlan",
     system: [
@@ -295,21 +326,6 @@ export async function POST(request: Request) {
       .filter(Boolean)
       .join("\n"),
   });
-
-  // Clear older pending tweaks for this (baseVariantId, target)
-  let clearQuery = supabase
-    .from("resume_tailoring_suggestions")
-    .delete()
-    .eq("user_id", user.id)
-    .eq("base_variant_id", variant.id)
-    .eq("status", "pending");
-
-  if (resolvedOpportunityId) {
-    clearQuery = clearQuery.eq("opportunity_id", resolvedOpportunityId);
-  } else if (resolvedDiscoveredJobId) {
-    clearQuery = clearQuery.eq("discovered_job_id", resolvedDiscoveredJobId);
-  }
-  await clearQuery;
 
   const validNoteIds = new Set(activeNotes.map((n) => n.id));
   const rowsToInsert = object.tweaks.map((tw) => {
@@ -364,15 +380,6 @@ export async function POST(request: Request) {
     };
   });
 
-  const { data: insertedTweaks, error: insertErr } = await supabase
-    .from("resume_tailoring_suggestions")
-    .insert(rowsToInsert)
-    .select("*");
-
-  if (insertErr) {
-    return NextResponse.json({ error: insertErr.message }, { status: 500 });
-  }
-
   const deterministic = evaluateResumeForRole(variant, targetRole, contextItems);
   const skillsScore = Math.round(object.skillsScore);
   const evaluation: MatchEvaluation = {
@@ -387,6 +394,55 @@ export async function POST(request: Request) {
     evaluatorKind: "llm",
     scoredAt: new Date().toISOString(),
   };
+
+  if (isCustomTarget) {
+    // Ephemeral tweaks for custom pasted JD (resume_tailoring_suggestions requires opp or job FK)
+    const customTweaks: ResumeTweak[] = rowsToInsert.map((r, idx) => ({
+      id: `custom-tweak-${idx + 1}-${crypto.randomUUID().slice(0, 8)}`,
+      roleId: "__custom__",
+      sectionLabel: r.section_label,
+      title: r.title,
+      rationale: r.rationale,
+      groundedIn: r.grounded_in,
+      sourceContextNoteId: r.source_context_note_id,
+      scoreLift: r.score_lift,
+      before: r.before_text,
+      after: r.after_text,
+      target: r.target_spec,
+      status: "pending",
+    }));
+
+    return NextResponse.json({
+      tweaks: customTweaks,
+      evaluation,
+      cached: false,
+      modelId,
+    });
+  }
+
+  // Clear older pending tweaks for this (baseVariantId, target)
+  let clearQuery = supabase
+    .from("resume_tailoring_suggestions")
+    .delete()
+    .eq("user_id", user.id)
+    .eq("base_variant_id", variant.id)
+    .eq("status", "pending");
+
+  if (resolvedOpportunityId) {
+    clearQuery = clearQuery.eq("opportunity_id", resolvedOpportunityId);
+  } else if (resolvedDiscoveredJobId) {
+    clearQuery = clearQuery.eq("discovered_job_id", resolvedDiscoveredJobId);
+  }
+  await clearQuery;
+
+  const { data: insertedTweaks, error: insertErr } = await supabase
+    .from("resume_tailoring_suggestions")
+    .insert(rowsToInsert)
+    .select("*");
+
+  if (insertErr) {
+    return NextResponse.json({ error: insertErr.message }, { status: 500 });
+  }
 
   // Persist fresh LLM score
   let delScore = supabase

@@ -33,7 +33,7 @@ function sanitizeSearchTerm(raw: string): string {
   return raw
     .trim()
     .slice(0, 100)
-    .replace(/[(),]/g, " ")
+    .replace(/[(),*]/g, " ")
     .replace(/\\/g, "")
     .replace(/[%_]/g, "\\$&")
     .replace(/\s+/g, " ")

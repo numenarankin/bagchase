@@ -102,7 +102,7 @@ export function DreamJobCard({
         body: JSON.stringify({ dreamJobPrompt: cleaned }),
       });
 
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         rubric?: DreamJobRubric;
         hasEmbedding?: boolean;
@@ -114,7 +114,8 @@ export function DreamJobCard({
 
       if (!res.ok || !data.rubric) {
         setWarningMessage(
-          data.error || "Could not analyze Dream Job prompt right now."
+          data.error ||
+            `Could not analyze Dream Job prompt right now (HTTP ${res.status}).`
         );
         return;
       }
@@ -244,7 +245,7 @@ export function DreamJobCard({
           </div>
         ) : null}
 
-        {/* Distilled Editable Rubric Chips (2x2 Grid) */}
+        {/* Distilled Editable Rubric List Cards (2x2 Grid) */}
         <div className="grid grid-cols-1 gap-3 pt-1 md:grid-cols-2">
           {RUBRIC_BUCKETS.map((bucket) => {
             const items = rubric[bucket.key];
@@ -255,47 +256,55 @@ export function DreamJobCard({
               >
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
-                      {bucket.label}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={cn(
+                          "size-1.5 rounded-full",
+                          bucket.tone === "positive" && "bg-primary",
+                          bucket.tone === "negative" && "bg-destructive",
+                          bucket.tone === "mono" && "bg-violet-500",
+                          bucket.tone === "default" && "bg-sky-500"
+                        )}
+                      />
+                      <span className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
+                        {bucket.label}
+                      </span>
+                    </div>
                     <span className="font-mono text-[10px] text-muted-foreground/80">
                       {items.length}
                     </span>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {items.length === 0 ? (
-                      <span className="font-mono text-[11px] text-muted-foreground/70">
-                        None yet — click Re-analyze or add manually
-                      </span>
-                    ) : (
-                      items.map((item) => (
-                        <span
+                  {items.length === 0 ? (
+                    <div className="rounded-[0.15rem] border border-dashed border-border/60 px-2.5 py-2 font-mono text-[11px] text-muted-foreground/70">
+                      None yet — click Re-analyze or add manually
+                    </div>
+                  ) : (
+                    <ul className="divide-y divide-border/50 rounded-[0.15rem] border border-border/60 bg-background/70">
+                      {items.map((item) => (
+                        <li
                           key={item}
-                          className={cn(
-                            "inline-flex items-center gap-1.5 rounded-[0.15rem] border px-2 py-0.5 text-[12px]",
-                            bucket.tone === "positive" &&
-                              "border-primary/40 bg-primary/10 text-foreground",
-                            bucket.tone === "negative" &&
-                              "border-destructive/40 bg-destructive/10 text-foreground",
-                            bucket.tone === "mono" &&
-                              "border-border/70 bg-muted/50 font-mono text-[11px] text-foreground",
-                            bucket.tone === "default" &&
-                              "border-border/70 bg-muted/40 text-foreground"
-                          )}
+                          className="flex items-start justify-between gap-2 px-2.5 py-1.5 text-[12px] leading-snug"
                         >
-                          <span>{item}</span>
+                          <span
+                            className={cn(
+                              "text-foreground",
+                              bucket.tone === "mono" && "font-mono text-[11px]"
+                            )}
+                          >
+                            {item}
+                          </span>
                           <button
                             type="button"
                             aria-label={`Remove ${item}`}
                             onClick={() => removeChip(bucket.key, item)}
-                            className="cursor-pointer text-muted-foreground transition-colors hover:text-foreground"
+                            className="mt-0.5 shrink-0 cursor-pointer text-muted-foreground transition-colors hover:text-destructive"
                           >
                             <XIcon className="size-3" />
                           </button>
-                        </span>
-                      ))
-                    )}
-                  </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-1.5 pt-1">

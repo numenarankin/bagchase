@@ -134,9 +134,11 @@ function OutreachFormBody({
           voiceProfile: nextVoice,
         }),
       });
-      const json = (await res.json()) as DraftApiResponse;
+      const json = (await res.json().catch(() => ({}))) as DraftApiResponse;
       if (!res.ok || !json.draft) {
-        setError(json.error ?? "Could not generate outreach draft.");
+        setError(
+          json.error ?? `Could not generate outreach draft (HTTP ${res.status}).`
+        );
         return;
       }
 
@@ -172,10 +174,13 @@ function OutreachFormBody({
             voiceProfile: "Warm & Direct",
           }),
         });
-        const json = (await res.json()) as DraftApiResponse;
+        const json = (await res.json().catch(() => ({}))) as DraftApiResponse;
         if (controller.signal.aborted) return;
         if (!res.ok || !json.draft) {
-          setError(json.error ?? "Could not generate outreach draft.");
+          setError(
+            json.error ??
+              `Could not generate outreach draft (HTTP ${res.status}).`
+          );
           return;
         }
 
@@ -232,12 +237,14 @@ function OutreachFormBody({
           companionLinkedinDm: companionDm.trim() || undefined,
         }),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         outboundQueueHref?: string;
         error?: string;
       };
       if (!res.ok) {
-        setError(json.error ?? "Failed to queue outreach draft.");
+        setError(
+          json.error ?? `Failed to queue outreach draft (HTTP ${res.status}).`
+        );
         return;
       }
 
@@ -285,9 +292,11 @@ function OutreachFormBody({
           companionLinkedinDm: dmPayload,
         }),
       });
-      const json = (await res.json()) as { error?: string };
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        setError(json.error ?? "Failed to log LinkedIn touchpoint.");
+        setError(
+          json.error ?? `Failed to log LinkedIn touchpoint (HTTP ${res.status}).`
+        );
         return;
       }
       onOutreachSaved(contact.id, "Intro Requested");
@@ -603,9 +612,21 @@ function OutreachFormBody({
             </div>
 
             {error && (
-              <p className="rounded border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
-                {error}
-              </p>
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+              >
+                <span>{error}</span>
+                {!body.trim() && !loadingDraft && (
+                  <button
+                    type="button"
+                    onClick={() => void fetchDraft(voice)}
+                    className="shrink-0 cursor-pointer font-medium underline underline-offset-2"
+                  >
+                    Retry draft
+                  </button>
+                )}
+              </div>
             )}
           </>
         )}

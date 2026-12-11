@@ -216,8 +216,19 @@ export function NetworkWorkspace({
         const res = await fetch(`/api/network/contacts?${sp.toString()}`, {
           cache: "no-store",
         });
-        if (!res.ok) return;
-        const json = (await res.json()) as {
+        if (!res.ok) {
+          const errJson = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          setBanner({
+            tone: "warning",
+            message:
+              errJson.error ??
+              `Could not load contacts directory (HTTP ${res.status}).`,
+          });
+          return;
+        }
+        const json = (await res.json().catch(() => ({}))) as {
           contacts?: NetworkContact[];
           totalCount?: number;
           page?: number;
@@ -377,12 +388,14 @@ export function NetworkWorkspace({
     });
   };
 
-  const handleSyncNow = async () => {
-    if (isSyncing || initialData.persistenceMode !== "supabase") return;
+  const handleSyncNow = async (): Promise<{ ok: boolean; message: string }> => {
+    if (isSyncing || initialData.persistenceMode !== "supabase") {
+      return { ok: false, message: "Sync is currently unavailable." };
+    }
     setIsSyncing(true);
     try {
       const res = await fetch("/api/network/sync", { method: "POST" });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         gmailMining?: {
           scannedMessages: number;
           createdCount: number;
@@ -393,11 +406,9 @@ export function NetworkWorkspace({
         error?: string;
       };
       if (!res.ok) {
-        setBanner({
-          tone: "warning",
-          message: json.error ?? "Failed to sync network.",
-        });
-        return;
+        const msg = json.error ?? `Failed to sync network (HTTP ${res.status}).`;
+        setBanner({ tone: "warning", message: msg });
+        return { ok: false, message: msg };
       }
       if (json.integrations) setIntegrations(json.integrations);
       await refreshGraphFromServer();
@@ -405,14 +416,15 @@ export function NetworkWorkspace({
         await fetchDirectoryPage(directoryPage, filters);
       }
       const gm = json.gmailMining;
-      setBanner({
-        tone: "success",
-        message: gm
-          ? `Synced Gmail (${gm.scannedMessages} msgs scanned · ${gm.createdCount} added · ${gm.updatedCount} updated · ${gm.relationshipsCreated} CC bridges).`
-          : "Network graph synced and opportunity tiers refreshed.",
-      });
+      const msg = gm
+        ? `Synced Gmail (${gm.scannedMessages} msgs scanned · ${gm.createdCount} added · ${gm.updatedCount} updated · ${gm.relationshipsCreated} CC bridges).`
+        : "Network graph synced and opportunity tiers refreshed.";
+      setBanner({ tone: "success", message: msg });
+      return { ok: true, message: msg };
     } catch {
-      setBanner({ tone: "warning", message: "Network error during sync." });
+      const msg = "Network error during sync.";
+      setBanner({ tone: "warning", message: msg });
+      return { ok: false, message: msg };
     } finally {
       setIsSyncing(false);
     }
@@ -427,7 +439,7 @@ export function NetworkWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ force, recomputeAffinity: true }),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         contact?: NetworkContact;
         verification?: {
           note?: string;
@@ -440,7 +452,8 @@ export function NetworkWorkspace({
       if (!res.ok) {
         setBanner({
           tone: "warning",
-          message: json.error ?? "Email verification failed.",
+          message:
+            json.error ?? `Email verification failed (HTTP ${res.status}).`,
         });
         return;
       }
@@ -465,18 +478,39 @@ export function NetworkWorkspace({
 
   const handleSelectBridgeRoute = async (bridgeId: string) => {
     if (!effectiveSelectedContact) return;
+    const prevBridgeId = preferredBridgeByTarget[effectiveSelectedContact.id];
     setPreferredBridgeByTarget((prev) => ({
       ...prev,
       [effectiveSelectedContact.id]: bridgeId,
     }));
     try {
-      await fetch(`/api/network/contacts/${effectiveSelectedContact.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ preferredBridgeId: bridgeId }),
-      });
+      const res = await fetch(
+        `/api/network/contacts/${effectiveSelectedContact.id}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preferredBridgeId: bridgeId }),
+        }
+      );
+      if (!res.ok) {
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        setPreferredBridgeByTarget((prev) => {
+          const next = { ...prev };
+          if (prevBridgeId) next[effectiveSelectedContact.id] = prevBridgeId;
+          else delete next[effectiveSelectedContact.id];
+          return next;
+        });
+        setBanner({
+          tone: "warning",
+          message:
+            json.error ?? `Could not save preferred bridge (HTTP ${res.status}).`,
+        });
+      }
     } catch {
-      // Non-fatal UI preference sync
+      setBanner({
+        tone: "warning",
+        message: "Network error saving preferred bridge route.",
+      });
     }
   };
 
@@ -495,12 +529,28 @@ export function NetworkWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ outreachStatus: status }),
       });
-      const json = (await res.json()) as { contact?: NetworkContact };
-      if (res.ok && json.contact) {
+      const json = (await res.json().catch(() => ({}))) as {
+        contact?: NetworkContact;
+        error?: string;
+      };
+      if (!res.ok) {
+        if (existing) upsertContactInState(existing);
+        setBanner({
+          tone: "warning",
+          message:
+            json.error ?? `Could not update contact status (HTTP ${res.status}).`,
+        });
+        return;
+      }
+      if (json.contact) {
         upsertContactInState(json.contact);
       }
     } catch {
-      // Retain optimistic state or refresh on next sync
+      if (existing) upsertContactInState(existing);
+      setBanner({
+        tone: "warning",
+        message: "Network error updating contact status.",
+      });
     }
   };
 
@@ -698,18 +748,21 @@ export function NetworkWorkspace({
             onResetFilters={() => handleFiltersChange(DEFAULT_FILTERS)}
             onSwitchToDirectory={() => setViewMode("directory")}
             onOpenIntegrations={() => setIntegrationsOpen(true)}
+            onOpenAddContact={() => setAddContactOpen(true)}
           />
-          <ContactInspector
-            candidateNode={initialData.candidateNode}
-            contact={effectiveSelectedContact}
-            warmPath={activeWarmPath}
-            opportunities={opportunities}
-            verifyingContactId={verifyingContactId}
-            onSelectBridge={(id) => void handleSelectBridgeRoute(id)}
-            onVerifyEmail={handleVerifyEmail}
-            onOpenOutreach={handleOpenOutreach}
-            onUpdateStatus={handleUpdateStatus}
-          />
+          {totalContactsCount > 0 && (
+            <ContactInspector
+              candidateNode={initialData.candidateNode}
+              contact={effectiveSelectedContact}
+              warmPath={activeWarmPath}
+              opportunities={opportunities}
+              verifyingContactId={verifyingContactId}
+              onSelectBridge={(id) => void handleSelectBridgeRoute(id)}
+              onVerifyEmail={handleVerifyEmail}
+              onOpenOutreach={handleOpenOutreach}
+              onUpdateStatus={handleUpdateStatus}
+            />
+          )}
         </div>
       ) : (
         <DirectoryTable
@@ -721,12 +774,15 @@ export function NetworkWorkspace({
           pageSize={directoryPageSize}
           totalCount={directoryTotalCount}
           totalPages={directoryTotalPages}
+          totalContactsCount={totalContactsCount}
           verifyingContactId={verifyingContactId}
           onPageChange={setDirectoryPage}
           onInspectInGraph={handleInspectFromTable}
           onVerifyEmail={handleVerifyEmail}
           onOpenOutreach={handleOpenOutreach}
           onResetFilters={() => handleFiltersChange(DEFAULT_FILTERS)}
+          onOpenIntegrations={() => setIntegrationsOpen(true)}
+          onOpenAddContact={() => setAddContactOpen(true)}
         />
       )}
 

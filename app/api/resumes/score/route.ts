@@ -155,6 +155,7 @@ export async function POST(request: Request) {
         feature: "resume_score",
         userId: user.id,
         zdr: true,
+        maxOutputTokens: 4096,
         schema: aiScoreOutputSchema,
         schemaName: "ResumeMatchScore",
         system: [

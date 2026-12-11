@@ -17,9 +17,11 @@ const PILL_BASE =
 export function RemoteVerificationPill({
   verification,
   remoteStatus,
+  compact = false,
 }: {
   verification: RemoteVerification;
   remoteStatus: string;
+  compact?: boolean;
 }) {
   if (verification === "true_remote") {
     return (
@@ -29,25 +31,27 @@ export function RemoteVerificationPill({
           "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
         )}
       >
-        True Remote
+        {compact ? "Remote" : "True Remote"}
       </span>
     );
   }
   if (verification === "state_restricted") {
     return (
       <span
+        title="State-restricted remote"
         className={cn(
           PILL_BASE,
           "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400"
         )}
       >
-        State-Restricted
+        {compact ? "State-Ltd" : "State-Restricted"}
       </span>
     );
   }
   if (verification === "hybrid_disguised") {
     return (
       <span
+        title="Hybrid / in-office requirement detected"
         className={cn(
           PILL_BASE,
           "border-destructive/40 bg-destructive/10 text-destructive"
@@ -85,10 +89,12 @@ export function EmploymentHealthcarePill({
   employmentType,
   healthcareStatus,
   benefitsSummary,
+  compact = false,
 }: {
   employmentType: EmploymentType;
   healthcareStatus: HealthcareStatus;
   benefitsSummary?: string | null;
+  compact?: boolean;
 }) {
   if (employmentType === "contract_1099") {
     return (
@@ -99,7 +105,7 @@ export function EmploymentHealthcarePill({
           "border-destructive/40 bg-destructive/10 text-destructive"
         )}
       >
-        1099 · No Benefits
+        {compact ? "1099" : "1099 · No Benefits"}
       </span>
     );
   }
@@ -126,7 +132,11 @@ export function EmploymentHealthcarePill({
           "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
         )}
       >
-        {employmentType === "w2_part_time" ? "W-2 PT" : "W-2"} + Healthcare
+        {compact
+          ? employmentType === "w2_part_time"
+            ? "W-2 PT+HC"
+            : "W-2 + HC"
+          : `${employmentType === "w2_part_time" ? "W-2 PT" : "W-2"} + Healthcare`}
       </span>
     );
   }
@@ -140,7 +150,7 @@ export function EmploymentHealthcarePill({
           "border-destructive/40 bg-destructive/10 text-destructive"
         )}
       >
-        No Healthcare
+        {compact ? "No HC" : "No Healthcare"}
       </span>
     );
   }
@@ -153,9 +163,13 @@ export function EmploymentHealthcarePill({
         "border-border/70 bg-muted/40 text-muted-foreground"
       )}
     >
-      {employmentType === "w2_full_time"
-        ? "W-2 · Unlisted"
-        : "Benefits Unlisted"}
+      {compact
+        ? employmentType === "w2_full_time"
+          ? "W-2"
+          : "HC Unlisted"
+        : employmentType === "w2_full_time"
+          ? "W-2 · Unlisted"
+          : "Benefits Unlisted"}
     </span>
   );
 }
@@ -200,9 +214,11 @@ export function EmployerKindPill({ employerKind }: { employerKind: EmployerKind 
 export function ConnectionTierPill({
   tier,
   summary,
+  compact = false,
 }: {
   tier: ConnectionTier;
   summary: string | null;
+  compact?: boolean;
 }) {
   if (tier === "direct_1st") {
     return (
@@ -213,7 +229,9 @@ export function ConnectionTierPill({
           "max-w-[220px] truncate border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
         )}
       >
-        <span className="truncate">{summary || "1st-Degree Contact"}</span>
+        <span className="truncate">
+          {compact ? "1st" : summary || "1st-Degree Contact"}
+        </span>
       </span>
     );
   }
@@ -226,7 +244,9 @@ export function ConnectionTierPill({
           "max-w-[220px] truncate border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400"
         )}
       >
-        <span className="truncate">{summary || "2nd-Degree Bridge"}</span>
+        <span className="truncate">
+          {compact ? "2nd Bridge" : summary || "2nd-Degree Bridge"}
+        </span>
       </span>
     );
   }
@@ -240,11 +260,16 @@ export function ConnectionTierPill({
         )}
       >
         <span className="truncate">
-          {summary ? `Affinity · ${summary}` : "Shared Affinity"}
+          {compact
+            ? "Affinity"
+            : summary
+              ? `Affinity · ${summary}`
+              : "Shared Affinity"}
         </span>
       </span>
     );
   }
+  if (compact) return null;
   return (
     <span
       className={cn(

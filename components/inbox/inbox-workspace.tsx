@@ -19,10 +19,14 @@ import {
 } from "lucide-react";
 import {
   ComposeDialog,
+  type ComposeActionResult,
   type ComposePreset,
   type ComposeSendPayload,
 } from "@/components/inbox/compose-dialog";
-import { GmailStatusBanner } from "@/components/inbox/gmail-status-banner";
+import {
+  GmailStatusBanner,
+  type GmailCallbackNotice,
+} from "@/components/inbox/gmail-status-banner";
 import { OutboundReviewQueue } from "@/components/inbox/outbound-review-queue";
 import {
   ThreadList,
@@ -191,8 +195,62 @@ export function InboxWorkspace({
   const threadParam = searchParams.get("thread");
   const opportunityParam = searchParams.get("opportunity");
   const contactParam = searchParams.get("contact");
+  const outboundParam = searchParams.get("outbound");
+  const gmailCallbackParam = searchParams.get("gmail");
   const composeToParam = searchParams.get("composeTo");
   const roleParam = searchParams.get("role");
+
+  const [dismissedGmailParam, setDismissedGmailParam] = useState<string | null>(null);
+  const gmailCallbackNotice = useMemo<GmailCallbackNotice | null>(() => {
+    if (!gmailCallbackParam || gmailCallbackParam === dismissedGmailParam) {
+      return null;
+    }
+    switch (gmailCallbackParam) {
+      case "connected":
+        return {
+          tone: "success",
+          message:
+            "Gmail connected via Composio. Initial 14-day sync is running in the background.",
+        };
+      case "failed":
+        return {
+          tone: "error",
+          message:
+            "Gmail authorization failed or was canceled. Click Connect Gmail to try again.",
+        };
+      case "invalid_state":
+        return {
+          tone: "error",
+          message:
+            "Gmail OAuth state expired or did not match. Please click Connect Gmail again.",
+        };
+      case "incomplete":
+        return {
+          tone: "error",
+          message:
+            "Gmail connection did not finish activating in Composio. Please try connecting again.",
+        };
+      case "unauthorized":
+        return {
+          tone: "error",
+          message:
+            "Please sign in to your BagChase account before completing Gmail OAuth.",
+        };
+      case "setup_required":
+        return {
+          tone: "error",
+          message:
+            "Supabase is not configured yet. Check .env.local before connecting Gmail.",
+        };
+      case "error":
+      default:
+        return {
+          tone: "error",
+          message:
+            "Could not finalize Gmail connection. Please try Connect Gmail again or check Settings.",
+        };
+    }
+  }, [gmailCallbackParam, dismissedGmailParam]);
 
   const [threads, setThreads] = useState<InboxThreadView[]>(initialData.threads);
   const [outboundQueue, setOutboundQueue] = useState<OutboundQueueItem[]>(
@@ -345,16 +403,26 @@ export function InboxWorkspace({
     }
   }, []);
 
-  const refreshOutboundQueue = useCallback(async () => {
-    const res = await fetch("/api/outbound/queue", { cache: "no-store" });
-    if (!res.ok) return;
-    const data = (await res.json()) as {
-      queue?: OutboundQueueItem[];
-      gmail?: GmailHealthView;
-    };
-    if (data.queue) setOutboundQueue(data.queue);
-    if (data.gmail) setGmail(data.gmail);
-  }, []);
+  const refreshOutboundQueue = useCallback(async (): Promise<boolean> => {
+    try {
+      const res = await fetch("/api/outbound/queue", { cache: "no-store" });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(err.error || "Could not refresh outbound queue.");
+        return false;
+      }
+      const data = (await res.json()) as {
+        queue?: OutboundQueueItem[];
+        gmail?: GmailHealthView;
+      };
+      if (data.queue) setOutboundQueue(data.queue);
+      if (data.gmail) setGmail(data.gmail);
+      return true;
+    } catch {
+      showToast("Network error refreshing outbound queue.");
+      return false;
+    }
+  }, [showToast]);
 
   const lastSyncedLabel = formatRelativeSyncedAt(gmail.lastSyncedAt);
 
@@ -537,6 +605,12 @@ export function InboxWorkspace({
         showToast("Deleted permanently");
         void fetch(`/api/inbox/threads/${encodeURIComponent(target.id)}`, {
           method: "DELETE",
+        }).then(async (res) => {
+          if (!res.ok) {
+            const err = (await res.json().catch(() => ({}))) as { error?: string };
+            showToast(err.error || "Could not permanently delete conversation.");
+            await refreshThreadsFromServer();
+          }
         });
       } else {
         updateOne(target.id, (t) => ({ ...t, trashed: true, unread: false }));
@@ -545,7 +619,7 @@ export function InboxWorkspace({
       }
       setMobileShowReader(false);
     },
-    [effectiveSelectedId, threads, updateOne, showToast, patchThreadRemote]
+    [effectiveSelectedId, threads, updateOne, showToast, patchThreadRemote, refreshThreadsFromServer]
   );
 
   const handleSnooze = useCallback(
@@ -669,6 +743,11 @@ export function InboxWorkspace({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: label }),
+      }).then(async (res) => {
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          showToast(err.error || "Could not save label.");
+        }
       });
       if (applyToSelected && selectedThread) {
         const next = Array.from(new Set([...selectedThread.labels, label]));
@@ -676,7 +755,7 @@ export function InboxWorkspace({
         void patchThreadRemote(selectedThread.id, { labels: next });
       }
     },
-    [selectedThread, updateOne, patchThreadRemote]
+    [selectedThread, updateOne, patchThreadRemote, showToast]
   );
 
   const handleSendReply = useCallback(
@@ -737,71 +816,87 @@ export function InboxWorkspace({
   );
 
   const handleSaveReplyDraft = useCallback(
-    async (body: string) => {
-      if (!selectedThread) return;
-      const res = await fetch("/api/inbox/drafts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          opportunityId: selectedThread.opportunityId,
-          to: [selectedThread.fromEmail].filter(Boolean),
-          subject: selectedThread.subject.startsWith("Re:")
-            ? selectedThread.subject
-            : `Re: ${selectedThread.subject}`,
-          body,
-        }),
-      });
-      if (res.ok) {
+    async (body: string): Promise<boolean> => {
+      if (!selectedThread) return false;
+      try {
+        const res = await fetch("/api/inbox/drafts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            opportunityId: selectedThread.opportunityId,
+            to: [selectedThread.fromEmail].filter(Boolean),
+            subject: selectedThread.subject.startsWith("Re:")
+              ? selectedThread.subject
+              : `Re: ${selectedThread.subject}`,
+            body,
+          }),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          showToast(err.error || "Could not save reply draft.");
+          return false;
+        }
         showToast("Saved reply to Drafts");
         await refreshThreadsFromServer();
+        return true;
+      } catch {
+        showToast("Network error saving reply draft.");
+        return false;
       }
     },
     [selectedThread, refreshThreadsFromServer, showToast]
   );
 
   const handleComposeSend = useCallback(
-    async (payload: ComposeSendPayload): Promise<boolean> => {
-      const res = await fetch("/api/inbox/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          draftThreadId: payload.draftThreadId,
-          opportunityId: payload.opportunityId,
-          mode: "new",
-          to: payload.to,
-          cc: payload.cc,
-          bcc: payload.bcc,
-          subject: payload.subject,
-          body: payload.body,
-          attachments: payload.attachments.map((a) => ({
-            bucket: a.storageBucket,
-            path: a.storagePath,
-            filename: a.name,
-            mimeType: a.mimeType,
-          })),
-          scheduledFor: payload.scheduledFor,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        threadId?: string;
-        sentToday?: number;
-        error?: string;
-      };
-      if (!res.ok) {
-        showToast(data.error || "Could not send email.");
-        return false;
+    async (payload: ComposeSendPayload): Promise<ComposeActionResult> => {
+      try {
+        const res = await fetch("/api/inbox/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            draftThreadId: payload.draftThreadId,
+            opportunityId: payload.opportunityId,
+            mode: "new",
+            to: payload.to,
+            cc: payload.cc,
+            bcc: payload.bcc,
+            subject: payload.subject,
+            body: payload.body,
+            attachments: payload.attachments.map((a) => ({
+              bucket: a.storageBucket,
+              path: a.storagePath,
+              filename: a.name,
+              mimeType: a.mimeType,
+            })),
+            scheduledFor: payload.scheduledFor,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          threadId?: string;
+          sentToday?: number;
+          error?: string;
+        };
+        if (!res.ok) {
+          const msg = data.error || `Could not send email (HTTP ${res.status}).`;
+          showToast(msg);
+          return { ok: false, error: msg };
+        }
+        if (typeof data.sentToday === "number") {
+          setGmail((prev) => ({ ...prev, sentToday: data.sentToday! }));
+        }
+        showToast(payload.scheduledFor ? "Email scheduled" : "Email sent via Gmail");
+        await refreshThreadsFromServer();
+        setActiveLabel(null);
+        setFolder(payload.scheduledFor ? "scheduled" : "sent");
+        if (data.threadId) setSelectedId(data.threadId);
+        setMobileShowReader(true);
+        return { ok: true };
+      } catch {
+        const msg = "Network error sending email.";
+        showToast(msg);
+        return { ok: false, error: msg };
       }
-      if (typeof data.sentToday === "number") {
-        setGmail((prev) => ({ ...prev, sentToday: data.sentToday! }));
-      }
-      showToast(payload.scheduledFor ? "Email scheduled" : "Email sent via Gmail");
-      await refreshThreadsFromServer();
-      setActiveLabel(null);
-      setFolder(payload.scheduledFor ? "scheduled" : "sent");
-      if (data.threadId) setSelectedId(data.threadId);
-      setMobileShowReader(true);
-      return true;
     },
     [refreshThreadsFromServer, showToast, setFolder, setSelectedId]
   );
@@ -809,28 +904,35 @@ export function InboxWorkspace({
   const handleSaveDraft = useCallback(
     async (
       payload: Omit<ComposeSendPayload, "scheduledFor" | "attachments">
-    ): Promise<boolean> => {
-      const res = await fetch("/api/inbox/drafts", {
-        method: payload.draftThreadId ? "PATCH" : "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: payload.draftThreadId ?? undefined,
-          opportunityId: payload.opportunityId,
-          to: payload.to,
-          cc: payload.cc,
-          bcc: payload.bcc,
-          subject: payload.subject,
-          body: payload.body,
-        }),
-      });
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { error?: string };
-        showToast(data.error || "Could not save draft.");
-        return false;
+    ): Promise<ComposeActionResult> => {
+      try {
+        const res = await fetch("/api/inbox/drafts", {
+          method: payload.draftThreadId ? "PATCH" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: payload.draftThreadId ?? undefined,
+            opportunityId: payload.opportunityId,
+            to: payload.to,
+            cc: payload.cc,
+            bcc: payload.bcc,
+            subject: payload.subject,
+            body: payload.body,
+          }),
+        });
+        if (!res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          const msg = data.error || `Could not save draft (HTTP ${res.status}).`;
+          showToast(msg);
+          return { ok: false, error: msg };
+        }
+        showToast("Saved to Drafts");
+        await refreshThreadsFromServer();
+        return { ok: true };
+      } catch {
+        const msg = "Network error saving draft.";
+        showToast(msg);
+        return { ok: false, error: msg };
       }
-      showToast("Saved to Drafts");
-      await refreshThreadsFromServer();
-      return true;
     },
     [refreshThreadsFromServer, showToast]
   );
@@ -888,7 +990,8 @@ export function InboxWorkspace({
       }),
     });
     if (!res.ok) {
-      showToast("Bulk update failed.");
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      showToast(err.error || "Bulk update failed.");
     }
     await refreshThreadsFromServer();
   }
@@ -1128,6 +1231,8 @@ export function InboxWorkspace({
         gmail={gmail}
         authenticated={initialData.authenticated}
         setupReason={initialData.setupReason}
+        callbackNotice={gmailCallbackNotice}
+        onDismissCallbackNotice={() => setDismissedGmailParam(gmailCallbackParam)}
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -1339,6 +1444,7 @@ export function InboxWorkspace({
               gmail={gmail}
               timezone={initialData.timezone}
               quickAttachments={quickAttachments}
+              initialOutboundId={outboundParam}
               initialOpportunityId={opportunityParam}
               initialContactId={contactParam}
               onItemSent={(id, sentToday) => {
@@ -1438,6 +1544,8 @@ export function InboxWorkspace({
               >
                 <ThreadReader
                   thread={selectedThread}
+                  gmail={gmail}
+                  hasAnyThreads={visibleThreads.length > 0}
                   allLabels={labels}
                   opportunities={opportunities}
                   quickAttachments={quickAttachments}
@@ -1519,6 +1627,16 @@ export function InboxWorkspace({
                     setComposeOpen(true);
                   }}
                   onOpenShortcuts={() => setShortcutsOpen(true)}
+                  onOpenCompose={() => {
+                    setEditingDraft(null);
+                    setComposePreset(null);
+                    setComposeOpen(true);
+                  }}
+                  onOpenOutboundQueue={() => {
+                    setActiveLabel(null);
+                    setFolder("outbound");
+                    setMobileShowReader(false);
+                  }}
                 />
               </section>
             </div>
@@ -1531,6 +1649,7 @@ export function InboxWorkspace({
         open={composeOpen}
         initialDraft={editingDraft}
         initialPreset={composePreset}
+        gmail={gmail}
         opportunities={opportunities}
         quickAttachments={quickAttachments}
         timezone={initialData.timezone}

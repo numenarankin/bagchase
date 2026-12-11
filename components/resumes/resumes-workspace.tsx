@@ -18,9 +18,10 @@ import {
   Wand2Icon,
 } from "lucide-react";
 import { BrowserPromptDrawer } from "@/components/applications/browser-prompt-drawer";
-import type {
-  BrowserPromptResumeOption,
-  BrowserPromptTargetOption,
+import {
+  DEFAULT_APPLICATION_PROFILE,
+  type BrowserPromptResumeOption,
+  type BrowserPromptTargetOption,
 } from "@/lib/applications/types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -239,6 +240,34 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
   );
 
   const [savingEdit, setSavingEdit] = React.useState(false);
+  const [skillsDraftState, setSkillsDraftState] = React.useState<{
+    source: ResumeVariant | null;
+    text: string;
+  }>({ source: null, text: "" });
+  const skillsDraftText = !inspectingVariant
+    ? ""
+    : skillsDraftState.source === inspectingVariant
+      ? skillsDraftState.text
+      : inspectingVariant.skills.join(", ");
+  const setSkillsDraftText = React.useCallback(
+    (text: string) => {
+      setSkillsDraftState({ source: inspectingVariant, text });
+    },
+    [inspectingVariant]
+  );
+
+  const [settingDefaultId, setSettingDefaultId] = React.useState<string | null>(
+    null
+  );
+  const [deletingVariantId, setDeletingVariantId] = React.useState<
+    string | null
+  >(null);
+  const [restoringRevisionId, setRestoringRevisionId] = React.useState<
+    string | null
+  >(null);
+  const [deletingContextId, setDeletingContextId] = React.useState<
+    string | null
+  >(null);
   const [revisionsState, setRevisionsState] = React.useState<{
     variantId: string | null;
     open: boolean;
@@ -271,6 +300,12 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
   const [loadingRevisions, setLoadingRevisions] = React.useState(false);
 
   // Tailor tab state
+  const [tailorMode, setTailorMode] = React.useState<"pipeline" | "custom">(
+    targetRoles.length > 0 ? "pipeline" : "custom"
+  );
+  const [customTailorCompany, setCustomTailorCompany] = React.useState("");
+  const [customTailorTitle, setCustomTailorTitle] = React.useState("");
+  const [customTailorJd, setCustomTailorJd] = React.useState("");
   const [selectedRoleState, setSelectedRoleState] = React.useState<{
     paramKey: string;
     value: string;
@@ -319,8 +354,39 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
   const [notice, setNotice] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
-  const selectedRole =
-    targetRoles.find((r) => r.id === selectedRoleId) ?? targetRoles[0] ?? null;
+  const selectedRole = React.useMemo(() => {
+    if (tailorMode === "custom") {
+      return {
+        id: "__custom__",
+        opportunityId: null,
+        discoveredJobId: null,
+        isInboxJob: false,
+        company: customTailorCompany.trim() || "Target Company",
+        title: customTailorTitle.trim() || "Executive Assistant",
+        location: "Remote",
+        remoteMode: "Remote" as const,
+        compRange: "Comp unlisted",
+        compMidK: 100,
+        stage: "Saved" as const,
+        recommendedArchetype: "C-Suite Executive Assistant",
+        preferredVariantId: selectedBaseVariantId,
+        requiredSkills: [],
+        preferredSignals: [],
+        roleSummary: customTailorJd.trim().slice(0, 360),
+        description: customTailorJd.trim(),
+        tweaks: [],
+      };
+    }
+    return targetRoles.find((r) => r.id === selectedRoleId) ?? targetRoles[0] ?? null;
+  }, [
+    tailorMode,
+    customTailorCompany,
+    customTailorTitle,
+    customTailorJd,
+    selectedBaseVariantId,
+    targetRoles,
+    selectedRoleId,
+  ]);
 
   const rankedForRole = React.useMemo(() => {
     if (!selectedRole || variants.length === 0) return [];
@@ -431,17 +497,20 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
 
   async function handleSetDefault(variantId: string) {
     setError(null);
+    setNotice(null);
     if (!canPersist) {
       setVariants((prev) =>
         prev.map((v) => ({ ...v, isDefault: v.id === variantId }))
       );
+      setNotice("Default resume updated.");
       return;
     }
+    setSettingDefaultId(variantId);
     try {
       const res = await fetch(`/api/resumes/${variantId}/default`, {
         method: "PATCH",
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         variant?: ResumeVariant;
         error?: string;
       };
@@ -452,29 +521,45 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
       setNotice("Default resume updated.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to set default");
+    } finally {
+      setSettingDefaultId(null);
     }
   }
 
   async function handleDeleteVariant(variantId: string) {
     setError(null);
+    setNotice(null);
+    const targetVariant = variants.find((v) => v.id === variantId);
     if (!canPersist) {
       setVariants((prev) => prev.filter((v) => v.id !== variantId));
       if (inspectingId === variantId) setInspectingId(null);
+      setNotice("Resume variant deleted.");
       return;
     }
+    setDeletingVariantId(variantId);
     try {
       const res = await fetch(`/api/resumes/${variantId}`, {
         method: "DELETE",
       });
+      const j = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        const j = await res.json();
         throw new Error(j.error || "Failed to delete variant");
       }
-      setVariants((prev) => prev.filter((v) => v.id !== variantId));
+      setVariants((prev) => {
+        const remaining = prev.filter((v) => v.id !== variantId);
+        if (targetVariant?.isDefault && remaining.length > 0 && !remaining.some((v) => v.isDefault)) {
+          return remaining.map((v, idx) =>
+            idx === 0 ? { ...v, isDefault: true } : v
+          );
+        }
+        return remaining;
+      });
       if (inspectingId === variantId) setInspectingId(null);
       setNotice("Resume variant deleted.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete");
+    } finally {
+      setDeletingVariantId(null);
     }
   }
 
@@ -483,10 +568,57 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
     setError(null);
     setNotice(null);
 
+    if (!editDraft.name.trim()) {
+      setError("Variant name cannot be empty.");
+      return;
+    }
+
+    const cleanedSkills = skillsDraftText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const cleanedExperience = editDraft.experience
+      .map((exp) => ({
+        ...exp,
+        company: exp.company.trim(),
+        role: exp.role.trim(),
+        period: exp.period.trim(),
+        location: exp.location.trim(),
+        bullets: exp.bullets.map((b) => b.trim()).filter(Boolean),
+      }))
+      .filter((exp) => exp.company || exp.role || exp.bullets.length > 0);
+
+    const cleanedEducation = editDraft.education
+      .map((edu) => ({
+        ...edu,
+        school: edu.school.trim(),
+        degree: edu.degree.trim(),
+        year: edu.year.trim(),
+      }))
+      .filter((edu) => edu.school);
+
+    const cleanedHighlights = editDraft.highlights
+      .map((h) => h.trim())
+      .filter(Boolean);
+
+    const sanitizedDraft: ResumeVariant = {
+      ...editDraft,
+      name: editDraft.name.trim(),
+      version: editDraft.version.trim() || "v1.0",
+      archetype: editDraft.archetype.trim() || "C-Suite Executive Assistant",
+      skills: cleanedSkills,
+      highlights: cleanedHighlights,
+      experience: cleanedExperience,
+      education: cleanedEducation,
+    };
+
     if (!canPersist) {
       setVariants((prev) =>
         prev.map((v) =>
-          v.id === editDraft.id ? { ...editDraft, updatedAt: "Just now" } : v
+          v.id === sanitizedDraft.id
+            ? { ...sanitizedDraft, updatedAt: "Just now" }
+            : v
         )
       );
       setNotice("Changes saved locally (preview mode).");
@@ -495,26 +627,26 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
 
     setSavingEdit(true);
     try {
-      const res = await fetch(`/api/resumes/${editDraft.id}`, {
+      const res = await fetch(`/api/resumes/${sanitizedDraft.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          name: editDraft.name,
-          version: editDraft.version,
-          archetype: editDraft.archetype,
-          candidateName: editDraft.candidateName,
-          headline: editDraft.headline,
-          contactLine: editDraft.contactLine,
-          summary: editDraft.summary,
-          skills: editDraft.skills,
-          highlights: editDraft.highlights,
-          experience: editDraft.experience,
-          education: editDraft.education,
+          name: sanitizedDraft.name,
+          version: sanitizedDraft.version,
+          archetype: sanitizedDraft.archetype,
+          candidateName: sanitizedDraft.candidateName,
+          headline: sanitizedDraft.headline,
+          contactLine: sanitizedDraft.contactLine,
+          summary: sanitizedDraft.summary,
+          skills: sanitizedDraft.skills,
+          highlights: sanitizedDraft.highlights,
+          experience: sanitizedDraft.experience,
+          education: sanitizedDraft.education,
           createRevision,
           changeSummary: createRevision ? "Manual revision snapshot" : "Inline edit",
         }),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         variant?: ResumeVariant;
         error?: string;
       };
@@ -544,10 +676,20 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
     setLoadingRevisions(true);
     try {
       const res = await fetch(`/api/resumes/${variantId}/revisions`);
-      const json = (await res.json()) as { revisions?: ResumeRevision[] };
-      if (res.ok && json.revisions) {
+      const json = (await res.json().catch(() => ({}))) as {
+        revisions?: ResumeRevision[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || "Failed to load revision history");
+      }
+      if (json.revisions) {
         setRevisions(json.revisions);
       }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load revision history"
+      );
     } finally {
       setLoadingRevisions(false);
     }
@@ -556,13 +698,14 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
   async function handleRestoreRevision(variantId: string, revisionId: string) {
     if (!canPersist) return;
     setError(null);
+    setRestoringRevisionId(revisionId);
     try {
       const res = await fetch(`/api/resumes/${variantId}/revisions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ revisionId }),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         variant?: ResumeVariant;
         error?: string;
       };
@@ -576,6 +719,8 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
       void loadRevisions(variantId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to restore");
+    } finally {
+      setRestoringRevisionId(null);
     }
   }
 
@@ -617,6 +762,18 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
     if (!activeBaseVariant || !selectedRole) return;
     setError(null);
     setNotice(null);
+
+    if (tailorMode === "custom") {
+      if (!customTailorCompany.trim() || !customTailorTitle.trim()) {
+        setError("Enter both a Company and Role title before generating tailoring tweaks.");
+        return;
+      }
+      if (customTailorJd.trim().length < 20) {
+        setError("Paste at least 20 characters of the job description to generate grounded tweaks.");
+        return;
+      }
+    }
+
     if (!canPersist) {
       setError(
         "Connect Supabase & OPENROUTER_API_KEY in .env.local to generate grounded AI resume tweaks."
@@ -629,16 +786,28 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
       const res = await fetch("/api/resumes/tailor/suggest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          baseVariantId: activeBaseVariant.id,
-          opportunityId: selectedRole.opportunityId ?? null,
-          discoveredJobId: selectedRole.opportunityId
-            ? null
-            : selectedRole.discoveredJobId ?? null,
-          forceRegenerate,
-        }),
+        body: JSON.stringify(
+          tailorMode === "custom"
+            ? {
+                baseVariantId: activeBaseVariant.id,
+                customJob: {
+                  company: customTailorCompany.trim(),
+                  title: customTailorTitle.trim(),
+                  description: customTailorJd.trim(),
+                },
+                forceRegenerate: true,
+              }
+            : {
+                baseVariantId: activeBaseVariant.id,
+                opportunityId: selectedRole.opportunityId ?? null,
+                discoveredJobId: selectedRole.opportunityId
+                  ? null
+                  : selectedRole.discoveredJobId ?? null,
+                forceRegenerate,
+              }
+        ),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         tweaks?: ResumeTweak[];
         evaluation?: MatchEvaluation;
         error?: string;
@@ -699,16 +868,28 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
       const res = await fetch("/api/resumes/tailor/apply", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          baseVariantId: activeBaseVariant.id,
-          opportunityId: selectedRole.opportunityId ?? null,
-          discoveredJobId: selectedRole.opportunityId
-            ? null
-            : selectedRole.discoveredJobId ?? null,
-          tweakIds: checkedTweakIds,
-        }),
+        body: JSON.stringify(
+          tailorMode === "custom"
+            ? {
+                baseVariantId: activeBaseVariant.id,
+                customJob: {
+                  company: customTailorCompany.trim() || selectedRole.company,
+                  title: customTailorTitle.trim() || selectedRole.title,
+                  description: customTailorJd.trim(),
+                },
+                customTweaks: selectedTweaks,
+              }
+            : {
+                baseVariantId: activeBaseVariant.id,
+                opportunityId: selectedRole.opportunityId ?? null,
+                discoveredJobId: selectedRole.opportunityId
+                  ? null
+                  : selectedRole.discoveredJobId ?? null,
+                tweakIds: checkedTweakIds,
+              }
+        ),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         variant?: ResumeVariant;
         error?: string;
       };
@@ -718,7 +899,9 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
       setVariants((prev) => [json.variant!, ...prev]);
       setJustTailoredVariant(json.variant);
       setNotice(
-        `Created tailored resume "${json.variant.name}" (${json.variant.version}) and linked it to ${selectedRole.company}.`
+        tailorMode === "custom"
+          ? `Created tailored resume "${json.variant.name}" (${json.variant.version}) for ${selectedRole.company}.`
+          : `Created tailored resume "${json.variant.name}" (${json.variant.version}) and linked it to ${selectedRole.company}.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to apply tweaks");
@@ -730,20 +913,28 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
   // Context note CRUD
   async function handleToggleContext(item: CandidateContextItem) {
     const nextActive = !item.active;
+    setError(null);
     setContextItems((prev) =>
       prev.map((c) => (c.id === item.id ? { ...c, active: nextActive } : c))
     );
     if (!canPersist) return;
     try {
-      await fetch(`/api/resumes/context/${item.id}`, {
+      const res = await fetch(`/api/resumes/context/${item.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ active: nextActive }),
       });
-    } catch {
+      if (!res.ok) {
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(json.error || "Failed to update context note");
+      }
+    } catch (err) {
       // revert on failure
       setContextItems((prev) =>
         prev.map((c) => (c.id === item.id ? { ...c, active: item.active } : c))
+      );
+      setError(
+        err instanceof Error ? err.message : "Failed to update context note"
       );
     }
   }
@@ -814,9 +1005,30 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
   }
 
   async function handleDeleteContextNote(id: string) {
-    setContextItems((prev) => prev.filter((c) => c.id !== id));
-    if (!canPersist) return;
-    await fetch(`/api/resumes/context/${id}`, { method: "DELETE" });
+    setError(null);
+    if (!canPersist) {
+      setContextItems((prev) => prev.filter((c) => c.id !== id));
+      setNotice("Context note deleted.");
+      return;
+    }
+    setDeletingContextId(id);
+    try {
+      const res = await fetch(`/api/resumes/context/${id}`, {
+        method: "DELETE",
+      });
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(json.error || "Failed to delete context note");
+      }
+      setContextItems((prev) => prev.filter((c) => c.id !== id));
+      setNotice("Context note deleted.");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to delete context note"
+      );
+    } finally {
+      setDeletingContextId(null);
+    }
   }
 
   const filteredContextItems =
@@ -838,7 +1050,7 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Button size="sm" onClick={() => setNewDialogOpen(true)}>
+          <Button type="button" size="sm" onClick={() => setNewDialogOpen(true)}>
             <PlusIcon className="mr-1.5 size-3.5" />
             Upload / New Resume
           </Button>
@@ -1063,10 +1275,14 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
                           type="button"
                           size="xs"
                           variant="outline"
+                          disabled={restoringRevisionId === rev.id}
                           onClick={() =>
                             handleRestoreRevision(editDraft.id, rev.id)
                           }
                         >
+                          {restoringRevisionId === rev.id && (
+                            <Loader2Icon className="mr-1 size-3 animate-spin" />
+                          )}
                           Restore
                         </Button>
                       </div>
@@ -1183,16 +1399,18 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
                   Core Skills (comma-separated)
                 </span>
                 <Input
-                  value={editDraft.skills.join(", ")}
-                  onChange={(e) =>
+                  value={skillsDraftText}
+                  onChange={(e) => setSkillsDraftText(e.target.value)}
+                  onBlur={() =>
                     setEditDraft({
                       ...editDraft,
-                      skills: e.target.value
+                      skills: skillsDraftText
                         .split(",")
                         .map((s) => s.trim())
                         .filter(Boolean),
                     })
                   }
+                  placeholder="Executive Calendar Management, Board Prep, Travel Logistics, Notion"
                 />
               </label>
 
@@ -1438,7 +1656,7 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
             <p className="mx-auto max-w-md text-xs text-muted-foreground">
               Drop a .pdf or .docx resume and BagChase extracts your experience, skills, and education cleanly so you can tailor versions for every opportunity.
             </p>
-            <Button size="sm" onClick={() => setNewDialogOpen(true)}>
+            <Button type="button" size="sm" onClick={() => setNewDialogOpen(true)}>
               <PlusIcon className="mr-1.5 size-3.5" />
               Upload resume (PDF / DOCX)
             </Button>
@@ -1515,9 +1733,14 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
                             size="xs"
                             variant="ghost"
                             title="Set as default resume"
+                            disabled={settingDefaultId === variant.id}
                             onClick={() => handleSetDefault(variant.id)}
                           >
-                            <StarIcon className="size-3.5" />
+                            {settingDefaultId === variant.id ? (
+                              <Loader2Icon className="size-3.5 animate-spin" />
+                            ) : (
+                              <StarIcon className="size-3.5" />
+                            )}
                           </Button>
                         )}
                         <Button
@@ -1588,9 +1811,14 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
                           size="icon-xs"
                           variant="ghost"
                           aria-label="Delete variant"
+                          disabled={deletingVariantId === variant.id}
                           onClick={() => handleDeleteVariant(variant.id)}
                         >
-                          <Trash2Icon className="size-3.5 text-muted-foreground" />
+                          {deletingVariantId === variant.id ? (
+                            <Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
+                          ) : (
+                            <Trash2Icon className="size-3.5 text-muted-foreground" />
+                          )}
                         </Button>
                       </div>
                     </TableCell>
@@ -1604,129 +1832,248 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
       {/* TAB 2: TAILOR (Grounded OpenRouter Diffs & Score) */}
       {activeTab === "tailor" && (
         <div className="space-y-5">
-          {variants.length === 0 || !selectedRole ? (
-            <div className="rounded-xl border border-dashed border-border bg-card p-8 text-center space-y-2">
+          {variants.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-border bg-card p-8 text-center space-y-2.5">
               <p className="text-sm font-medium text-foreground">
-                {variants.length === 0
-                  ? "Upload a base resume variant first to unlock AI tailoring."
-                  : "Save an opportunity in Pipeline or discover jobs to tailor your resume."}
+                Upload a base resume variant first to unlock AI tailoring.
+              </p>
+              <p className="mx-auto max-w-md text-xs text-muted-foreground">
+                Once you have a base resume, you can tailor it against any Pipeline opportunity or a pasted job description.
               </p>
               <div className="flex justify-center gap-2 pt-1">
-                {variants.length === 0 ? (
-                  <Button size="sm" onClick={() => setNewDialogOpen(true)}>
-                    Upload resume
-                  </Button>
-                ) : (
-                  <Link
-                    href="/jobs"
-                    className="inline-flex h-8 items-center rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground"
-                  >
-                    Browse Jobs →
-                  </Link>
-                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => setNewDialogOpen(true)}
+                >
+                  <PlusIcon className="mr-1.5 size-3.5" />
+                  Upload resume
+                </Button>
               </div>
             </div>
           ) : (
             <>
-              {/* Selectors */}
-              <div className="grid grid-cols-1 gap-3 rounded-xl border border-border bg-card p-4 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <span className="text-xs font-medium text-muted-foreground">
-                    Target Opportunity / Inbox Job
-                  </span>
-                  <Select
-                    value={selectedRole.id}
-                    onValueChange={(v) => {
-                      if (v) {
-                        setSelectedRoleId(v);
+              {/* Target Mode & Selectors */}
+              <div className="rounded-xl border border-border bg-card p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTailorMode("pipeline");
                         setJustTailoredVariant(null);
-                      }
-                    }}
-                  >
-                    <SelectTrigger className="w-full">
-                      <SelectValue>
-                        {selectedRole.company} — {selectedRole.title}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      {targetRoles.map((r) => (
-                        <SelectItem key={r.id} value={r.id}>
-                          {r.company} — {r.title} ({r.isInboxJob ? "Inbox" : r.stage})
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <span className="text-xs font-medium text-muted-foreground">
-                    Base Resume Variant
-                  </span>
-                  <Select
-                    value={activeBaseVariant?.id ?? ""}
-                    onValueChange={(v) => {
-                      if (v) {
-                        setSelectedBaseVariantId(v);
-                        setJustTailoredVariant(null);
-                      }
-                    }}
-                  >
-                    <SelectTrigger className="w-full">
-                      <SelectValue>
-                        {activeBaseVariant
-                          ? `${activeBaseVariant.name} (${activeBaseVariant.version})`
-                          : "Select resume"}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      {rankedForRole.map(({ variant, evaluation }) => (
-                        <SelectItem key={variant.id} value={variant.id}>
-                          {variant.name} ({variant.version}) ·{" "}
-                          {evaluation.overallScore}%
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-
-              {/* Role-Agnostic Evaluation Strip */}
-              {activeEvaluation && (
-                <div className="rounded-xl border border-border bg-card p-4 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <p className="text-xs font-semibold text-foreground">
-                        {selectedRole.company} · {selectedRole.title}
-                      </p>
-                      <p className="text-[11px] text-muted-foreground">
-                        {selectedRole.remoteMode} · {selectedRole.location} ·{" "}
-                        {selectedRole.compRange}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Badge variant="outline" className="text-[11px]">
-                        {activeEvaluation.evaluatorKind === "llm"
-                          ? "AI Rubric Score"
-                          : "Live Preview Score"}
-                      </Badge>
-                      {canPersist && (
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          disabled={scoringAi}
-                          onClick={handleRefreshAiScore}
-                        >
-                          {scoringAi ? (
-                            <Loader2Icon className="mr-1 size-3 animate-spin" />
-                          ) : (
-                            <RefreshCwIcon className="mr-1 size-3" />
-                          )}
-                          AI Score
-                        </Button>
+                      }}
+                      className={cn(
+                        "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors",
+                        tailorMode === "pipeline"
+                          ? "bg-background text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
                       )}
+                    >
+                      From Pipeline ({targetRoles.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTailorMode("custom");
+                        setJustTailoredVariant(null);
+                      }}
+                      className={cn(
+                        "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors",
+                        tailorMode === "custom"
+                          ? "bg-background text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      Paste Custom JD
+                    </button>
+                  </div>
+
+                  {targetRoles.length === 0 && (
+                    <Link
+                      href="/jobs"
+                      className="text-xs font-medium text-muted-foreground hover:text-foreground underline underline-offset-2"
+                    >
+                      Discover jobs in Jobs Inbox →
+                    </Link>
+                  )}
+                </div>
+
+                {tailorMode === "pipeline" && targetRoles.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-border bg-muted/20 p-5 text-center space-y-2.5">
+                    <p className="text-xs font-medium text-foreground">
+                      No saved Pipeline opportunities or Jobs Inbox listings yet
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Switch to Paste Custom JD to tailor immediately, or discover roles in Jobs.
+                    </p>
+                    <div className="flex justify-center gap-2 pt-0.5">
+                      <Button
+                        type="button"
+                        size="xs"
+                        onClick={() => setTailorMode("custom")}
+                      >
+                        Paste Custom JD
+                      </Button>
+                      <Link
+                        href="/jobs"
+                        className="inline-flex h-7 items-center rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground hover:bg-muted"
+                      >
+                        Browse Jobs →
+                      </Link>
                     </div>
                   </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {tailorMode === "pipeline" && selectedRole ? (
+                      <div className="space-y-1.5">
+                        <span className="text-xs font-medium text-muted-foreground">
+                          Target Opportunity / Inbox Job
+                        </span>
+                        <Select
+                          value={selectedRole.id}
+                          onValueChange={(v) => {
+                            if (v) {
+                              setSelectedRoleId(v);
+                              setJustTailoredVariant(null);
+                            }
+                          }}
+                        >
+                          <SelectTrigger className="w-full">
+                            <SelectValue>
+                              {selectedRole.company} — {selectedRole.title}
+                            </SelectValue>
+                          </SelectTrigger>
+                          <SelectContent>
+                            {targetRoles.map((r) => (
+                              <SelectItem key={r.id} value={r.id}>
+                                {r.company} — {r.title} ({r.isInboxJob ? "Inbox" : r.stage})
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <label className="space-y-1">
+                          <span className="text-xs font-medium text-muted-foreground">
+                            Company
+                          </span>
+                          <Input
+                            placeholder="e.g. Stripe"
+                            value={customTailorCompany}
+                            onChange={(e) => setCustomTailorCompany(e.target.value)}
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="text-xs font-medium text-muted-foreground">
+                            Role Title
+                          </span>
+                          <Input
+                            placeholder="e.g. Executive Assistant to CEO"
+                            value={customTailorTitle}
+                            onChange={(e) => setCustomTailorTitle(e.target.value)}
+                          />
+                        </label>
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        Base Resume Variant
+                      </span>
+                      <Select
+                        value={activeBaseVariant?.id ?? ""}
+                        onValueChange={(v) => {
+                          if (v) {
+                            setSelectedBaseVariantId(v);
+                            setJustTailoredVariant(null);
+                          }
+                        }}
+                      >
+                        <SelectTrigger className="w-full">
+                          <SelectValue>
+                            {activeBaseVariant
+                              ? `${activeBaseVariant.name} (${activeBaseVariant.version})`
+                              : "Select resume"}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {(rankedForRole.length > 0
+                            ? rankedForRole.map(({ variant, evaluation }) => ({
+                                variant,
+                                score: evaluation.overallScore,
+                              }))
+                            : variants.map((variant) => ({
+                                variant,
+                                score: null,
+                              }))
+                          ).map(({ variant, score }) => (
+                            <SelectItem key={variant.id} value={variant.id}>
+                              {variant.name} ({variant.version})
+                              {score !== null ? ` · ${score}%` : ""}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    {tailorMode === "custom" && (
+                      <label className="space-y-1.5 sm:col-span-2">
+                        <span className="text-xs font-medium text-muted-foreground">
+                          Job Description
+                        </span>
+                        <Textarea
+                          rows={4}
+                          value={customTailorJd}
+                          onChange={(e) => setCustomTailorJd(e.target.value)}
+                          placeholder="Paste the job description here to get grounded, truthful resume tailoring suggestions…"
+                        />
+                      </label>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {selectedRole && (
+                <>
+                  {/* Role-Agnostic Evaluation Strip */}
+                  {activeEvaluation && (
+                    <div className="rounded-xl border border-border bg-card p-4 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <p className="text-xs font-semibold text-foreground">
+                            {selectedRole.company} · {selectedRole.title}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">
+                            {selectedRole.remoteMode} · {selectedRole.location} ·{" "}
+                            {selectedRole.compRange}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Badge variant="outline" className="text-[11px]">
+                            {activeEvaluation.evaluatorKind === "llm"
+                              ? "AI Rubric Score"
+                              : "Live Preview Score"}
+                          </Badge>
+                          {canPersist && tailorMode === "pipeline" && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={scoringAi}
+                              onClick={handleRefreshAiScore}
+                            >
+                              {scoringAi ? (
+                                <Loader2Icon className="mr-1 size-3 animate-spin" />
+                              ) : (
+                                <RefreshCwIcon className="mr-1 size-3" />
+                              )}
+                              AI Score
+                            </Button>
+                          )}
+                        </div>
+                      </div>
 
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                     {[
@@ -1820,7 +2167,11 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
                       </a>
                     )}
                     <Link
-                      href={`/cover-letters?opportunity=${encodeURIComponent(selectedRole.opportunityId ?? selectedRole.id)}`}
+                      href={
+                        tailorMode === "custom"
+                          ? `/cover-letters?company=${encodeURIComponent(selectedRole.company)}&role=${encodeURIComponent(selectedRole.title)}`
+                          : `/cover-letters?opportunity=${encodeURIComponent(selectedRole.opportunityId ?? selectedRole.id)}`
+                      }
                       className="inline-flex h-7 items-center rounded-md border border-border bg-background px-2.5 text-xs font-medium"
                     >
                       Write cover letter →
@@ -1988,6 +2339,8 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
                   </div>
                 )}
               </div>
+                </>
+              )}
             </>
           )}
         </div>
@@ -2179,7 +2532,7 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
                         )}
                         {item.tags.length > 0 && (
                           <div className="flex flex-wrap gap-1 mt-1.5">
-                            {item.tags.map((tag) => (
+                            {item.tags.slice(0, 4).map((tag) => (
                               <Badge
                                 key={tag}
                                 variant="secondary"
@@ -2188,6 +2541,11 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
                                 {tag}
                               </Badge>
                             ))}
+                            {item.tags.length > 4 && (
+                              <span className="text-[10px] text-muted-foreground self-center pl-0.5">
+                                +{item.tags.length - 4}
+                              </span>
+                            )}
                           </div>
                         )}
                       </TableCell>
@@ -2204,10 +2562,15 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
                           type="button"
                           size="icon-xs"
                           variant="ghost"
+                          disabled={deletingContextId === item.id}
                           onClick={() => handleDeleteContextNote(item.id)}
                           aria-label="Delete context note"
                         >
-                          <Trash2Icon className="size-3.5 text-muted-foreground" />
+                          {deletingContextId === item.id ? (
+                            <Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
+                          ) : (
+                            <Trash2Icon className="size-3.5 text-muted-foreground" />
+                          )}
                         </Button>
                       </TableCell>
                     </TableRow>
@@ -2251,6 +2614,9 @@ export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
         }
         candidateName={profile.fullName}
         candidateEmail={profile.replyToEmail}
+        applicationProfile={
+          initialData.applicationProfile ?? DEFAULT_APPLICATION_PROFILE
+        }
         resumeOptions={browserResumeOptions}
         targetOptions={browserTargetOptions}
         configured={configured}

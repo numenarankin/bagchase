@@ -146,6 +146,7 @@ export async function classifyInboundThread(params: {
       feature: "gmail_thread_classifier",
       schema: ThreadClassificationSchema,
       schemaName: "GmailThreadClassification",
+      maxOutputTokens: 4096,
       system:
         "You classify inbound job-search emails for a candidate's CRM. Identify stage signals (Offer, Interviewing, Lost) conservatively, flag whether the candidate needs to reply, and draft a concise, warm plain-text reply if a reply is warranted.",
       prompt: [
@@ -296,6 +297,7 @@ export async function generateAiReplyDraft(params: {
     userId,
     feature: "inbox_ai_reply",
     temperature: 0.4,
+    maxOutputTokens: 4096,
     system: [
       `You are drafting a plain-text Gmail reply for ${candidateName}.`,
       `Voice style requested: ${voiceStyle} — ${styleGuide[voiceStyle]}`,
@@ -347,6 +349,7 @@ export async function generateFollowUpBumpDraft(params: {
       userId: params.userId,
       feature: "followup_nudge_draft",
       temperature: 0.35,
+      maxOutputTokens: 4096,
       system:
         "Write a polite, concise 40–65 word plain-text follow-up email bump. Output ONLY the email body.",
       prompt: [

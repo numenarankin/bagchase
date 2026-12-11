@@ -353,6 +353,7 @@ export async function loadOutboundQueueForUser(
     .from("outreach_messages")
     .select("*")
     .eq("user_id", userId)
+    .eq("channel", "gmail")
     .eq("status", "draft_ready")
     .order("created_at", { ascending: false })
     .limit(50);

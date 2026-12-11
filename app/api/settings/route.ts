@@ -53,8 +53,17 @@ export async function PATCH(request: Request) {
 
   const parsed = settingsPatchSchema.safeParse(body);
   if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0];
+    const pathLabel = firstIssue?.path?.length
+      ? `${firstIssue.path.join(".")}: `
+      : "";
     return NextResponse.json(
-      { error: "Validation failed", issues: parsed.error.issues },
+      {
+        error: firstIssue
+          ? `${pathLabel}${firstIssue.message}`
+          : "Validation failed",
+        issues: parsed.error.issues,
+      },
       { status: 400 }
     );
   }
@@ -226,20 +235,32 @@ export async function PATCH(request: Request) {
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
           id
         );
-      if (isUuid) {
-        await supabase
-          .from("email_labels")
-          .update({ sync_enabled: enabled })
-          .eq("id", id)
-          .eq("user_id", user.id);
-      } else {
-        await supabase.from("email_labels").upsert(
+      const labelErr = isUuid
+        ? (
+            await supabase
+              .from("email_labels")
+              .update({ sync_enabled: enabled })
+              .eq("id", id)
+              .eq("user_id", user.id)
+          ).error
+        : (
+            await supabase.from("email_labels").upsert(
+              {
+                user_id: user.id,
+                name,
+                sync_enabled: enabled,
+              },
+              { onConflict: "user_id,name" }
+            )
+          ).error;
+
+      if (labelErr) {
+        return NextResponse.json(
           {
-            user_id: user.id,
-            name,
-            sync_enabled: enabled,
+            error: "Failed to update Gmail label sync preference",
+            detail: labelErr.message,
           },
-          { onConflict: "user_id,name" }
+          { status: 500 }
         );
       }
     }
@@ -306,7 +327,7 @@ export async function PATCH(request: Request) {
       }
 
       if (clearPersonalKey) {
-        await admin
+        const { error: clearErr } = await admin
           .from("integration_secrets")
           .update({
             encrypted_api_key: null,
@@ -314,6 +335,12 @@ export async function PATCH(request: Request) {
           })
           .eq("integration_id", upsertedInt.id)
           .eq("user_id", user.id);
+        if (clearErr) {
+          return NextResponse.json(
+            { error: "Failed to clear personal API key", detail: clearErr.message },
+            { status: 500 }
+          );
+        }
         savedKeyLast4 = null;
       } else if (apiKey) {
         if (!isEncryptionConfigured()) {

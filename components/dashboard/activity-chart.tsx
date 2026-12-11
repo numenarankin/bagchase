@@ -375,7 +375,10 @@ export function SearchActivityChart({
           width={size.width}
           height={size.height}
           viewBox={`0 0 ${size.width} ${size.height}`}
-          className="block overflow-visible"
+          className={cn(
+            "block overflow-visible transition-opacity",
+            (!hasActivityData || !hasVisibleSeriesValues) && "opacity-40"
+          )}
           onPointerMove={handlePointerMove}
           onPointerLeave={() => setHoverIdx(null)}
         >
@@ -475,7 +478,7 @@ export function SearchActivityChart({
               left:
                 hovered.x > size.width * 0.65
                   ? Math.max(8, hovered.x - 130)
-                  : Math.min(size.width - 130, hovered.x + 12),
+                  : Math.max(8, Math.min(size.width - 130, hovered.x + 12)),
             }}
           >
             <span className="text-muted-foreground">

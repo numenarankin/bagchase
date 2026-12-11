@@ -52,7 +52,7 @@ export async function POST(request: Request) {
       userId: user.id,
       zdr: true,
       temperature: 0.35,
-      maxOutputTokens: 900,
+      maxOutputTokens: 4096,
       system: [
         "You tighten and de-cliché a candidate's cover letter.",
         "RULES:",

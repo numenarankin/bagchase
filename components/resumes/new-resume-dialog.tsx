@@ -260,6 +260,8 @@ export function NewResumeDialog({
       setError(
         err instanceof Error ? err.message : "Upload and parse failed."
       );
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = "";
     }
   }
 
@@ -269,6 +271,14 @@ export function NewResumeDialog({
       return;
     }
     setError(null);
+    if (!configured || !authenticated) {
+      setRawText(pastedText.trim());
+      if (!name.trim()) setName("Pasted Resume");
+      setSummary(pastedText.trim().slice(0, 500));
+      setParseStage("done");
+      setShowPasteFallback(false);
+      return;
+    }
     setParseStage("structuring");
     try {
       const res = await fetch("/api/resumes/parse", {
@@ -280,11 +290,36 @@ export function NewResumeDialog({
           archetype,
         }),
       });
-      const json = await res.json();
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        storagePath?: string | null;
+        fileName?: string;
+        mimeType?: string;
+        rawText?: string;
+        warnings?: string[];
+        parsed?: {
+          name: string;
+          archetype: string;
+          candidateName: string;
+          headline: string;
+          contactLine: string;
+          summary: string;
+          skills: string[];
+          experience: ResumeExperience[];
+          education: ResumeEducation[];
+        };
+      };
       if (!res.ok || !json.parsed) {
         throw new Error(json.error || "Failed to parse pasted resume text.");
       }
-      hydrateParsedPayload(json);
+      hydrateParsedPayload({
+        storagePath: json.storagePath,
+        fileName: json.fileName,
+        mimeType: json.mimeType,
+        rawText: json.rawText,
+        warnings: json.warnings,
+        parsed: json.parsed,
+      });
       setShowPasteFallback(false);
     } catch (err) {
       setParseStage("error");
@@ -460,6 +495,19 @@ export function NewResumeDialog({
                 )}
                 <Button
                   type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={
+                    parseStage === "uploading" ||
+                    parseStage === "extracting" ||
+                    parseStage === "structuring"
+                  }
+                  onClick={() => setShowPasteFallback((v) => !v)}
+                >
+                  {showPasteFallback ? "Hide paste" : "Paste text"}
+                </Button>
+                <Button
+                  type="button"
                   variant="outline"
                   size="sm"
                   disabled={
@@ -483,20 +531,24 @@ export function NewResumeDialog({
             {showPasteFallback && (
               <div className="mt-3 space-y-2 border-t border-border pt-3">
                 <p className="text-[11px] font-medium text-foreground">
-                  Paste resume text fallback:
+                  Paste resume text to parse with AI:
                 </p>
                 <Textarea
                   rows={4}
                   value={pastedText}
                   onChange={(e) => setPastedText(e.target.value)}
-                  placeholder="Paste your resume text here to structure it automatically…"
+                  placeholder="Paste your full resume text here to extract roles, bullets, skills, and education automatically…"
                 />
                 <Button
                   type="button"
                   size="xs"
                   variant="secondary"
+                  disabled={parseStage === "structuring"}
                   onClick={handleParsePastedText}
                 >
+                  {parseStage === "structuring" && (
+                    <Loader2Icon className="mr-1.5 size-3 animate-spin" />
+                  )}
                   Structure pasted text
                 </Button>
               </div>

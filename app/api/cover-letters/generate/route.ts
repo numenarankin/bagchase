@@ -111,7 +111,7 @@ export async function POST(request: Request) {
     input.templateId
       ? supabase
           .from("cover_letter_templates")
-          .select("id, name, body, structure, word_target")
+          .select("id, user_id, name, body, structure, word_target, use_count")
           .eq("id", input.templateId)
           .maybeSingle()
       : Promise.resolve({ data: null }),
@@ -338,7 +338,7 @@ export async function POST(request: Request) {
     system: systemPrompt,
     prompt: userPrompt,
     temperature: 0.55,
-    maxOutputTokens: 900,
+    maxOutputTokens: 4096,
   });
 
   const groundingMeta: GroundingMeta = {
@@ -350,8 +350,8 @@ export async function POST(request: Request) {
     modelId,
   };
 
-  // Increment template use_count best-effort
-  if (input.templateId && templateRow) {
+  // Increment template use_count best-effort (only for user-owned templates)
+  if (input.templateId && templateRow && templateRow.user_id === user.id) {
     void supabase
       .from("cover_letter_templates")
       .update({ use_count: Number(templateRow.use_count ?? 0) + 1 })
@@ -368,8 +368,19 @@ export async function POST(request: Request) {
           fullText += delta;
           controller.enqueue(sseFrame({ type: "delta", text: delta }));
         }
+        const trimmed = fullText.trim();
+        if (!trimmed) {
+          controller.enqueue(
+            sseFrame({
+              type: "error",
+              error:
+                "The AI model returned an empty cover letter. Please try generating again.",
+            })
+          );
+          return;
+        }
         controller.enqueue(
-          sseFrame({ type: "done", fullText: fullText.trim(), groundingMeta })
+          sseFrame({ type: "done", fullText: trimmed, groundingMeta })
         );
       } catch (err) {
         controller.enqueue(

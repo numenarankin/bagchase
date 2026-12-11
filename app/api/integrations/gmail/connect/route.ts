@@ -181,7 +181,12 @@ export async function POST(req: Request) {
       );
     }
     return NextResponse.json(
-      { error: "Unexpected error initiating Composio Gmail connection." },
+      {
+        error:
+          err instanceof Error && err.message.trim()
+            ? `Failed to initiate Composio Gmail connection: ${err.message}`
+            : "Unexpected error initiating Composio Gmail connection.",
+      },
       { status: 500 }
     );
   }

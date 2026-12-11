@@ -323,6 +323,7 @@ export async function hydrateExternalJobFromUrl(
         feature: "browser_prompt_hydrate_url",
         userId,
         zdr: true,
+        maxOutputTokens: 4096,
         schema: extractedJobSchema,
         schemaName: "HydratedJobPosting",
         system:
@@ -740,6 +741,7 @@ export async function generateBrowserApplicationPrompt(params: {
         feature: "browser_prompt_screening_answers",
         userId,
         zdr: true,
+        maxOutputTokens: 4096,
         schema: screeningAnswersAiSchema,
         schemaName: "PortalScreeningAnswers",
         system: [

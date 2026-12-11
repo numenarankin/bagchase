@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { RefreshCw02, UploadCloud01 } from "@untitledui/icons";
+import { Dataflow03, Plus, RefreshCw02, UploadCloud01 } from "@untitledui/icons";
 import { Button } from "@/components/ui/button";
 import {
   getPrimaryAffinityLabel,
@@ -26,6 +26,7 @@ interface RelationshipGraphProps {
   onResetFilters: () => void;
   onSwitchToDirectory: () => void;
   onOpenIntegrations: () => void;
+  onOpenAddContact: () => void;
 }
 
 interface PositionedNode {
@@ -101,6 +102,7 @@ export function RelationshipGraph({
   onResetFilters,
   onSwitchToDirectory,
   onOpenIntegrations,
+  onOpenAddContact,
 }: RelationshipGraphProps) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
 
@@ -191,28 +193,74 @@ export function RelationshipGraph({
 
   if (isEmpty) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 bg-background p-8 text-center">
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 bg-background p-8 text-center">
         {totalContactsCount === 0 ? (
-          <>
-            <p className="text-sm font-medium text-foreground">
-              Your relationship graph is ready to seed
-            </p>
-            <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
-              Import your LinkedIn <code>Connections.csv</code> (zero ban risk),
-              mine Gmail correspondents, or click{" "}
-              <strong>Enrich Decision Makers</strong> to uncover 1st-degree,
-              2nd-degree bridge, and Shared Affinity (e.g. SMU) paths.
-            </p>
-            <Button
-              type="button"
-              size="sm"
-              onClick={onOpenIntegrations}
-              className="mt-1 h-8 cursor-pointer gap-1.5 text-xs"
-            >
-              <UploadCloud01 className="size-3.5" strokeWidth={1.7} />
-              Import LinkedIn CSV / Configure Sources
-            </Button>
-          </>
+          <div className="flex max-w-lg flex-col items-center gap-3.5">
+            <div className="flex size-11 items-center justify-center rounded-md border border-border/70 bg-muted/40 text-primary">
+              <Dataflow03 className="size-5" strokeWidth={1.6} />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="font-heading text-base font-semibold tracking-tight text-foreground">
+                Seed your relationship &amp; affinity graph
+              </h2>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                Upload LinkedIn&apos;s official <code>Connections.csv</code>{" "}
+                (zero ban risk) or add key contacts directly. BagChase maps
+                1st-degree connections, inferred 2nd-degree bridges, and Shared
+                Affinities (schools, past employers) against every open role.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+              <Button
+                type="button"
+                size="sm"
+                onClick={onOpenIntegrations}
+                className="h-8 cursor-pointer gap-1.5 px-3.5 text-xs"
+              >
+                <UploadCloud01 className="size-3.5" strokeWidth={1.7} />
+                Import LinkedIn Connections.csv
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onOpenAddContact}
+                className="h-8 cursor-pointer gap-1.5 px-3.5 text-xs"
+              >
+                <Plus className="size-3.5" strokeWidth={1.8} />
+                Add Contact
+              </Button>
+            </div>
+            <div className="mt-2 grid w-full grid-cols-1 gap-2 text-left sm:grid-cols-3">
+              <div className="rounded-md border border-border/60 bg-muted/20 p-2.5">
+                <p className="font-mono text-[10px] font-medium uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                  1st-Degree
+                </p>
+                <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
+                  LinkedIn CSV &amp; Gmail correspondents who work at target
+                  companies today.
+                </p>
+              </div>
+              <div className="rounded-md border border-border/60 bg-muted/20 p-2.5">
+                <p className="font-mono text-[10px] font-medium uppercase tracking-wider text-primary">
+                  2nd-Deg Bridges
+                </p>
+                <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
+                  Auto-inferred warm intro routes to execs, Chiefs of Staff, and
+                  recruiters.
+                </p>
+              </div>
+              <div className="rounded-md border border-border/60 bg-muted/20 p-2.5">
+                <p className="font-mono text-[10px] font-medium uppercase tracking-wider text-amber-600 dark:text-amber-400">
+                  Shared Affinity
+                </p>
+                <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
+                  Matches shared alma maters, past employers, and communities
+                  for warm openers.
+                </p>
+              </div>
+            </div>
+          </div>
         ) : (
           <>
             <p className="text-sm font-medium text-foreground">

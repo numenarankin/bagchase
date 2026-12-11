@@ -73,28 +73,69 @@ export const scoreResumeRequestSchema = z
     "Provide either opportunityId or discoveredJobId."
   );
 
+export const customTargetJobSchema = z.object({
+  company: z.string().trim().min(1, "Company is required").max(160),
+  title: z.string().trim().min(1, "Role title is required").max(200),
+  description: z.string().trim().min(20, "Paste at least 20 characters of the job description").max(20000),
+  location: z.string().trim().max(120).optional(),
+});
+
 export const tailorSuggestRequestSchema = z
   .object({
     baseVariantId: z.string().uuid(),
     opportunityId: z.string().uuid().optional().nullable(),
     discoveredJobId: z.string().uuid().optional().nullable(),
+    customJob: customTargetJobSchema.optional().nullable(),
     forceRegenerate: z.boolean().optional().default(false),
   })
   .refine(
-    (data) => Boolean(data.opportunityId || data.discoveredJobId),
-    "Provide either opportunityId or discoveredJobId."
+    (data) => Boolean(data.opportunityId || data.discoveredJobId || data.customJob),
+    "Provide an opportunityId, discoveredJobId, or customJob."
   );
+
+export const inlineTweakApplySchema = z.object({
+  id: z.string().min(1),
+  roleId: z.string().default("custom"),
+  sectionLabel: z.string().min(1),
+  title: z.string().min(1),
+  rationale: z.string().default(""),
+  groundedIn: z.string().default(""),
+  scoreLift: z.number().int().min(1).max(8).default(2),
+  before: z.string().default(""),
+  after: z.string().min(1),
+  target: z.union([
+    z.object({ kind: z.literal("summary") }),
+    z.object({
+      kind: z.literal("experience"),
+      experienceId: z.string().min(1),
+      bulletIndex: z.number().int().min(0),
+      label: z.string().default(""),
+    }),
+    z.object({
+      kind: z.literal("skills"),
+      addSkills: z.array(z.string()),
+    }),
+  ]),
+});
 
 export const tailorApplyRequestSchema = z
   .object({
     baseVariantId: z.string().uuid(),
     opportunityId: z.string().uuid().optional().nullable(),
     discoveredJobId: z.string().uuid().optional().nullable(),
-    tweakIds: z.array(z.string().uuid()).min(1, "Select at least one tweak"),
+    customJob: customTargetJobSchema.optional().nullable(),
+    tweakIds: z.array(z.string().uuid()).optional(),
+    customTweaks: z.array(inlineTweakApplySchema).optional(),
   })
   .refine(
-    (data) => Boolean(data.opportunityId || data.discoveredJobId),
-    "Provide either opportunityId or discoveredJobId."
+    (data) =>
+      Boolean(
+        (data.opportunityId || data.discoveredJobId) &&
+          data.tweakIds &&
+          data.tweakIds.length > 0
+      ) ||
+      Boolean(data.customJob && data.customTweaks && data.customTweaks.length > 0),
+    "Select at least one tweak to apply."
   );
 
 export const contextCategorySchema = z.enum([

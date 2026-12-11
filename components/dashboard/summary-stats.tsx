@@ -70,6 +70,10 @@ export function SummaryStats({
 }) {
   const [deltaWindow, setDeltaWindow] = useState<DeltaWindow>("7d");
 
+  const appsCount =
+    deltaWindow === "7d" ? kpis.applications7d : kpis.applications30d;
+  const outboundCount =
+    deltaWindow === "7d" ? kpis.outboundSent7d : kpis.outboundSent30d;
   const appsDelta =
     deltaWindow === "7d"
       ? kpis.applicationsChange7d
@@ -86,10 +90,10 @@ export function SummaryStats({
       <div className="flex items-center justify-end">
         <div
           role="group"
-          aria-label="KPI delta window"
+          aria-label="KPI window"
           className="inline-flex items-center gap-2 font-mono text-[10px] uppercase tracking-widest"
         >
-          <span className="text-muted-foreground/70">Delta:</span>
+          <span className="text-muted-foreground/70">Window:</span>
           {(["7d", "30d"] as const).map((w) => (
             <button
               key={w}
@@ -111,19 +115,17 @@ export function SummaryStats({
 
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
         <Stat
-          label="Applications · 7d"
-          value={String(kpis.applications7d)}
+          label={`Applications · ${deltaWindow}`}
+          value={String(appsCount)}
           delta={appsDelta}
           sub={
-            kpis.outboundSent7d > 0
-              ? `${kpis.outboundSent7d} outbound`
-              : undefined
+            outboundCount > 0 ? `${outboundCount} outbound` : undefined
           }
           href={bagchaseHref.pipeline()}
         />
         <Stat
-          label="Outbound sent · 7d"
-          value={String(kpis.outboundSent7d)}
+          label={`Outbound sent · ${deltaWindow}`}
+          value={String(outboundCount)}
           delta={outboundDelta}
           sub={
             kpis.draftsReadyCount > 0
@@ -151,8 +153,16 @@ export function SummaryStats({
         />
         <Stat
           label="Follow-up adherence"
-          value={`${kpis.followUpAdherencePct}%`}
-          sub={`${goals.weeklyApps.done}/${goals.weeklyApps.target} wk apps`}
+          value={
+            kpis.followUpAdherencePct !== null
+              ? `${kpis.followUpAdherencePct}%`
+              : "—"
+          }
+          sub={
+            goals.hasGoals
+              ? `${goals.weeklyApps.done}/${goals.weeklyApps.target} wk apps`
+              : "Set weekly goals"
+          }
           href={bagchaseHref.goals()}
         />
       </div>

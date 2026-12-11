@@ -179,6 +179,7 @@ export async function analyzeOutboundEditAndEmbed(
       feature: "outbound_style_diff_analyzer",
       schema: StyleDiffResultSchema,
       schemaName: "OutboundStyleDiff",
+      maxOutputTokens: 4096,
       system:
         "You are an expert writing-style diff analyzer. Compare an AI-generated outbound email draft against the user's final edited version. Extract ONLY durable, concrete, reusable writing-voice rules (e.g., opening style, length preference, sign-off, tone, phrases removed/added). Ignore company-specific facts or one-off names. Consolidate with existing rules whenever possible.",
       prompt: [

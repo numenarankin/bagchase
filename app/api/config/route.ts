@@ -73,8 +73,17 @@ export async function PATCH(request: Request) {
 
   const parsed = configPatchSchema.safeParse(body);
   if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0];
+    const pathLabel = firstIssue?.path?.length
+      ? `${firstIssue.path.join(".")}: `
+      : "";
     return NextResponse.json(
-      { error: "Validation failed", issues: parsed.error.issues },
+      {
+        error: firstIssue
+          ? `${pathLabel}${firstIssue.message}`
+          : "Validation failed",
+        issues: parsed.error.issues,
+      },
       { status: 400 }
     );
   }
@@ -273,14 +282,25 @@ export async function PATCH(request: Request) {
   }
 
   if (patch.dailySendLimit !== undefined) {
-    await supabase.from("connected_integrations").upsert(
-      {
-        user_id: user.id,
-        provider: "gmail",
-        daily_send_limit: patch.dailySendLimit,
-      },
-      { onConflict: "user_id,provider" }
-    );
+    const { error: limitErr } = await supabase
+      .from("connected_integrations")
+      .upsert(
+        {
+          user_id: user.id,
+          provider: "gmail",
+          daily_send_limit: patch.dailySendLimit,
+        },
+        { onConflict: "user_id,provider" }
+      );
+    if (limitErr) {
+      return NextResponse.json(
+        {
+          error: "Failed to save daily outbound send cap",
+          detail: limitErr.message,
+        },
+        { status: 500 }
+      );
+    }
   }
 
   const hasScopePrefsPatch =

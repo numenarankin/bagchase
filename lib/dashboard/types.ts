@@ -76,9 +76,11 @@ export interface MorningBriefPayload {
 
 export interface DashboardKpis {
   applications7d: number;
+  applications30d: number;
   applicationsChange7d: number | null;
   applicationsChange30d: number | null;
   outboundSent7d: number;
+  outboundSent30d: number;
   outboundChange7d: number | null;
   outboundChange30d: number | null;
   responseRate: number;
@@ -87,7 +89,7 @@ export interface DashboardKpis {
   interviewConversion: number;
   interviewChange7d: number | null;
   interviewChange30d: number | null;
-  followUpAdherencePct: number;
+  followUpAdherencePct: number | null;
   draftsReadyCount: number;
   repliesWaitingCount: number;
   followUpsDueCount: number;
@@ -178,10 +180,11 @@ export interface DiscoveredJob {
 }
 
 export interface GoalSnapshot {
+  hasGoals: boolean;
   overallPct: number;
   weeklyApps: { done: number; target: number };
   weeklyOutbound: { done: number; target: number };
-  followUpAdherencePct: number;
+  followUpAdherencePct: number | null;
 }
 
 export interface DashboardSetupHints {

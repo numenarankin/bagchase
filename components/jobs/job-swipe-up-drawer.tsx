@@ -76,14 +76,14 @@ interface JobSwipeUpDrawerProps {
   job: DiscoveredJob | null;
   persistenceMode: "supabase" | "demo";
   onClose: () => void;
-  onTogglePipeline: (jobId: string) => Promise<void> | void;
-  onDismiss: (jobId: string) => Promise<void> | void;
-  onRestore: (jobId: string) => Promise<void> | void;
+  onTogglePipeline: (jobId: string) => Promise<{ ok: boolean; error?: string }>;
+  onDismiss: (jobId: string) => Promise<{ ok: boolean; error?: string }>;
+  onRestore: (jobId: string) => Promise<{ ok: boolean; error?: string }>;
   feedbackEntries: AgentFeedbackEntry[];
   onSubmitFeedback: (
     payload: FeedbackSubmitPayload
   ) => Promise<FeedbackSubmitResult>;
-  onPromoteDealbreaker: (ruleId: string) => Promise<void>;
+  onPromoteDealbreaker: (ruleId: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 function ScoreBar({
@@ -127,7 +127,7 @@ function AgentFeedbackPanel({
   onSubmitFeedback: (
     payload: FeedbackSubmitPayload
   ) => Promise<FeedbackSubmitResult>;
-  onPromoteDealbreaker: (ruleId: string) => Promise<void>;
+  onPromoteDealbreaker: (ruleId: string) => Promise<{ ok: boolean; error?: string }>;
 }) {
   const [sentiment, setSentiment] = useState<FeedbackSentiment>("positive");
   const [sentimentTouched, setSentimentTouched] = useState(false);
@@ -222,13 +222,15 @@ function AgentFeedbackPanel({
           onClick={() => handleSentimentChange("positive")}
           className={cn(
             "flex cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors",
-            sentiment === "positive"
-              ? "border-primary/40 bg-primary/10 font-medium text-primary"
-              : "border-border/70 text-muted-foreground hover:text-foreground"
+            sentiment === "positive" && sentimentTouched
+              ? "border-primary/50 bg-primary/15 font-medium text-primary"
+              : sentiment === "positive"
+                ? "border-primary/35 bg-primary/10 font-medium text-primary"
+                : "border-border/70 text-muted-foreground hover:text-foreground"
           )}
         >
           <ThumbsUp className="size-3.5" strokeWidth={1.6} />
-          More like this
+          Good Match
         </button>
         <button
           type="button"
@@ -236,12 +238,12 @@ function AgentFeedbackPanel({
           className={cn(
             "flex cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors",
             sentiment === "negative"
-              ? "border-destructive/40 bg-destructive/10 font-medium text-destructive"
+              ? "border-destructive/45 bg-destructive/10 font-medium text-destructive"
               : "border-border/70 text-muted-foreground hover:text-foreground"
           )}
         >
           <ThumbsDown className="size-3.5" strokeWidth={1.6} />
-          Less like this
+          Not a Fit
         </button>
       </div>
 
@@ -342,7 +344,9 @@ function AgentFeedbackPanel({
       />
 
       {errorMsg && (
-        <p className="text-[11px] text-destructive">{errorMsg}</p>
+        <div className="rounded-md border border-destructive/35 bg-destructive/10 px-2.5 py-2 text-[11px] text-destructive">
+          {errorMsg}
+        </div>
       )}
 
       {dealbreakerProposal && (
@@ -375,9 +379,14 @@ function AgentFeedbackPanel({
               disabled={promotingRule}
               onClick={async () => {
                 setPromotingRule(true);
+                setErrorMsg(null);
                 try {
-                  await onPromoteDealbreaker(dealbreakerProposal.id);
-                  setDealbreakerProposal(null);
+                  const res = await onPromoteDealbreaker(dealbreakerProposal.id);
+                  if (res.ok) {
+                    setDealbreakerProposal(null);
+                  } else {
+                    setErrorMsg(res.error ?? "Failed to promote rule to dealbreaker.");
+                  }
                 } finally {
                   setPromotingRule(false);
                 }
@@ -463,12 +472,23 @@ export function JobSwipeUpDrawer({
     jobId: string;
     loading: boolean;
     message: string | null;
+    isError: boolean;
+  } | null>(null);
+  const [actionErrorState, setActionErrorState] = useState<{
+    jobId: string;
+    message: string;
   } | null>(null);
   const [promoting, setPromoting] = useState(false);
+  const [updatingStatus, setUpdatingStatus] = useState(false);
 
   const enriching = Boolean(job && enrichState?.jobId === job.id && enrichState.loading);
   const enrichMessage =
     job && enrichState?.jobId === job.id ? enrichState.message : null;
+  const enrichIsError = Boolean(
+    job && enrichState?.jobId === job.id && enrichState.isError
+  );
+  const actionError =
+    job && actionErrorState?.jobId === job.id ? actionErrorState.message : null;
 
   useEffect(() => {
     if (!open) return;
@@ -495,11 +515,17 @@ export function JobSwipeUpDrawer({
         loading: false,
         message:
           "Connect Supabase + Exa/Hunter keys in .env.local to enrich decision makers.",
+        isError: true,
       });
       return;
     }
 
-    setEnrichState({ jobId: currentJob.id, loading: true, message: null });
+    setEnrichState({
+      jobId: currentJob.id,
+      loading: true,
+      message: null,
+      isError: false,
+    });
     try {
       const res = await fetch("/api/network/discover", {
         method: "POST",
@@ -523,6 +549,7 @@ export function JobSwipeUpDrawer({
           loading: false,
           message:
             data.error ?? "Decision-maker enrichment unavailable right now.",
+          isError: true,
         });
       } else {
         const count =
@@ -537,14 +564,16 @@ export function JobSwipeUpDrawer({
           message:
             count > 0
               ? `Found ${count} decision maker${count === 1 ? "" : "s"} at ${currentJob.company} — view in Network.`
-              : `Enrichment queued for ${currentJob.company}.`,
+              : `No new decision makers found for ${currentJob.company} yet — try adding a contact in Pipeline or Network.`,
+          isError: false,
         });
       }
     } catch {
       setEnrichState({
         jobId: currentJob.id,
         loading: false,
-        message: "Could not reach /api/network/discover.",
+        message: "Network error reaching decision-maker enrichment.",
+        isError: true,
       });
     }
   }
@@ -675,8 +704,16 @@ export function JobSwipeUpDrawer({
                     disabled={promoting}
                     onClick={async () => {
                       setPromoting(true);
+                      setActionErrorState(null);
                       try {
-                        await onTogglePipeline(job.id);
+                        const res = await onTogglePipeline(job.id);
+                        if (!res.ok) {
+                          setActionErrorState({
+                            jobId: job.id,
+                            message:
+                              res.error ?? "Could not promote job to Pipeline.",
+                          });
+                        }
                       } finally {
                         setPromoting(false);
                       }
@@ -742,24 +779,55 @@ export function JobSwipeUpDrawer({
                       type="button"
                       size="sm"
                       variant="outline"
+                      disabled={updatingStatus}
                       className="h-7 gap-1 px-2.5 text-xs"
-                      onClick={() => onRestore(job.id)}
+                      onClick={async () => {
+                        setUpdatingStatus(true);
+                        setActionErrorState(null);
+                        try {
+                          const res = await onRestore(job.id);
+                          if (!res.ok) {
+                            setActionErrorState({
+                              jobId: job.id,
+                              message:
+                                res.error ?? "Could not restore job to Inbox.",
+                            });
+                          }
+                        } finally {
+                          setUpdatingStatus(false);
+                        }
+                      }}
                     >
                       <RefreshCcw01 className="size-3" strokeWidth={1.7} />
-                      Restore
+                      {updatingStatus ? "Restoring..." : "Restore"}
                     </Button>
                   ) : (
                     <Button
                       type="button"
                       size="sm"
                       variant="ghost"
+                      disabled={updatingStatus}
                       className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
-                      onClick={() => {
-                        void onDismiss(job.id);
-                        onClose();
+                      onClick={async () => {
+                        setUpdatingStatus(true);
+                        setActionErrorState(null);
+                        try {
+                          const res = await onDismiss(job.id);
+                          if (res.ok) {
+                            onClose();
+                          } else {
+                            setActionErrorState({
+                              jobId: job.id,
+                              message:
+                                res.error ?? "Could not dismiss job right now.",
+                            });
+                          }
+                        } finally {
+                          setUpdatingStatus(false);
+                        }
                       }}
                     >
-                      Dismiss
+                      {updatingStatus ? "Dismissing..." : "Dismiss"}
                     </Button>
                   )}
 
@@ -784,8 +852,39 @@ export function JobSwipeUpDrawer({
                 </div>
               </div>
 
+              {actionError && (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
+                  <span>{actionError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setActionErrorState(null)}
+                    aria-label="Dismiss error"
+                    className="cursor-pointer opacity-70 hover:opacity-100"
+                  >
+                    <XClose className="size-3" />
+                  </button>
+                </div>
+              )}
+
               {enrichMessage && (
-                <p className="text-[11px] text-primary">{enrichMessage}</p>
+                <div
+                  className={cn(
+                    "flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px]",
+                    enrichIsError
+                      ? "border-destructive/35 bg-destructive/10 text-destructive"
+                      : "border-primary/30 bg-primary/10 text-primary"
+                  )}
+                >
+                  <span>{enrichMessage}</span>
+                  <button
+                    type="button"
+                    onClick={() => setEnrichState(null)}
+                    aria-label="Dismiss message"
+                    className="cursor-pointer opacity-70 hover:opacity-100"
+                  >
+                    <XClose className="size-3" />
+                  </button>
+                </div>
               )}
             </div>
 

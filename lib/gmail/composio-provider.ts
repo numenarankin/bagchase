@@ -106,14 +106,27 @@ export class ComposioGmailProvider implements GmailProvider {
     }
 
     if (!res.ok) {
+      const parsedObj = parsed as {
+        message?: unknown;
+        detail?: unknown;
+        error?: { message?: unknown; slug?: unknown } | string;
+        raw?: unknown;
+      };
       const errMsg =
-        typeof (parsed as { message?: unknown })?.message === "string"
-          ? (parsed as { message: string }).message
-          : typeof (parsed as { error?: { message?: unknown } })?.error?.message === "string"
-            ? ((parsed as { error: { message: string } }).error.message)
-            : typeof (parsed as { error?: unknown })?.error === "string"
-              ? (parsed as { error: string }).error
-              : `Composio request failed (${res.status})`;
+        typeof parsedObj?.message === "string" && parsedObj.message.trim()
+          ? parsedObj.message.trim()
+          : typeof parsedObj?.error === "object" &&
+              parsedObj.error !== null &&
+              typeof parsedObj.error.message === "string" &&
+              parsedObj.error.message.trim()
+            ? parsedObj.error.message.trim()
+            : typeof parsedObj?.error === "string" && parsedObj.error.trim()
+              ? parsedObj.error.trim()
+              : typeof parsedObj?.detail === "string" && parsedObj.detail.trim()
+                ? parsedObj.detail.trim()
+                : typeof parsedObj?.raw === "string" && parsedObj.raw.trim()
+                  ? parsedObj.raw.trim().slice(0, 240)
+                  : `Composio request failed (HTTP ${res.status})`;
 
       if (res.status === 401) {
         if (/connected.?account|token|expired|revoked|invalid_grant|noactiveconnection/i.test(errMsg)) {
@@ -297,10 +310,10 @@ export class ComposioGmailProvider implements GmailProvider {
       }),
     });
 
-    const redirectUrl = data.redirect_url || data.redirectUrl;
-    if (!redirectUrl) {
+    const redirectUrl = (data.redirect_url || data.redirectUrl || "").trim();
+    if (!redirectUrl || !/^https?:\/\//i.test(redirectUrl)) {
       throw new GmailProviderError(
-        "Composio did not return a Connect Link redirect_url.",
+        "Composio did not return a valid Connect Link redirect URL.",
         502,
         "composio_missing_redirect"
       );

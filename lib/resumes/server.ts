@@ -3,6 +3,8 @@ import "server-only";
 import crypto from "node:crypto";
 import type { SupabaseClient, User } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
+import { normalizeApplicationProfile } from "@/lib/applications/prompt-template";
+import { DEFAULT_APPLICATION_PROFILE } from "@/lib/applications/types";
 import { isOpenRouterConfigured } from "@/lib/env";
 import { tryCreateServerSupabaseClient } from "@/lib/supabase/server";
 import {
@@ -434,6 +436,7 @@ export async function loadResumesWorkspaceData(): Promise<ResumesWorkspaceData> 
       authenticated: false,
       openRouterConfigured,
       profile: FALLBACK_CANDIDATE_PROFILE,
+      applicationProfile: DEFAULT_APPLICATION_PROFILE,
       tailoringAggressiveness: "targeted",
       variants: INITIAL_RESUME_VARIANTS,
       contextItems: INITIAL_CONTEXT_ITEMS,
@@ -453,6 +456,7 @@ export async function loadResumesWorkspaceData(): Promise<ResumesWorkspaceData> 
       authenticated: false,
       openRouterConfigured,
       profile: FALLBACK_CANDIDATE_PROFILE,
+      applicationProfile: DEFAULT_APPLICATION_PROFILE,
       tailoringAggressiveness: "targeted",
       variants: [],
       contextItems: [],
@@ -524,6 +528,7 @@ export async function loadResumesWorkspaceData(): Promise<ResumesWorkspaceData> 
   const profileRow = profileRes.data as Record<string, unknown> | null;
   const appProfile =
     (profileRow?.application_profile as Record<string, unknown> | null) ?? {};
+  const applicationProfile = normalizeApplicationProfile(appProfile);
   const timeZone = String(profileRow?.timezone ?? "America/Chicago");
 
   const profile: CandidateProfileSummary = {
@@ -611,6 +616,7 @@ export async function loadResumesWorkspaceData(): Promise<ResumesWorkspaceData> 
     authenticated: true,
     openRouterConfigured,
     profile,
+    applicationProfile,
     tailoringAggressiveness,
     variants,
     contextItems,

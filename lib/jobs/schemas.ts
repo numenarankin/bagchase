@@ -132,5 +132,28 @@ export const scanRequestSchema = z.object({
   channels: z
     .array(z.enum(["ats_feeds", "exa_ats", "linkedin_jobs", "exa_general", "firecrawl", "composio_jobs"]))
     .optional(),
-  maxJobs: z.number().int().min(1).max(25).optional(),
+  maxJobs: z.number().int().min(1).max(500).optional(),
+});
+
+export const batchJobScoreItemSchema = z.object({
+  index: z.number().int().min(0),
+  fitScore: z.number().int().min(0).max(100),
+  roleFit: z.number().int().min(0).max(100),
+  compensationFit: z.number().int().min(0).max(100),
+  benefitsAndHealthcare: z.number().int().min(0).max(100),
+  remoteAndLocation: z.number().int().min(0).max(100),
+  cultureAndRedFlags: z.number().int().min(0).max(100),
+  remoteVerification: remoteVerificationSchema.optional(),
+  employmentType: employmentTypeSchema.optional(),
+  healthcareStatus: healthcareStatusSchema.optional(),
+  employerKind: employerKindSchema.optional(),
+  agentSummary: z.string().trim().min(1).max(240),
+  agentRationale: z.string().trim().min(1).max(600),
+  matchStrengths: z.array(z.string().trim().min(1).max(180)).min(1).max(4),
+  matchGaps: z.array(z.string().trim().min(1).max(180)).max(4).default([]),
+  recommendedResumeName: z.string().trim().max(120).nullable().optional(),
+});
+
+export const batchDualAxisScoringSchema = z.object({
+  evaluations: z.array(batchJobScoreItemSchema),
 });

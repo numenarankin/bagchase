@@ -104,11 +104,21 @@ const QUICK_ACTION_ITEMS: PaletteItem[] = [
     id: "action-browser-prompt",
     section: "Quick actions",
     title: "Generate AI browser prompt",
-    subtitle: "Paste a job URL or JD to build an application prompt",
+    subtitle: "Build a copy-ready application prompt for Workday, Greenhouse, or Lever",
+    meta: "Action",
+    href: "/cover-letters?tab=browser-prompts",
+    keywords: "ai browser prompt application portal workday greenhouse lever fill",
+    icon: <SparklesIcon className="size-3.5" />,
+  },
+  {
+    id: "action-import-job",
+    section: "Quick actions",
+    title: "Import job URL or JD",
+    subtitle: "Paste any job posting link or description to score Fit × Conversion",
     meta: "Action",
     href: "/jobs?action=paste-job",
-    keywords: "ai browser prompt application portal paste url jd",
-    icon: <SparklesIcon className="size-3.5" />,
+    keywords: "import job url paste jd add listing score discovery",
+    icon: <BriefcaseIcon className="size-3.5" />,
   },
   {
     id: "action-import-csv",
@@ -136,7 +146,7 @@ const QUICK_ACTION_ITEMS: PaletteItem[] = [
     title: "Add new goal",
     subtitle: "Set a weekly or monthly GTM output quota",
     meta: "Action",
-    href: bagchaseHref.goals(),
+    href: "/goals?action=add",
     keywords: "add new goal quota target weekly monthly accountability",
     icon: <PlusCircleIcon className="size-3.5" />,
   },
@@ -604,12 +614,23 @@ export function CommandPalette() {
           className="max-h-[min(60vh,420px)] overflow-y-auto py-1.5"
         >
           {groupedSections.length === 0 ? (
-            <div className="px-4 py-10 text-center">
-              <p className="text-[13px] text-foreground">No matching results</p>
-              <p className="mt-1 font-mono text-[11px] text-muted-foreground">
-                Try searching for a company, contact, role title, or page.
-              </p>
-            </div>
+            isFetching ? (
+              <div className="flex flex-col items-center justify-center gap-2 px-4 py-10 text-center">
+                <Loader2Icon className="size-4 animate-spin text-primary" />
+                <p className="font-mono text-[11px] text-muted-foreground">
+                  Searching workspace…
+                </p>
+              </div>
+            ) : (
+              <div className="px-4 py-10 text-center">
+                <p className="text-[13px] text-foreground">
+                  No matching results
+                </p>
+                <p className="mt-1 font-mono text-[11px] text-muted-foreground">
+                  Try searching for a company, contact, role title, or page.
+                </p>
+              </div>
+            )
           ) : (
             groupedSections.map((group) => (
               <div key={group.section} className="py-1">

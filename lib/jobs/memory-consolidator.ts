@@ -190,7 +190,7 @@ export async function consolidateJobFeedback(
         schema: memoryConsolidationSchema,
         schemaName: "JobMemoryConsolidation",
         temperature: 0.15,
-        maxOutputTokens: 500,
+        maxOutputTokens: 2048,
         system: [
           "You are BagChase's Job-Matching Memory Consolidator.",
           "Given new user feedback on a discovered job and existing active memory rules, decide whether to:",

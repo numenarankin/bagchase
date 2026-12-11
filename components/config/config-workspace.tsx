@@ -66,6 +66,12 @@ import type {
 } from "@/lib/config/types";
 import { cn } from "@/lib/utils";
 
+let localIdSequence = 0;
+function nextLocalId(prefix: string): string {
+  localIdSequence += 1;
+  return `${prefix}-${localIdSequence}`;
+}
+
 function parseConfigSection(raw: string | null): ConfigSection {
   if (
     raw === "roles" ||
@@ -314,6 +320,7 @@ export function ConfigWorkspace({
 
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [hasPendingRetry, setHasPendingRetry] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
   const [dreamCompaniesOpen, setDreamCompaniesOpen] = useState(
     initialData.config.dreamCompanies.length > 0
@@ -336,15 +343,24 @@ export function ConfigWorkspace({
 
   const isSupabaseMode = initialData.persistenceMode === "supabase";
 
+  function markSaved() {
+    setSaveError(null);
+    setHasPendingRetry(false);
+    setSaveStatus("saved");
+    if (statusClearRef.current) clearTimeout(statusClearRef.current);
+    statusClearRef.current = setTimeout(() => setSaveStatus("idle"), 2400);
+  }
+
   async function flushPatch() {
     const payload = { ...pendingPatchRef.current };
     pendingPatchRef.current = {};
-    if (Object.keys(payload).length === 0) return;
+    if (Object.keys(payload).length === 0) {
+      setHasPendingRetry(false);
+      return;
+    }
 
     if (!isSupabaseMode) {
-      setSaveStatus("saved");
-      if (statusClearRef.current) clearTimeout(statusClearRef.current);
-      statusClearRef.current = setTimeout(() => setSaveStatus("idle"), 2000);
+      markSaved();
       return;
     }
 
@@ -357,15 +373,18 @@ export function ConfigWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         configVersion?: number;
         error?: string;
       };
 
       if (!res.ok) {
+        // Restore failed payload so Retry actually re-sends unsaved changes
+        pendingPatchRef.current = { ...payload, ...pendingPatchRef.current };
+        setHasPendingRetry(true);
         setSaveStatus("error");
-        setSaveError(data.error || "Could not save changes.");
+        setSaveError(data.error || `Could not save changes (HTTP ${res.status}).`);
         return;
       }
 
@@ -376,12 +395,12 @@ export function ConfigWorkspace({
         }));
       }
 
-      setSaveStatus("saved");
-      if (statusClearRef.current) clearTimeout(statusClearRef.current);
-      statusClearRef.current = setTimeout(() => setSaveStatus("idle"), 2400);
+      markSaved();
     } catch {
+      pendingPatchRef.current = { ...payload, ...pendingPatchRef.current };
+      setHasPendingRetry(true);
       setSaveStatus("error");
-      setSaveError("Network error while saving.");
+      setSaveError("Network error while saving changes. Click Retry to save.");
     }
   }
 
@@ -488,7 +507,24 @@ export function ConfigWorkspace({
 
   function handleApplicationProfileChange(next: ApplicationProfile) {
     setApplicationProfile(next);
-    queuePatch({ applicationProfile: next }, false);
+    const normalizeUrlForSave = (raw: string) => {
+      const trimmed = raw.trim();
+      if (!trimmed) return "";
+      if (/^https?:\/\//i.test(trimmed)) return trimmed;
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
+      if (trimmed.includes(".")) return `https://${trimmed}`;
+      return trimmed;
+    };
+    queuePatch(
+      {
+        applicationProfile: {
+          ...next,
+          linkedinUrl: normalizeUrlForSave(next.linkedinUrl),
+          portfolioUrl: normalizeUrlForSave(next.portfolioUrl),
+        },
+      },
+      false
+    );
   }
 
   function handleSectionChange(next: ConfigSection) {
@@ -507,20 +543,21 @@ export function ConfigWorkspace({
     }
 
     setSaveStatus("saving");
+    setSaveError(null);
     try {
       const res = await fetch("/api/config/reset", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ resetDreamJob: false }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         configVersion?: number;
         error?: string;
       };
       if (!res.ok) {
         setSaveStatus("error");
-        setSaveError(data.error || "Reset failed.");
+        setSaveError(data.error || `Reset failed (HTTP ${res.status}).`);
         return;
       }
       setConfig((prev) => ({
@@ -533,7 +570,7 @@ export function ConfigWorkspace({
         memoryRules: prev.memoryRules,
         configVersion: data.configVersion ?? prev.configVersion + 1,
       }));
-      setSaveStatus("saved");
+      markSaved();
     } catch {
       setSaveStatus("error");
       setSaveError("Network error during reset.");
@@ -551,7 +588,8 @@ export function ConfigWorkspace({
       setCopiedJson(true);
       setTimeout(() => setCopiedJson(false), 1800);
     } catch {
-      // Ignore clipboard failures
+      setSaveStatus("error");
+      setSaveError("Could not access clipboard to export JSON.");
     }
   }
 
@@ -592,7 +630,7 @@ export function ConfigWorkspace({
 
     if (!isSupabaseMode) {
       const item: ExperienceHighlightItem = {
-        id: `hl-${Date.now()}`,
+        id: nextLocalId("hl"),
         title,
         detail: detail || title,
         impactMetric,
@@ -608,20 +646,21 @@ export function ConfigWorkspace({
     }
 
     setSaveStatus("saving");
+    setSaveError(null);
     try {
       const res = await fetch("/api/config/highlights", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title, detail: detail || title, impactMetric }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         item?: ExperienceHighlightItem;
         configVersion?: number;
         error?: string;
       };
       if (!res.ok || !data.item) {
         setSaveStatus("error");
-        setSaveError(data.error || "Could not add highlight.");
+        setSaveError(data.error || `Could not add highlight (HTTP ${res.status}).`);
         return;
       }
       setConfig((prev) => ({
@@ -632,7 +671,7 @@ export function ConfigWorkspace({
       setNewHighlightTitle("");
       setNewHighlightMetric("");
       setNewHighlightDetail("");
-      setSaveStatus("saved");
+      markSaved();
     } catch {
       setSaveStatus("error");
       setSaveError("Network error while adding highlight.");
@@ -640,6 +679,7 @@ export function ConfigWorkspace({
   }
 
   async function deleteHighlight(id: string) {
+    const previous = config.experienceHighlights;
     setConfig((prev) => ({
       ...prev,
       experienceHighlights: prev.experienceHighlights.filter(
@@ -648,13 +688,32 @@ export function ConfigWorkspace({
     }));
     if (!isSupabaseMode) return;
     setSaveStatus("saving");
+    setSaveError(null);
     try {
       const res = await fetch(`/api/config/highlights/${id}`, {
         method: "DELETE",
       });
-      if (res.ok) setSaveStatus("saved");
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        configVersion?: number;
+      };
+      if (!res.ok) {
+        setConfig((prev) => ({ ...prev, experienceHighlights: previous }));
+        setSaveStatus("error");
+        setSaveError(data.error || `Could not delete highlight (HTTP ${res.status}).`);
+        return;
+      }
+      if (typeof data.configVersion === "number") {
+        setConfig((prev) => ({
+          ...prev,
+          configVersion: data.configVersion ?? prev.configVersion,
+        }));
+      }
+      markSaved();
     } catch {
+      setConfig((prev) => ({ ...prev, experienceHighlights: previous }));
       setSaveStatus("error");
+      setSaveError("Network error while deleting highlight.");
     }
   }
 
@@ -665,7 +724,7 @@ export function ConfigWorkspace({
 
     if (!isSupabaseMode) {
       const item: DealbreakerItem = {
-        id: `db-${Date.now()}`,
+        id: nextLocalId("db"),
         rule,
         severity: newDealbreakerSeverity,
         active: true,
@@ -679,6 +738,7 @@ export function ConfigWorkspace({
     }
 
     setSaveStatus("saving");
+    setSaveError(null);
     try {
       const res = await fetch("/api/config/dealbreakers", {
         method: "POST",
@@ -689,14 +749,14 @@ export function ConfigWorkspace({
           active: true,
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         item?: DealbreakerItem;
         configVersion?: number;
         error?: string;
       };
       if (!res.ok || !data.item) {
         setSaveStatus("error");
-        setSaveError(data.error || "Could not add dealbreaker.");
+        setSaveError(data.error || `Could not add dealbreaker (HTTP ${res.status}).`);
         return;
       }
       setConfig((prev) => ({
@@ -705,9 +765,10 @@ export function ConfigWorkspace({
         configVersion: data.configVersion ?? prev.configVersion,
       }));
       setNewDealbreakerRule("");
-      setSaveStatus("saved");
+      markSaved();
     } catch {
       setSaveStatus("error");
+      setSaveError("Network error while adding dealbreaker.");
     }
   }
 
@@ -715,6 +776,7 @@ export function ConfigWorkspace({
     id: string,
     patch: Partial<Pick<DealbreakerItem, "active" | "severity" | "rule">>
   ) {
+    const previous = config.dealbreakers;
     setConfig((prev) => ({
       ...prev,
       dealbreakers: prev.dealbreakers.map((d) =>
@@ -723,32 +785,71 @@ export function ConfigWorkspace({
     }));
     if (!isSupabaseMode) return;
     setSaveStatus("saving");
+    setSaveError(null);
     try {
       const res = await fetch(`/api/config/dealbreakers/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-      if (res.ok) setSaveStatus("saved");
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        configVersion?: number;
+      };
+      if (!res.ok) {
+        setConfig((prev) => ({ ...prev, dealbreakers: previous }));
+        setSaveStatus("error");
+        setSaveError(data.error || `Could not update dealbreaker (HTTP ${res.status}).`);
+        return;
+      }
+      if (typeof data.configVersion === "number") {
+        setConfig((prev) => ({
+          ...prev,
+          configVersion: data.configVersion ?? prev.configVersion,
+        }));
+      }
+      markSaved();
     } catch {
+      setConfig((prev) => ({ ...prev, dealbreakers: previous }));
       setSaveStatus("error");
+      setSaveError("Network error while updating dealbreaker.");
     }
   }
 
   async function deleteDealbreaker(id: string) {
+    const previous = config.dealbreakers;
     setConfig((prev) => ({
       ...prev,
       dealbreakers: prev.dealbreakers.filter((d) => d.id !== id),
     }));
     if (!isSupabaseMode) return;
     setSaveStatus("saving");
+    setSaveError(null);
     try {
       const res = await fetch(`/api/config/dealbreakers/${id}`, {
         method: "DELETE",
       });
-      if (res.ok) setSaveStatus("saved");
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        configVersion?: number;
+      };
+      if (!res.ok) {
+        setConfig((prev) => ({ ...prev, dealbreakers: previous }));
+        setSaveStatus("error");
+        setSaveError(data.error || `Could not delete dealbreaker (HTTP ${res.status}).`);
+        return;
+      }
+      if (typeof data.configVersion === "number") {
+        setConfig((prev) => ({
+          ...prev,
+          configVersion: data.configVersion ?? prev.configVersion,
+        }));
+      }
+      markSaved();
     } catch {
+      setConfig((prev) => ({ ...prev, dealbreakers: previous }));
       setSaveStatus("error");
+      setSaveError("Network error while deleting dealbreaker.");
     }
   }
 
@@ -757,10 +858,10 @@ export function ConfigWorkspace({
     category: MemoryRuleCategory;
     sentiment: "positive" | "negative";
     summary: string;
-  }) {
+  }): Promise<boolean> {
     if (!isSupabaseMode) {
       const item: MemoryRuleItem = {
-        id: `mem-${Date.now()}`,
+        id: nextLocalId("mem"),
         category: input.category,
         sentiment: input.sentiment,
         summary: input.summary,
@@ -776,38 +877,43 @@ export function ConfigWorkspace({
         ...prev,
         memoryRules: [item, ...prev.memoryRules],
       }));
-      return;
+      return true;
     }
 
     setSaveStatus("saving");
+    setSaveError(null);
     try {
       const res = await fetch("/api/config/memory", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(input),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         item?: MemoryRuleItem;
         configVersion?: number;
         error?: string;
       };
       if (!res.ok || !data.item) {
         setSaveStatus("error");
-        setSaveError(data.error || "Could not add memory rule.");
-        return;
+        setSaveError(data.error || `Could not add memory rule (HTTP ${res.status}).`);
+        return false;
       }
       setConfig((prev) => ({
         ...prev,
         memoryRules: [data.item!, ...prev.memoryRules],
         configVersion: data.configVersion ?? prev.configVersion,
       }));
-      setSaveStatus("saved");
+      markSaved();
+      return true;
     } catch {
       setSaveStatus("error");
+      setSaveError("Network error while adding memory rule.");
+      return false;
     }
   }
 
   async function toggleMemoryRule(id: string, active: boolean) {
+    const previous = config.memoryRules;
     setConfig((prev) => ({
       ...prev,
       memoryRules: prev.memoryRules.map((m) =>
@@ -816,53 +922,114 @@ export function ConfigWorkspace({
     }));
     if (!isSupabaseMode) return;
     setSaveStatus("saving");
+    setSaveError(null);
     try {
       const res = await fetch(`/api/config/memory/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ active }),
       });
-      if (res.ok) setSaveStatus("saved");
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        configVersion?: number;
+      };
+      if (!res.ok) {
+        setConfig((prev) => ({ ...prev, memoryRules: previous }));
+        setSaveStatus("error");
+        setSaveError(data.error || `Could not update memory rule (HTTP ${res.status}).`);
+        return;
+      }
+      if (typeof data.configVersion === "number") {
+        setConfig((prev) => ({
+          ...prev,
+          configVersion: data.configVersion ?? prev.configVersion,
+        }));
+      }
+      markSaved();
     } catch {
+      setConfig((prev) => ({ ...prev, memoryRules: previous }));
       setSaveStatus("error");
+      setSaveError("Network error while updating memory rule.");
     }
   }
 
-  async function editMemoryRule(id: string, summary: string) {
+  async function editMemoryRule(id: string, summary: string): Promise<boolean> {
+    const previous = config.memoryRules;
     setConfig((prev) => ({
       ...prev,
       memoryRules: prev.memoryRules.map((m) =>
         m.id === id ? { ...m, summary } : m
       ),
     }));
-    if (!isSupabaseMode) return;
+    if (!isSupabaseMode) return true;
     setSaveStatus("saving");
+    setSaveError(null);
     try {
       const res = await fetch(`/api/config/memory/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ summary }),
       });
-      if (res.ok) setSaveStatus("saved");
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        configVersion?: number;
+      };
+      if (!res.ok) {
+        setConfig((prev) => ({ ...prev, memoryRules: previous }));
+        setSaveStatus("error");
+        setSaveError(data.error || `Could not edit memory rule (HTTP ${res.status}).`);
+        return false;
+      }
+      if (typeof data.configVersion === "number") {
+        setConfig((prev) => ({
+          ...prev,
+          configVersion: data.configVersion ?? prev.configVersion,
+        }));
+      }
+      markSaved();
+      return true;
     } catch {
+      setConfig((prev) => ({ ...prev, memoryRules: previous }));
       setSaveStatus("error");
+      setSaveError("Network error while editing memory rule.");
+      return false;
     }
   }
 
   async function deleteMemoryRule(id: string) {
+    const previous = config.memoryRules;
     setConfig((prev) => ({
       ...prev,
       memoryRules: prev.memoryRules.filter((m) => m.id !== id),
     }));
     if (!isSupabaseMode) return;
     setSaveStatus("saving");
+    setSaveError(null);
     try {
       const res = await fetch(`/api/config/memory/${id}`, {
         method: "DELETE",
       });
-      if (res.ok) setSaveStatus("saved");
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        configVersion?: number;
+      };
+      if (!res.ok) {
+        setConfig((prev) => ({ ...prev, memoryRules: previous }));
+        setSaveStatus("error");
+        setSaveError(data.error || `Could not delete memory rule (HTTP ${res.status}).`);
+        return;
+      }
+      if (typeof data.configVersion === "number") {
+        setConfig((prev) => ({
+          ...prev,
+          configVersion: data.configVersion ?? prev.configVersion,
+        }));
+      }
+      markSaved();
     } catch {
+      setConfig((prev) => ({ ...prev, memoryRules: previous }));
       setSaveStatus("error");
+      setSaveError("Network error while deleting memory rule.");
     }
   }
 
@@ -878,7 +1045,7 @@ export function ConfigWorkspace({
         ),
         dealbreakers: [
           {
-            id: `db-${Date.now()}`,
+            id: nextLocalId("db"),
             rule: rule.summary,
             severity: "hard",
             active: true,
@@ -890,29 +1057,37 @@ export function ConfigWorkspace({
     }
 
     setSaveStatus("saving");
+    setSaveError(null);
     try {
       const res = await fetch(`/api/config/memory/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ promoteToDealbreaker: true }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         promotedDealbreaker?: DealbreakerItem;
         configVersion?: number;
+        error?: string;
       };
-      if (res.ok && data.promotedDealbreaker) {
-        setConfig((prev) => ({
-          ...prev,
-          memoryRules: prev.memoryRules.map((m) =>
-            m.id === id ? { ...m, active: false } : m
-          ),
-          dealbreakers: [data.promotedDealbreaker!, ...prev.dealbreakers],
-          configVersion: data.configVersion ?? prev.configVersion,
-        }));
-        setSaveStatus("saved");
+      if (!res.ok || !data.promotedDealbreaker) {
+        setSaveStatus("error");
+        setSaveError(
+          data.error || `Could not promote rule to dealbreaker (HTTP ${res.status}).`
+        );
+        return;
       }
+      setConfig((prev) => ({
+        ...prev,
+        memoryRules: prev.memoryRules.map((m) =>
+          m.id === id ? { ...m, active: false } : m
+        ),
+        dealbreakers: [data.promotedDealbreaker!, ...prev.dealbreakers],
+        configVersion: data.configVersion ?? prev.configVersion,
+      }));
+      markSaved();
     } catch {
       setSaveStatus("error");
+      setSaveError("Network error while promoting rule to dealbreaker.");
     }
   }
 
@@ -1117,6 +1292,43 @@ export function ConfigWorkspace({
             ) : null}
           </div>
         </div>
+
+        {/* Visible Inline Save Error Banner */}
+        {saveError ? (
+          <div
+            role="alert"
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-[0.15rem] border border-destructive/40 bg-destructive/10 px-3.5 py-2 text-[12.5px] text-destructive"
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircleIcon className="size-4 shrink-0" />
+              <span>{saveError}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {hasPendingRetry ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void flushPatch()}
+                  className="h-7 rounded-[0.15rem] border-destructive/40 font-mono text-[10px] text-destructive hover:bg-destructive/10"
+                >
+                  Retry save
+                </Button>
+              ) : null}
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                onClick={() => {
+                  setSaveError(null);
+                  if (saveStatus === "error") setSaveStatus("idle");
+                }}
+                className="cursor-pointer p-1 text-destructive/80 hover:text-destructive"
+              >
+                <XIcon className="size-3.5" />
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {/* 1. TARGET ROLES & EA FILTERS TAB */}
         {activeSection === "roles" && (
@@ -1849,7 +2061,7 @@ export function ConfigWorkspace({
               <div className="flex flex-wrap items-center gap-3">
                 {initialData.resumeVariants.length > 0 ? (
                   <Select
-                    value={config.defaultResumeVariantId}
+                    value={selectedResume?.id ?? ""}
                     onValueChange={(val) => {
                       if (val) {
                         setConfig((prev) => ({

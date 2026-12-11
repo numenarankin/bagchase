@@ -17,31 +17,39 @@ export function JobsSkeleton() {
         </div>
       </div>
 
-      {/* Dense job rows skeleton */}
+      {/* Table header skeleton */}
+      <div className="grid grid-cols-12 items-center gap-3 border-b border-border/60 bg-muted/20 px-4 py-2.5 md:px-6">
+        <div className="col-span-5 h-3 w-28 animate-pulse rounded bg-muted/50" />
+        <div className="col-span-2 h-3 w-12 animate-pulse rounded bg-muted/50" />
+        <div className="col-span-2 h-3 w-16 animate-pulse rounded bg-muted/50" />
+        <div className="col-span-1 h-3 w-14 animate-pulse rounded bg-muted/50" />
+        <div className="col-span-2 ml-auto h-3 w-14 animate-pulse rounded bg-muted/50" />
+      </div>
+
+      {/* Crisp table rows skeleton */}
       <div className="divide-y divide-border/50">
         {Array.from({ length: 7 }).map((_, idx) => (
           <div
             key={idx}
-            className="flex items-center gap-4 px-4 py-4 md:px-6"
+            className="grid grid-cols-12 items-center gap-3 px-4 py-3.5 md:px-6"
           >
-            <div className="w-16 shrink-0 space-y-1">
-              <div className="h-5 w-10 animate-pulse rounded bg-muted/60" />
+            <div className="col-span-5 min-w-0 space-y-1.5">
+              <div className="h-4 w-56 animate-pulse rounded bg-muted/60" />
+              <div className="h-3 w-40 animate-pulse rounded bg-muted/40" />
+            </div>
+            <div className="col-span-2">
+              <div className="h-3.5 w-24 animate-pulse rounded bg-muted/50" />
+            </div>
+            <div className="col-span-2 flex items-center gap-1.5">
+              <div className="h-4 w-16 animate-pulse rounded-sm bg-muted/50" />
+              <div className="h-4 w-16 animate-pulse rounded-sm bg-muted/50" />
+            </div>
+            <div className="col-span-1 space-y-1">
+              <div className="h-4 w-8 animate-pulse rounded bg-muted/60" />
               <div className="h-3 w-14 animate-pulse rounded bg-muted/40" />
             </div>
-            <div className="min-w-0 flex-1 space-y-2">
-              <div className="flex items-center gap-2">
-                <div className="h-4 w-56 animate-pulse rounded bg-muted/60" />
-                <div className="h-3.5 w-24 animate-pulse rounded bg-muted/40" />
-              </div>
-              <div className="h-3 w-3/4 animate-pulse rounded bg-muted/40" />
-              <div className="flex items-center gap-1.5">
-                <div className="h-4 w-20 animate-pulse rounded-sm bg-muted/50" />
-                <div className="h-4 w-24 animate-pulse rounded-sm bg-muted/50" />
-                <div className="h-4 w-28 animate-pulse rounded-sm bg-muted/50" />
-                <div className="h-4 w-24 animate-pulse rounded-sm bg-muted/50" />
-              </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="col-span-2 flex items-center justify-end gap-1.5">
+              <div className="h-7 w-7 animate-pulse rounded bg-muted/50" />
               <div className="h-7 w-7 animate-pulse rounded bg-muted/50" />
               <div className="h-7 w-7 animate-pulse rounded bg-muted/50" />
             </div>

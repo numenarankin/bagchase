@@ -597,7 +597,7 @@ export async function draftLinkedInMessage(
         system: systemPrompt,
         prompt: contextLines,
         temperature: 0.55,
-        maxOutputTokens: 1500,
+        maxOutputTokens: 4096,
       });
 
       draftBody = cleanLlmDraftOutput(generated.text);
@@ -617,7 +617,7 @@ export async function draftLinkedInMessage(
               "Tighten this LinkedIn connection request note so it is strictly under 270 characters while preserving the recipient's first name, shared affinity/hook, and warm human tone. Output ONLY the tightened note text.",
             prompt: `Current length: ${draftBody.length} chars (too long, max 270).\n\n${draftBody}`,
             temperature: 0.3,
-            maxOutputTokens: 1500,
+            maxOutputTokens: 4096,
           });
           const cleanedTightened = cleanLlmDraftOutput(tightened.text);
           if (cleanedTightened) {

@@ -159,23 +159,26 @@ function EditableCompFloorUsd({
   valueUsd,
   disabled = false,
   onCommit,
+  onInvalid,
 }: {
   valueUsd: number;
   disabled?: boolean;
   onCommit: (nextUsd: number) => void;
+  onInvalid?: (message: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(String(valueUsd));
 
   function commit() {
     setEditing(false);
-    const parsed = Number.parseInt(draft.replace(/[^0-9]/g, ""), 10);
-    if (
-      Number.isFinite(parsed) &&
-      parsed >= 30_000 &&
-      parsed <= 1_000_000 &&
-      parsed !== valueUsd
-    ) {
+    const cleaned = draft.replace(/[^0-9]/g, "");
+    const parsed = Number.parseInt(cleaned, 10);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 2_000_000) {
+      setDraft(String(valueUsd));
+      onInvalid?.("Enter a compensation floor between $0 and $2,000,000.");
+      return;
+    }
+    if (parsed !== valueUsd) {
       onCommit(parsed);
     } else {
       setDraft(String(valueUsd));
@@ -189,8 +192,8 @@ function EditableCompFloorUsd({
         <input
           autoFocus
           type="number"
-          min={30000}
-          max={1000000}
+          min={0}
+          max={2000000}
           step={5000}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
@@ -230,17 +233,50 @@ function EditableCompFloorUsd({
 
 export function GoalsWorkspace({
   initialData,
+  initialOpenAdd = false,
 }: {
   initialData: GoalsWorkspaceData;
+  initialOpenAdd?: boolean;
 }) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [cadence, setCadence] = useState<QuotaCadence>("weekly");
   const [quotas, setQuotas] = useState<QuotaItem[]>(initialData.quotas);
-  const [statusError, setStatusError] = useState<string | null>(null);
+  const [prevInitialQuotas, setPrevInitialQuotas] = useState(
+    initialData.quotas
+  );
+  const [statusNotice, setStatusNotice] = useState<{
+    tone: "ok" | "error";
+    text: string;
+  } | null>(null);
   const [selectedSnapshotId, setSelectedSnapshotId] = useState<string | null>(
     null
   );
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  if (prevInitialQuotas !== initialData.quotas) {
+    setPrevInitialQuotas(initialData.quotas);
+    setQuotas(initialData.quotas);
+  }
+
+  function showNotice(tone: "ok" | "error", text: string) {
+    if (noticeTimerRef.current) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    setStatusNotice({ tone, text });
+    if (tone === "ok") {
+      noticeTimerRef.current = setTimeout(() => {
+        setStatusNotice((curr) => (curr?.text === text ? null : curr));
+      }, 3500);
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
 
   // Sync period countdown every 60s without SSR/hydration mismatch
   const [nowIso, setNowIso] = useState<string>(initialData.serverNowIso);
@@ -252,7 +288,7 @@ export function GoalsWorkspace({
   }, []);
 
   // Add quota form state
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState(initialOpenAdd);
   const [draftMetricKey, setDraftMetricKey] = useState<GoalMetricKey>("custom");
   const [draftLabel, setDraftLabel] = useState("");
   const [draftTarget, setDraftTarget] = useState("5");
@@ -283,6 +319,17 @@ export function GoalsWorkspace({
   const [requiresHealthcare, setRequiresHealthcare] = useState<boolean>(
     initialData.criteria.requiresHealthcare
   );
+  const [prevInitialCriteria, setPrevInitialCriteria] = useState(
+    initialData.criteria
+  );
+  if (prevInitialCriteria !== initialData.criteria) {
+    setPrevInitialCriteria(initialData.criteria);
+    setTargetRoles(initialData.criteria.targetTitles);
+    setDreamCompanies(initialData.criteria.dreamCompanies);
+    setCompFloorUsd(initialData.criteria.compFloorUsd);
+    setWorkModes(initialData.criteria.workModes);
+    setRequiresHealthcare(initialData.criteria.requiresHealthcare);
+  }
 
   const isLive = initialData.mode === "live";
 
@@ -393,18 +440,25 @@ export function GoalsWorkspace({
     e.preventDefault();
     const label = draftLabel.trim();
     const target = Number.parseInt(draftTarget, 10);
-    if (!label || !Number.isFinite(target) || target <= 0) return;
+    if (!label) {
+      showNotice("error", "Enter a label for this quota.");
+      return;
+    }
+    if (!Number.isFinite(target) || target < 1 || target > 999) {
+      showNotice("error", "Target must be a whole number between 1 and 999.");
+      return;
+    }
 
     const unit = draftUnit.trim() || "items";
     const metricKey = draftMetricKey;
     const sourceLabel = draftSource;
-    setStatusError(null);
+    setStatusNotice(null);
 
     if (!isLive) {
       setQuotas((prev) => [
         ...prev,
         {
-          id: `local-${cadence}-${prev.length + 1}`,
+          id: `local-${cadence}-${Date.now()}-${prev.length + 1}`,
           label,
           metricKey,
           trackingMode: metricKey === "custom" ? "manual" : "auto",
@@ -423,37 +477,47 @@ export function GoalsWorkspace({
     }
 
     startTransition(async () => {
-      const res = await createGoalAction({
-        cadence,
-        metricKey,
-        label,
-        sourceLabel,
-        targetValue: target,
-        unit,
-      });
-      if (!res.ok) {
-        setStatusError(res.error);
-        return;
+      try {
+        const res = await createGoalAction({
+          cadence,
+          metricKey,
+          label,
+          sourceLabel,
+          targetValue: target,
+          unit,
+        });
+        if (!res.ok) {
+          showNotice("error", res.error);
+          return;
+        }
+        resetAddQuota();
+        setQuotas((prev) => [
+          ...prev,
+          {
+            id: res.goal.id,
+            label: res.goal.label,
+            metricKey: res.goal.metricKey,
+            trackingMode: res.goal.trackingMode,
+            source: res.goal.source,
+            cadence: res.goal.cadence,
+            actual: 0,
+            autoActual: 0,
+            manualActual: 0,
+            target: res.goal.target,
+            unit: res.goal.unit,
+            sortOrder: prev.length + 1,
+          },
+        ]);
+        showNotice("ok", `Added ${res.goal.cadence} quota "${res.goal.label}".`);
+        router.refresh();
+      } catch (err) {
+        showNotice(
+          "error",
+          err instanceof Error
+            ? err.message
+            : "Failed to create quota. Please try again."
+        );
       }
-      resetAddQuota();
-      router.refresh();
-      setQuotas((prev) => [
-        ...prev,
-        {
-          id: res.goal.id,
-          label: res.goal.label,
-          metricKey: res.goal.metricKey,
-          trackingMode: res.goal.trackingMode,
-          source: res.goal.source,
-          cadence: res.goal.cadence,
-          actual: 0,
-          autoActual: 0,
-          manualActual: 0,
-          target: res.goal.target,
-          unit: res.goal.unit,
-          sortOrder: prev.length + 1,
-        },
-      ]);
     });
   }
 
@@ -463,7 +527,7 @@ export function GoalsWorkspace({
     if (nextManual === item.manualActual) return;
 
     const snapshot = quotas;
-    setStatusError(null);
+    setStatusNotice(null);
     setQuotas((prev) =>
       prev.map((q) =>
         q.id === item.id
@@ -479,20 +543,42 @@ export function GoalsWorkspace({
     if (!isLive) return;
 
     startTransition(async () => {
-      const res = await adjustGoalManualAction({
-        goalId: item.id,
-        delta,
-      });
-      if (!res.ok) {
+      try {
+        const res = await adjustGoalManualAction({
+          goalId: item.id,
+          delta,
+        });
+        if (!res.ok) {
+          setQuotas(snapshot);
+          showNotice("error", res.error);
+          return;
+        }
+        setQuotas((prev) =>
+          prev.map((q) =>
+            q.id === item.id
+              ? {
+                  ...q,
+                  manualActual: res.manualActual,
+                  actual: res.manualActual,
+                }
+              : q
+          )
+        );
+      } catch (err) {
         setQuotas(snapshot);
-        setStatusError(res.error);
+        showNotice(
+          "error",
+          err instanceof Error
+            ? err.message
+            : "Failed to adjust manual count."
+        );
       }
     });
   }
 
   function handleUpdateTarget(id: string, nextTarget: number) {
     const snapshot = quotas;
-    setStatusError(null);
+    setStatusNotice(null);
     setQuotas((prev) =>
       prev.map((q) => (q.id === id ? { ...q, target: nextTarget } : q))
     );
@@ -500,57 +586,108 @@ export function GoalsWorkspace({
     if (!isLive) return;
 
     startTransition(async () => {
-      const res = await updateGoalTargetAction({
-        goalId: id,
-        targetValue: nextTarget,
-      });
-      if (!res.ok) {
+      try {
+        const res = await updateGoalTargetAction({
+          goalId: id,
+          targetValue: nextTarget,
+        });
+        if (!res.ok) {
+          setQuotas(snapshot);
+          showNotice("error", res.error);
+          return;
+        }
+        showNotice("ok", `Updated target to ${nextTarget}.`);
+      } catch (err) {
         setQuotas(snapshot);
-        setStatusError(res.error);
+        showNotice(
+          "error",
+          err instanceof Error ? err.message : "Failed to update target."
+        );
       }
     });
   }
 
   function handleDeleteGoal(id: string) {
+    const target = quotas.find((q) => q.id === id);
     const snapshot = quotas;
-    setStatusError(null);
+    setStatusNotice(null);
     setQuotas((prev) => prev.filter((q) => q.id !== id));
 
     if (!isLive) return;
 
     startTransition(async () => {
-      const res = await deleteGoalAction({ goalId: id });
-      if (!res.ok) {
+      try {
+        const res = await deleteGoalAction({ goalId: id });
+        if (!res.ok) {
+          setQuotas(snapshot);
+          showNotice("error", res.error);
+          return;
+        }
+        if (target) {
+          showNotice("ok", `Removed "${target.label}".`);
+        }
+      } catch (err) {
         setQuotas(snapshot);
-        setStatusError(res.error);
+        showNotice(
+          "error",
+          err instanceof Error ? err.message : "Failed to remove quota."
+        );
       }
     });
   }
 
   function handleSeedDefaults() {
     if (!isLive) return;
-    setStatusError(null);
+    setStatusNotice(null);
     startTransition(async () => {
-      const res = await seedDefaultGoalsAction();
-      if (!res.ok) {
-        setStatusError(res.error);
-        return;
+      try {
+        const res = await seedDefaultGoalsAction();
+        if (!res.ok) {
+          showNotice("error", res.error);
+          return;
+        }
+        showNotice(
+          "ok",
+          res.inserted > 0
+            ? `Loaded ${res.inserted} GTM default quotas (weekly & monthly).`
+            : "All GTM default quotas are already active."
+        );
+        router.refresh();
+      } catch (err) {
+        showNotice(
+          "error",
+          err instanceof Error
+            ? err.message
+            : "Failed to load GTM default quotas."
+        );
       }
-      router.refresh();
     });
   }
 
   function persistCriteria(
     patch: Parameters<typeof patchGoalCriteriaAction>[0],
-    rollback: () => void
+    rollback: () => void,
+    successMessage = "Saved criteria to Search Config."
   ) {
     if (!isLive) return;
-    setStatusError(null);
+    setStatusNotice(null);
     startTransition(async () => {
-      const res = await patchGoalCriteriaAction(patch);
-      if (!res.ok) {
+      try {
+        const res = await patchGoalCriteriaAction(patch);
+        if (!res.ok) {
+          rollback();
+          showNotice("error", res.error);
+          return;
+        }
+        showNotice("ok", successMessage);
+      } catch (err) {
         rollback();
-        setStatusError(res.error);
+        showNotice(
+          "error",
+          err instanceof Error
+            ? err.message
+            : "Failed to save search criteria."
+        );
       }
     });
   }
@@ -681,8 +818,10 @@ export function GoalsWorkspace({
                 role="tab"
                 aria-selected={cadence === c}
                 onClick={() => {
+                  if (cadence === c) return;
                   setCadence(c);
                   setSelectedSnapshotId(null);
+                  resetAddQuota();
                 }}
                 className={cn(
                   "cursor-pointer border-b-2 pb-1 font-mono text-[11px] uppercase tracking-widest transition-colors",
@@ -698,15 +837,20 @@ export function GoalsWorkspace({
         </div>
       </div>
 
-      {statusError ? (
+      {statusNotice ? (
         <div
-          role="alert"
-          className="flex items-center justify-between gap-3 rounded-[0.15rem] border border-destructive/40 bg-destructive/10 px-3.5 py-2 text-xs text-foreground"
+          role={statusNotice.tone === "error" ? "alert" : "status"}
+          className={cn(
+            "flex items-center justify-between gap-3 rounded-[0.15rem] border px-3.5 py-2 text-xs text-foreground",
+            statusNotice.tone === "error"
+              ? "border-destructive/40 bg-destructive/10"
+              : "border-primary/35 bg-primary/5"
+          )}
         >
-          <span>{statusError}</span>
+          <span>{statusNotice.text}</span>
           <button
             type="button"
-            onClick={() => setStatusError(null)}
+            onClick={() => setStatusNotice(null)}
             className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
           >
             Dismiss
@@ -718,13 +862,18 @@ export function GoalsWorkspace({
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
         <StatBox
           label={`${cadence} attainment`}
-          value={`${summary.attainmentPct}%`}
-          accent={summary.attainmentPct >= 80}
+          value={summary.total > 0 ? `${summary.attainmentPct}%` : "—"}
+          sub={summary.total === 0 ? "No quotas yet" : undefined}
+          accent={summary.total > 0 && summary.attainmentPct >= 80}
         />
         <StatBox
           label="On pace"
-          value={`${summary.onPaceCount}/${summary.total}`}
-          sub={`${summary.hitCount} hit`}
+          value={
+            summary.total > 0
+              ? `${summary.onPaceCount}/${summary.total}`
+              : "—"
+          }
+          sub={summary.total > 0 ? `${summary.hitCount} hit` : "0 configured"}
         />
         <StatBox
           label="Accountability streak"
@@ -752,7 +901,7 @@ export function GoalsWorkspace({
           </div>
 
           <div className="flex items-center gap-4">
-            {isLive && quotas.length === 0 ? (
+            {isLive && activeQuotas.length === 0 ? (
               <button
                 type="button"
                 disabled={isPending}
@@ -760,7 +909,7 @@ export function GoalsWorkspace({
                 className="inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] font-medium uppercase tracking-widest text-primary transition-opacity hover:underline disabled:opacity-50"
               >
                 <SparklesIcon className="size-3" />
-                Load GTM defaults
+                {isPending ? "Loading defaults…" : "Load GTM defaults"}
               </button>
             ) : null}
             <button
@@ -893,7 +1042,7 @@ export function GoalsWorkspace({
               </TableRow>
             ) : null}
 
-            {activeQuotas.length === 0 ? (
+            {activeQuotas.length === 0 && !adding ? (
               <TableRow className="hover:bg-transparent">
                 <TableCell
                   colSpan={6}
@@ -907,9 +1056,9 @@ export function GoalsWorkspace({
                           type="button"
                           disabled={isPending}
                           onClick={handleSeedDefaults}
-                          className="cursor-pointer rounded-sm border border-primary/40 bg-primary/10 px-2.5 py-1 font-mono text-[10px] font-medium uppercase tracking-wider text-primary transition-colors hover:bg-primary/15"
+                          className="cursor-pointer rounded-sm border border-primary/40 bg-primary/10 px-2.5 py-1 font-mono text-[10px] font-medium uppercase tracking-wider text-primary transition-colors hover:bg-primary/15 disabled:opacity-50"
                         >
-                          Load GTM defaults
+                          {isPending ? "Loading defaults…" : "Load GTM defaults"}
                         </button>
                       ) : null}
                       <button
@@ -938,36 +1087,39 @@ export function GoalsWorkspace({
                 return (
                   <TableRow
                     key={item.id}
-                    className="group hover:bg-muted/25 [&>td]:py-4"
+                    className="group hover:bg-muted/25 [&>td]:py-3.5"
                   >
                     <TableCell className="px-0">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-col gap-0.5">
                         <span className="font-medium text-foreground">
                           {item.label}
                         </span>
-                        {isAuto ? (
+                        <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground/75">
                           <span
                             title={
-                              autoPreset?.description ??
-                              "Auto-tracked from live CRM activity"
+                              isAuto
+                                ? autoPreset?.description ??
+                                  "Auto-tracked from live CRM activity"
+                                : "Manual counter — adjust with − / +"
                             }
-                            className="rounded-[0.15rem] border border-primary/30 bg-primary/10 px-1 py-0.5 font-mono text-[9px] font-medium uppercase tracking-wider text-primary"
+                            className={isAuto ? "text-primary/85" : undefined}
                           >
-                            AUTO
+                            {isAuto ? "Auto" : "Manual"}
                           </span>
-                        ) : null}
-                        {sourceHref ? (
-                          <Link
-                            href={sourceHref}
-                            className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground/70 transition-colors hover:text-primary hover:underline"
-                          >
-                            {item.source}
-                          </Link>
-                        ) : (
-                          <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground/70">
-                            {item.source}
+                          <span aria-hidden className="text-muted-foreground/40">
+                            ·
                           </span>
-                        )}
+                          {sourceHref ? (
+                            <Link
+                              href={sourceHref}
+                              className="transition-colors hover:text-primary hover:underline"
+                            >
+                              {item.source}
+                            </Link>
+                          ) : (
+                            <span>{item.source}</span>
+                          )}
+                        </div>
                       </div>
                     </TableCell>
 
@@ -990,7 +1142,7 @@ export function GoalsWorkspace({
                             aria-label={`Decrease ${item.label}`}
                             onClick={() => handleAdjustManual(item, -1)}
                             disabled={item.actual === 0 || isPending}
-                            className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/75 opacity-45 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-15"
+                            className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm border border-border/60 text-muted-foreground transition-colors hover:border-border hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-25"
                           >
                             <MinusIcon className="size-3" />
                           </button>
@@ -1002,7 +1154,7 @@ export function GoalsWorkspace({
                             aria-label={`Increase ${item.label}`}
                             onClick={() => handleAdjustManual(item, 1)}
                             disabled={isPending}
-                            className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/75 opacity-45 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                            className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm border border-border/60 text-muted-foreground transition-colors hover:border-border hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-25"
                           >
                             <PlusIcon className="size-3" />
                           </button>
@@ -1055,7 +1207,7 @@ export function GoalsWorkspace({
                         title="Remove quota"
                         onClick={() => handleDeleteGoal(item.id)}
                         disabled={isPending}
-                        className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/50 opacity-0 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                        className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/60 opacity-45 transition-all hover:bg-muted hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-20"
                       >
                         <XIcon className="size-3" />
                       </button>
@@ -1114,18 +1266,23 @@ export function GoalsWorkspace({
             <span className="w-36 shrink-0 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
               Target roles
             </span>
-            <div className="flex flex-1 flex-wrap items-center gap-2">
+            <div className="flex flex-1 flex-wrap items-center gap-x-3 gap-y-1.5">
+              {targetRoles.length === 0 && !addingRole ? (
+                <span className="text-xs text-muted-foreground">
+                  None set yet
+                </span>
+              ) : null}
               {targetRoles.map((role) => (
                 <span
                   key={role}
-                  className="group/chip inline-flex items-center gap-1.5 rounded-[0.15rem] border border-border/70 px-2.5 py-1 text-xs text-foreground transition-colors hover:border-border"
+                  className="group/chip inline-flex items-center gap-1 rounded-[0.15rem] border border-border/60 bg-muted/20 px-2 py-0.5 text-xs text-foreground transition-colors hover:border-border"
                 >
                   <span>{role}</span>
                   <button
                     type="button"
                     aria-label={`Remove target role ${role}`}
                     onClick={() => handleRemoveRole(role)}
-                    className="inline-flex size-3.5 cursor-pointer items-center justify-center text-muted-foreground/55 opacity-0 transition-opacity hover:text-foreground group-hover/chip:opacity-100 focus-visible:opacity-100"
+                    className="inline-flex size-3.5 cursor-pointer items-center justify-center text-muted-foreground/65 opacity-60 transition-opacity hover:text-destructive group-hover/chip:opacity-100 focus-visible:opacity-100"
                   >
                     <XIcon className="size-2.5" />
                   </button>
@@ -1193,7 +1350,7 @@ export function GoalsWorkspace({
               {dreamCompanies.map((company) => (
                 <span
                   key={company}
-                  className="group/chip inline-flex items-center gap-1.5 rounded-[0.15rem] border border-border/70 px-2.5 py-1 text-xs text-foreground transition-colors hover:border-border"
+                  className="group/chip inline-flex items-center gap-1 rounded-[0.15rem] border border-border/60 bg-muted/20 px-2 py-0.5 text-xs text-foreground transition-colors hover:border-border"
                 >
                   <Link
                     href={dreamCompanyHref(
@@ -1208,7 +1365,7 @@ export function GoalsWorkspace({
                     type="button"
                     aria-label={`Remove dream company ${company}`}
                     onClick={() => handleRemoveCompany(company)}
-                    className="inline-flex size-3.5 cursor-pointer items-center justify-center text-muted-foreground/55 opacity-0 transition-opacity hover:text-foreground group-hover/chip:opacity-100 focus-visible:opacity-100"
+                    className="inline-flex size-3.5 cursor-pointer items-center justify-center text-muted-foreground/65 opacity-60 transition-opacity hover:text-destructive group-hover/chip:opacity-100 focus-visible:opacity-100"
                   >
                     <XIcon className="size-2.5" />
                   </button>
@@ -1269,6 +1426,7 @@ export function GoalsWorkspace({
                 valueUsd={compFloorUsd}
                 disabled={isPending}
                 onCommit={handleUpdateCompFloor}
+                onInvalid={(msg) => showNotice("error", msg)}
               />
             </div>
 
@@ -1359,12 +1517,15 @@ export function GoalsWorkspace({
               );
             }
 
-            const met = entry.attainmentPct >= 80;
+            const met = entry.totalCount > 0 && entry.attainmentPct >= 80;
             const isSelected = selectedSnapshotId === entry.id;
             const clickable = !entry.isCurrent;
-            const countShown = entry.isCurrent
-              ? `${entry.onPaceCount ?? entry.hitCount}/${entry.totalCount} on pace`
-              : `${entry.hitCount}/${entry.totalCount} hit`;
+            const countShown =
+              entry.totalCount === 0
+                ? "No quotas yet"
+                : entry.isCurrent
+                  ? `${entry.onPaceCount ?? entry.hitCount}/${entry.totalCount} on pace`
+                  : `${entry.hitCount}/${entry.totalCount} hit`;
 
             return (
               <button
@@ -1395,7 +1556,7 @@ export function GoalsWorkspace({
                     met ? "text-primary" : "text-foreground"
                   )}
                 >
-                  {entry.attainmentPct}%
+                  {entry.totalCount > 0 ? `${entry.attainmentPct}%` : "—"}
                 </span>
                 <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
                   <div

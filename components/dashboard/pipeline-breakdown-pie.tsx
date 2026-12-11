@@ -177,28 +177,30 @@ export function PipelineBreakdownPie({
         >
           Pipeline
         </Link>
-        <DropdownMenu>
-          <DropdownMenuTrigger className="-mx-1 inline-flex cursor-pointer items-center gap-1 rounded-sm px-1 py-0.5 font-mono text-[11px] text-muted-foreground outline-none transition-colors hover:text-foreground">
-            {breakdownLabel}
-            <ChevronDownIcon className="size-3 opacity-70" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="min-w-40">
-            <DropdownMenuRadioGroup
-              value={breakdown}
-              onValueChange={(value) => setBreakdown(value as Breakdown)}
-            >
-              {BREAKDOWNS.map((b) => (
-                <DropdownMenuRadioItem
-                  key={b.value}
-                  value={b.value}
-                  className="cursor-pointer text-xs"
-                >
-                  {b.label}
-                </DropdownMenuRadioItem>
-              ))}
-            </DropdownMenuRadioGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        {total > 0 ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger className="-mx-1 inline-flex cursor-pointer items-center gap-1 rounded-sm px-1 py-0.5 font-mono text-[11px] text-muted-foreground outline-none transition-colors hover:text-foreground">
+              {breakdownLabel}
+              <ChevronDownIcon className="size-3 opacity-70" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-40">
+              <DropdownMenuRadioGroup
+                value={breakdown}
+                onValueChange={(value) => setBreakdown(value as Breakdown)}
+              >
+                {BREAKDOWNS.map((b) => (
+                  <DropdownMenuRadioItem
+                    key={b.value}
+                    value={b.value}
+                    className="cursor-pointer text-xs"
+                  >
+                    {b.label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null}
       </div>
 
       {total === 0 ? (
@@ -266,7 +268,7 @@ export function PipelineBreakdownPie({
             <g pointerEvents="none">
               <text
                 x="110"
-                y="107"
+                y="104"
                 textAnchor="middle"
                 fill="var(--foreground)"
                 fontSize={20}
@@ -277,14 +279,30 @@ export function PipelineBreakdownPie({
               </text>
               <text
                 x="110"
-                y="124"
+                y="121"
                 textAnchor="middle"
                 fill="var(--muted-foreground)"
-                fontSize={10}
+                fontSize={9.5}
                 className="font-mono uppercase tracking-wider"
               >
-                {hovered ? `${hovered.name} · ${hovered.pct}%` : "Total"}
+                {hovered
+                  ? hovered.name.length > 14
+                    ? `${hovered.name.slice(0, 13)}…`
+                    : hovered.name
+                  : "Active"}
               </text>
+              {hovered ? (
+                <text
+                  x="110"
+                  y="134"
+                  textAnchor="middle"
+                  fill="var(--primary)"
+                  fontSize={9.5}
+                  className="font-mono tabular-nums"
+                >
+                  {hovered.pct}%
+                </text>
+              ) : null}
             </g>
           </svg>
 

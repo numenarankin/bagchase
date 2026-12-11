@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -13,6 +13,7 @@ import {
   RefreshCwIcon,
   ShieldCheckIcon,
   UploadIcon,
+  XIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -223,6 +224,8 @@ export function SettingsWorkspace({
   const searchParams = useSearchParams();
   const rawUrlTab = searchParams.get("tab");
   const urlTab = parseSettingsTab(rawUrlTab);
+  const gmailCallbackParam = searchParams.get("gmail");
+  const gmailReasonParam = searchParams.get("reason");
 
   const [optimisticTab, setOptimisticTab] = useState<{
     from: string | null;
@@ -238,6 +241,7 @@ export function SettingsWorkspace({
   // Save state
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [hasPendingRetry, setHasPendingRetry] = useState(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const statusClearRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingPatchRef = useRef<Record<string, unknown>>({});
@@ -249,7 +253,15 @@ export function SettingsWorkspace({
   );
   const [headline, setHeadline] = useState(initialData.profile.headline);
   const [location, setLocation] = useState(initialData.profile.location);
-  const [timezone, setTimezone] = useState(initialData.profile.timezone);
+  const [timezone, setTimezone] = useState(
+    initialData.profile.timezone || "America/Chicago"
+  );
+  const timezoneOptions = useMemo(() => {
+    if (!timezone || TIMEZONE_OPTIONS.includes(timezone)) {
+      return TIMEZONE_OPTIONS;
+    }
+    return [timezone, ...TIMEZONE_OPTIONS];
+  }, [timezone]);
   const [defaultResumeVariantId, setDefaultResumeVariantId] = useState(
     initialData.profile.defaultResumeVariantId
   );
@@ -271,7 +283,26 @@ export function SettingsWorkspace({
   // Gmail state (Composio Gmail)
   const [gmail, setGmail] = useState(initialData.gmail);
   const [gmailActionBusy, setGmailActionBusy] = useState(false);
-  const [gmailFeedback, setGmailFeedback] = useState<string | null>(null);
+  const [gmailFeedback, setGmailFeedback] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(() => {
+    if (gmailCallbackParam === "connected") {
+      return {
+        kind: "success",
+        text: "Gmail connected via Composio. Reply detection and auto-stop guardrails are active.",
+      };
+    }
+    if (gmailCallbackParam === "error") {
+      return {
+        kind: "error",
+        text:
+          gmailReasonParam ||
+          "Gmail OAuth connection did not complete. Please try again.",
+      };
+    }
+    return null;
+  });
 
   // Integrations state (Exa, Hunter, JSearch + spend, LinkedIn CSV)
   const [integrations, setIntegrations] = useState(initialData.integrations);
@@ -284,7 +315,10 @@ export function SettingsWorkspace({
     jsearch: "",
   });
   const [byokBusy, setByokBusy] = useState<string | null>(null);
-  const [byokMessage, setByokMessage] = useState<string | null>(null);
+  const [byokMessage, setByokMessage] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
 
   // Autopilot state (search_configs table)
   const [discoveryCadence, setDiscoveryCadence] = useState<DiscoveryCadence>(
@@ -305,12 +339,16 @@ export function SettingsWorkspace({
     initialData.autonomy
   );
 
-  const flushSettingsPatch = useCallback(async () => {
+  async function flushSettingsPatch() {
     const payload = { ...pendingPatchRef.current };
     pendingPatchRef.current = {};
-    if (Object.keys(payload).length === 0) return;
+    if (Object.keys(payload).length === 0) {
+      setHasPendingRetry(false);
+      return;
+    }
 
     if (!isSupabaseMode) {
+      setHasPendingRetry(false);
       setSaveStatus("saved");
       if (statusClearRef.current) clearTimeout(statusClearRef.current);
       statusClearRef.current = setTimeout(() => setSaveStatus("idle"), 2000);
@@ -325,47 +363,60 @@ export function SettingsWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
       if (!res.ok) {
+        pendingPatchRef.current = { ...payload, ...pendingPatchRef.current };
+        setHasPendingRetry(true);
         setSaveStatus("error");
-        setSaveError(data.error || "Could not save settings.");
+        setSaveError(
+          data.error || `Could not save settings (HTTP ${res.status}).`
+        );
         return;
       }
+      setHasPendingRetry(false);
       setSaveStatus("saved");
       if (statusClearRef.current) clearTimeout(statusClearRef.current);
       statusClearRef.current = setTimeout(() => setSaveStatus("idle"), 2400);
     } catch {
+      pendingPatchRef.current = { ...payload, ...pendingPatchRef.current };
+      setHasPendingRetry(true);
       setSaveStatus("error");
-      setSaveError("Network error while saving settings.");
+      setSaveError("Network error while saving settings. Click Retry to save.");
     }
-  }, [isSupabaseMode]);
+  }
 
-  const queueSettingsPatch = useCallback(
-    (
-      section: "profile" | "criteria" | "autopilot" | "autonomy" | "gmail" | "integration",
-      partial: Record<string, unknown>,
-      immediate = false
-    ) => {
-      const currentSection =
-        (pendingPatchRef.current[section] as Record<string, unknown> | undefined) ??
-        {};
-      pendingPatchRef.current = {
-        ...pendingPatchRef.current,
-        [section]:
-          section === "autonomy" ? partial : { ...currentSection, ...partial },
-      };
+  function queueSettingsPatch(
+    section:
+      | "profile"
+      | "criteria"
+      | "autopilot"
+      | "autonomy"
+      | "gmail"
+      | "integration",
+    partial: Record<string, unknown>,
+    immediate = false
+  ) {
+    const currentSection =
+      (pendingPatchRef.current[section] as Record<string, unknown> | undefined) ??
+      {};
+    pendingPatchRef.current = {
+      ...pendingPatchRef.current,
+      [section]:
+        section === "autonomy" ? partial : { ...currentSection, ...partial },
+    };
 
-      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-      if (immediate) {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    if (immediate) {
+      void flushSettingsPatch();
+    } else {
+      debounceTimerRef.current = setTimeout(() => {
         void flushSettingsPatch();
-      } else {
-        debounceTimerRef.current = setTimeout(() => {
-          void flushSettingsPatch();
-        }, 450);
-      }
-    },
-    [flushSettingsPatch]
-  );
+      }, 450);
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -404,12 +455,17 @@ export function SettingsWorkspace({
         window.location.assign(targetUrl);
         return;
       }
-      setGmailFeedback(
-        data.error ||
-          "Composio Gmail connect route is not configured yet. Add COMPOSIO_API_KEY in .env.local to enable 1-click Gmail OAuth."
-      );
+      setGmailFeedback({
+        kind: "error",
+        text:
+          data.error ||
+          `Unable to start Composio Gmail OAuth (HTTP ${res.status}). Add COMPOSIO_API_KEY and COMPOSIO_GMAIL_AUTH_CONFIG_ID in .env.local.`,
+      });
     } catch {
-      setGmailFeedback("Could not reach /api/integrations/gmail/connect.");
+      setGmailFeedback({
+        kind: "error",
+        text: "Could not reach /api/integrations/gmail/connect. Please check your connection and try again.",
+      });
     } finally {
       setGmailActionBusy(false);
     }
@@ -427,9 +483,12 @@ export function SettingsWorkspace({
         error?: string;
       };
       if (!res.ok) {
-        setGmailFeedback(
-          data.error || "Could not disconnect Gmail integration."
-        );
+        setGmailFeedback({
+          kind: "error",
+          text:
+            data.error ||
+            `Could not disconnect Gmail integration (HTTP ${res.status}).`,
+        });
         return;
       }
       setGmail((prev) => ({
@@ -438,27 +497,55 @@ export function SettingsWorkspace({
         externalEmail: null,
         hasConnectedAccount: false,
       }));
-      setGmailFeedback("Gmail disconnected.");
+      setGmailFeedback({ kind: "success", text: "Gmail disconnected." });
     } catch {
-      setGmailFeedback("Network error while disconnecting Gmail.");
+      setGmailFeedback({
+        kind: "error",
+        text: "Network error while disconnecting Gmail.",
+      });
     } finally {
       setGmailActionBusy(false);
     }
   }
 
-  async function refreshIntegrationStatuses() {
+  async function refreshIntegrationStatuses(showFeedback = false) {
     setRefreshingIntegrations(true);
+    if (showFeedback) setByokMessage(null);
     try {
       const res = await fetch("/api/integrations/status", {
         cache: "no-store",
       });
-      if (!res.ok) return;
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         gmail?: SettingsWorkspaceHydration["gmail"];
         integrations?: SettingsWorkspaceHydration["integrations"];
+        error?: string;
       };
+      if (!res.ok) {
+        if (showFeedback) {
+          setByokMessage({
+            kind: "error",
+            text:
+              data.error ||
+              `Could not refresh integration status (HTTP ${res.status}).`,
+          });
+        }
+        return;
+      }
       if (data.gmail) setGmail(data.gmail);
       if (data.integrations) setIntegrations(data.integrations);
+      if (showFeedback) {
+        setByokMessage({
+          kind: "success",
+          text: "Integration statuses and 7-day JSearch spend refreshed.",
+        });
+      }
+    } catch {
+      if (showFeedback) {
+        setByokMessage({
+          kind: "error",
+          text: "Network error while refreshing integration status.",
+        });
+      }
     } finally {
       setRefreshingIntegrations(false);
     }
@@ -479,22 +566,31 @@ export function SettingsWorkspace({
           integration: { provider, apiKey: rawKey },
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         keyLast4?: string | null;
         error?: string;
       };
       if (!res.ok) {
-        setByokMessage(data.error || "Failed to save encrypted personal key.");
+        setByokMessage({
+          kind: "error",
+          text:
+            data.error ||
+            `Failed to save encrypted personal key (HTTP ${res.status}).`,
+        });
         return;
       }
       setByokDrafts((prev) => ({ ...prev, [provider]: "" }));
-      setByokMessage(
-        `Personal key saved (••••${data.keyLast4 ?? rawKey.slice(-4)}). Raw key is encrypted at rest and never shown again.`
-      );
-      await refreshIntegrationStatuses();
+      setByokMessage({
+        kind: "success",
+        text: `Personal key saved (••••${data.keyLast4 ?? rawKey.slice(-4)}). Raw key is encrypted at rest and never shown again.`,
+      });
+      await refreshIntegrationStatuses(false);
     } catch {
-      setByokMessage("Network error while saving personal key.");
+      setByokMessage({
+        kind: "error",
+        text: "Network error while saving personal key.",
+      });
     } finally {
       setByokBusy(null);
     }
@@ -513,10 +609,26 @@ export function SettingsWorkspace({
           integration: { provider, clearPersonalKey: true },
         }),
       });
-      if (res.ok) {
-        setByokMessage("Personal key cleared.");
-        await refreshIntegrationStatuses();
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        setByokMessage({
+          kind: "error",
+          text:
+            data.error ||
+            `Failed to clear personal key (HTTP ${res.status}).`,
+        });
+        return;
       }
+      setByokMessage({ kind: "success", text: "Personal key cleared." });
+      await refreshIntegrationStatuses(false);
+    } catch {
+      setByokMessage({
+        kind: "error",
+        text: "Network error while clearing personal key.",
+      });
     } finally {
       setByokBusy(null);
     }
@@ -624,6 +736,43 @@ export function SettingsWorkspace({
           </div>
         </div>
 
+        {/* Visible Inline Save Error Banner */}
+        {saveError ? (
+          <div
+            role="alert"
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-[0.15rem] border border-destructive/40 bg-destructive/10 px-3.5 py-2 text-[12.5px] text-destructive"
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircleIcon className="size-4 shrink-0" />
+              <span>{saveError}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {hasPendingRetry ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void flushSettingsPatch()}
+                  className="h-7 rounded-[0.15rem] border-destructive/40 font-mono text-[10px] text-destructive hover:bg-destructive/10"
+                >
+                  Retry save
+                </Button>
+              ) : null}
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                onClick={() => {
+                  setSaveError(null);
+                  if (saveStatus === "error") setSaveStatus("idle");
+                }}
+                className="cursor-pointer p-1 text-destructive/80 hover:text-destructive"
+              >
+                <XIcon className="size-3.5" />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {/* 1. PROFILE TAB (unified with profiles + search_configs) */}
         {activeTab === "profile" && (
           <div className="max-w-3xl divide-y divide-border/50 text-[13px]">
@@ -710,7 +859,7 @@ export function SettingsWorkspace({
                     <SelectValue>{timezone}</SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    {TIMEZONE_OPTIONS.map((tz) => (
+                    {timezoneOptions.map((tz) => (
                       <SelectItem key={tz} value={tz}>
                         {tz}
                       </SelectItem>
@@ -727,7 +876,7 @@ export function SettingsWorkspace({
               <div className="flex flex-wrap items-center gap-3">
                 {initialData.resumeVariants.length > 0 ? (
                   <Select
-                    value={defaultResumeVariantId}
+                    value={selectedVariant?.id ?? ""}
                     onValueChange={(val) => {
                       if (val) {
                         setDefaultResumeVariantId(val);
@@ -929,8 +1078,21 @@ export function SettingsWorkspace({
             ) : null}
 
             {gmailFeedback ? (
-              <div className="mb-2 mt-3 rounded-[0.15rem] border border-border/70 bg-muted/40 px-3.5 py-2 text-[12.5px] text-foreground">
-                {gmailFeedback}
+              <div
+                role={gmailFeedback.kind === "error" ? "alert" : "status"}
+                className={cn(
+                  "mb-2 mt-3 flex items-start gap-2 rounded-[0.15rem] border px-3.5 py-2 text-[12.5px]",
+                  gmailFeedback.kind === "error"
+                    ? "border-destructive/40 bg-destructive/10 text-destructive"
+                    : "border-primary/40 bg-primary/10 text-foreground"
+                )}
+              >
+                {gmailFeedback.kind === "error" ? (
+                  <AlertCircleIcon className="mt-0.5 size-4 shrink-0" />
+                ) : (
+                  <CheckIcon className="mt-0.5 size-4 shrink-0 text-primary" />
+                )}
+                <span>{gmailFeedback.text}</span>
               </div>
             ) : null}
 
@@ -1273,7 +1435,7 @@ export function SettingsWorkspace({
                 variant="outline"
                 size="sm"
                 disabled={refreshingIntegrations}
-                onClick={() => void refreshIntegrationStatuses()}
+                onClick={() => void refreshIntegrationStatuses(true)}
                 className="h-8 shrink-0 rounded-[0.15rem] border-border/70 font-mono text-[11px]"
               >
                 <RefreshCwIcon
@@ -1287,8 +1449,21 @@ export function SettingsWorkspace({
             </div>
 
             {byokMessage ? (
-              <div className="rounded-[0.15rem] border border-border/70 bg-muted/40 px-3 py-2 text-[12px] text-foreground">
-                {byokMessage}
+              <div
+                role={byokMessage.kind === "error" ? "alert" : "status"}
+                className={cn(
+                  "flex items-start gap-2 rounded-[0.15rem] border px-3 py-2 text-[12px]",
+                  byokMessage.kind === "error"
+                    ? "border-destructive/40 bg-destructive/10 text-destructive"
+                    : "border-primary/40 bg-primary/10 text-foreground"
+                )}
+              >
+                {byokMessage.kind === "error" ? (
+                  <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
+                ) : (
+                  <CheckIcon className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                )}
+                <span>{byokMessage.text}</span>
               </div>
             ) : null}
 

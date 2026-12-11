@@ -1355,7 +1355,7 @@ async function generateConversationTitle(
       userId,
       zdr: true,
       user: userId,
-      maxOutputTokens: 24,
+      maxOutputTokens: 1024,
       temperature: 0.2,
       system:
         "Generate a crisp 3 to 6 word title for this job-search copilot chat. Return ONLY the plain title text, no quotes, no trailing punctuation.",
@@ -1589,6 +1589,7 @@ export async function createOrionSseStreamResponse(
           system: systemPrompt,
           messages: promptMessages,
           tools,
+          maxOutputTokens: 4096,
           stopWhen: stepCountIs(5),
           abortSignal,
         });

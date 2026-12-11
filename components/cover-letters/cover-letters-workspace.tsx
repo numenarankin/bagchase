@@ -74,6 +74,8 @@ import { cn } from "@/lib/utils";
 type CoverLettersTab = "letters" | "templates" | "voice" | "browser-prompts";
 
 const CUSTOM_JOB_ID = "__custom__";
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_EMPHASIS_IDS = [
   "quantified-impact",
   "company-hook",
@@ -177,12 +179,18 @@ export function CoverLettersWorkspace({
     initialData.avoidPhrases
   );
   const [newAvoidPhrase, setNewAvoidPhrase] = React.useState("");
+  const [savingAvoidPhrases, setSavingAvoidPhrases] = React.useState(false);
+  const [promptCount, setPromptCount] = React.useState(
+    initialData.applicationPrompts.length
+  );
   const targetJobs = initialData.targetJobs;
 
   // Studio state
   const initialOppParam =
     searchParams.get("opportunity") || searchParams.get("job");
   const initialDraftParam = searchParams.get("draft");
+  const initialCompanyParam = searchParams.get("company");
+  const initialRoleParam = searchParams.get("role");
 
   const matchedInitialDraft = React.useMemo(() => {
     if (initialDraftParam) {
@@ -203,7 +211,10 @@ export function CoverLettersWorkspace({
 
   const [studioOpen, setStudioOpen] = React.useState<boolean>(() =>
     Boolean(
-      (initialOppParam || initialDraftParam) &&
+      (initialOppParam ||
+        initialDraftParam ||
+        initialCompanyParam ||
+        initialRoleParam) &&
         resolveInitialTab(searchParams) === "letters"
     )
   );
@@ -211,7 +222,17 @@ export function CoverLettersWorkspace({
     matchedInitialDraft?.id ?? null
   );
   const [selectedJobId, setSelectedJobId] = React.useState<string>(() => {
-    if (matchedInitialDraft) return matchedInitialDraft.jobId;
+    if (matchedInitialDraft) {
+      const matchedTarget = targetJobs.find(
+        (j) =>
+          j.id === matchedInitialDraft.jobId ||
+          (matchedInitialDraft.opportunityId &&
+            j.opportunityId === matchedInitialDraft.opportunityId) ||
+          (matchedInitialDraft.discoveredJobId &&
+            j.discoveredJobId === matchedInitialDraft.discoveredJobId)
+      );
+      return matchedTarget ? matchedTarget.id : CUSTOM_JOB_ID;
+    }
     if (initialOppParam) {
       const m = targetJobs.find(
         (j) =>
@@ -221,14 +242,18 @@ export function CoverLettersWorkspace({
       );
       if (m) return m.id;
     }
+    if (initialCompanyParam || initialRoleParam) {
+      return CUSTOM_JOB_ID;
+    }
     return targetJobs[0]?.id ?? CUSTOM_JOB_ID;
   });
   const [customCompany, setCustomCompany] = React.useState(
-    matchedInitialDraft?.company ?? ""
+    matchedInitialDraft?.company ?? initialCompanyParam ?? ""
   );
   const [customRole, setCustomRole] = React.useState(
-    matchedInitialDraft?.role ?? ""
+    matchedInitialDraft?.role ?? initialRoleParam ?? ""
   );
+  const [customJobDescription, setCustomJobDescription] = React.useState("");
   const [hiringManager, setHiringManager] = React.useState(
     matchedInitialDraft?.hiringManager ?? "Hiring Team"
   );
@@ -272,8 +297,25 @@ export function CoverLettersWorkspace({
   // Streaming & action states
   const [streaming, setStreaming] = React.useState(false);
   const abortControllerRef = React.useRef<AbortController | null>(null);
+  const studioRef = React.useRef<HTMLDivElement | null>(null);
+  const companyInputRef = React.useRef<HTMLInputElement | null>(null);
   const [polishing, setPolishing] = React.useState(false);
   const [savingDraft, setSavingDraft] = React.useState(false);
+  const [deletingDraftId, setDeletingDraftId] = React.useState<string | null>(
+    null
+  );
+  const [restoringVersionId, setRestoringVersionId] = React.useState<
+    string | null
+  >(null);
+  const [deletingTemplateId, setDeletingTemplateId] = React.useState<
+    string | null
+  >(null);
+  const [deletingSampleId, setDeletingSampleId] = React.useState<string | null>(
+    null
+  );
+  const [deletingRuleId, setDeletingRuleId] = React.useState<string | null>(
+    null
+  );
   const [versionsOpen, setVersionsOpen] = React.useState(false);
   const [versions, setVersions] = React.useState<CoverLetterVersion[]>([]);
   const [loadingVersions, setLoadingVersions] = React.useState(false);
@@ -313,11 +355,18 @@ export function CoverLettersWorkspace({
   const [notice, setNotice] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
+  const matchedSelectedJob = React.useMemo(
+    () =>
+      selectedJobId !== CUSTOM_JOB_ID
+        ? (targetJobs.find((j) => j.id === selectedJobId) ?? null)
+        : null,
+    [selectedJobId, targetJobs]
+  );
+
+  const isCustomTarget = !matchedSelectedJob;
+
   const activeTargetJob: TargetJob = React.useMemo(() => {
-    if (selectedJobId !== CUSTOM_JOB_ID) {
-      const found = targetJobs.find((j) => j.id === selectedJobId);
-      if (found) return found;
-    }
+    if (matchedSelectedJob) return matchedSelectedJob;
     return {
       id: CUSTOM_JOB_ID,
       company: customCompany.trim() || "Target Company",
@@ -335,12 +384,13 @@ export function CoverLettersWorkspace({
       productObservation: "",
       proofAngle: "",
       technicalDepth: "",
+      description: customJobDescription.trim() || undefined,
     };
   }, [
-    selectedJobId,
-    targetJobs,
+    matchedSelectedJob,
     customCompany,
     customRole,
+    customJobDescription,
     hiringManager,
     selectedResumeId,
     initialData.resumeOptions,
@@ -369,10 +419,20 @@ export function CoverLettersWorkspace({
   );
 
   function openDraftInStudio(draft: SavedDraft) {
+    abortControllerRef.current?.abort();
+    setError(null);
+    setNotice(null);
     setActiveDraftId(draft.id);
-    setSelectedJobId(draft.jobId || CUSTOM_JOB_ID);
+    const matchedTarget = targetJobs.find(
+      (j) =>
+        j.id === draft.jobId ||
+        (draft.opportunityId && j.opportunityId === draft.opportunityId) ||
+        (draft.discoveredJobId && j.discoveredJobId === draft.discoveredJobId)
+    );
+    setSelectedJobId(matchedTarget ? matchedTarget.id : CUSTOM_JOB_ID);
     setCustomCompany(draft.company);
     setCustomRole(draft.role);
+    setCustomJobDescription("");
     setHiringManager(draft.hiringManager || "Hiring Team");
     if (draft.resumeVariantId) setSelectedResumeId(draft.resumeVariantId);
     if (draft.templateId) setSelectedTemplateId(draft.templateId);
@@ -388,9 +448,15 @@ export function CoverLettersWorkspace({
     setVersions([]);
     setStudioOpen(true);
     setActiveTab("letters");
+    requestAnimationFrame(() => {
+      studioRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
   }
 
   function startNewDraft() {
+    abortControllerRef.current?.abort();
+    setError(null);
+    setNotice(null);
     setActiveDraftId(null);
     setDraftContent("");
     setOriginalAiContent(null);
@@ -398,13 +464,44 @@ export function CoverLettersWorkspace({
     setGroundingMeta(null);
     setVersionsOpen(false);
     setVersions([]);
+    setCustomPoints("");
+    setCustomJobDescription("");
+
+    if (targetJobs.length > 0) {
+      const first = targetJobs[0];
+      setSelectedJobId(first.id);
+      setCustomCompany(first.company);
+      setCustomRole(first.role);
+      setHiringManager(first.hiringManager || "Hiring Team");
+      if (first.resumeVariantId) setSelectedResumeId(first.resumeVariantId);
+    } else {
+      setSelectedJobId(CUSTOM_JOB_ID);
+      setCustomCompany("");
+      setCustomRole("");
+      setHiringManager("Hiring Team");
+    }
+
     setStudioOpen(true);
     setActiveTab("letters");
+    requestAnimationFrame(() => {
+      studioRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (targetJobs.length === 0) {
+        companyInputRef.current?.focus();
+      }
+    });
   }
 
   async function handleStreamGenerate() {
     setError(null);
     setNotice(null);
+
+    if (isCustomTarget && (!customCompany.trim() || !customRole.trim())) {
+      setError(
+        "Enter both a Company and Role title (or select a tracked opportunity) before generating."
+      );
+      companyInputRef.current?.focus();
+      return;
+    }
 
     if (!canPersist || !initialData.openRouterConfigured) {
       // Deterministic offline fallback when env keys aren't configured yet
@@ -433,7 +530,9 @@ export function CoverLettersWorkspace({
       setDraftContent(fallback);
       setOriginalAiContent(fallback);
       setNotice(
-        "Generated offline preview draft. Add OPENROUTER_API_KEY + Supabase keys in .env.local for live streaming AI grounded in Exa & Voice DNA."
+        !canPersist
+          ? "Generated preview draft. Sign in with Supabase configured for live AI streaming."
+          : "Generated preview draft. Add OPENROUTER_API_KEY in .env.local for live streaming AI."
       );
       return;
     }
@@ -446,6 +545,15 @@ export function CoverLettersWorkspace({
     setDraftContent("");
 
     try {
+      const validTemplateId =
+        activeTemplate && UUID_RE.test(activeTemplate.id)
+          ? activeTemplate.id
+          : null;
+      const validResumeId =
+        selectedResumeId && UUID_RE.test(selectedResumeId)
+          ? selectedResumeId
+          : null;
+
       const res = await fetch("/api/cover-letters/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -453,16 +561,14 @@ export function CoverLettersWorkspace({
         body: JSON.stringify({
           opportunityId: activeTargetJob.opportunityId ?? null,
           discoveredJobId: activeTargetJob.discoveredJobId ?? null,
-          resumeVariantId: selectedResumeId || null,
-          templateId:
-            activeTemplate && !activeTemplate.id.startsWith("tpl-")
-              ? activeTemplate.id
-              : null,
+          resumeVariantId: validResumeId,
+          templateId: validTemplateId,
           templateBody: activeTemplate?.body,
           company: activeTargetJob.company,
           role: activeTargetJob.role,
           hiringManager: hiringManager.trim() || activeTargetJob.hiringManager,
-          jobDescription: activeTargetJob.description,
+          jobDescription:
+            activeTargetJob.description || customJobDescription.trim() || undefined,
           styleProfileId: activeProfilePreset.id,
           intensity,
           emphasisIds,
@@ -475,54 +581,81 @@ export function CoverLettersWorkspace({
         const errJson = (await res.json().catch(() => ({}))) as {
           error?: string;
         };
-        throw new Error(errJson.error || "Failed to stream cover letter");
+        throw new Error(
+          errJson.error || `Failed to stream cover letter (${res.status})`
+        );
       }
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
       let accumulated = "";
+      let finishedWithText = "";
+
+      const processEvent = (evt: string) => {
+        const lines = evt.split(/\r?\n/);
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) continue;
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr) continue;
+          let msg: {
+            type: "meta" | "delta" | "done" | "error";
+            text?: string;
+            fullText?: string;
+            groundingMeta?: GroundingMeta;
+            error?: string;
+          };
+          try {
+            msg = JSON.parse(jsonStr) as typeof msg;
+          } catch {
+            continue;
+          }
+          if (msg.type === "meta" && msg.groundingMeta) {
+            setGroundingMeta(msg.groundingMeta);
+          } else if (msg.type === "delta" && msg.text) {
+            accumulated += msg.text;
+            setDraftContent(accumulated);
+          } else if (msg.type === "done") {
+            const finalText = (msg.fullText || accumulated).trim();
+            finishedWithText = finalText;
+            if (finalText) {
+              setDraftContent(finalText);
+              setOriginalAiContent(finalText);
+            }
+            if (msg.groundingMeta) setGroundingMeta(msg.groundingMeta);
+          } else if (msg.type === "error") {
+            throw new Error(msg.error || "Streaming error");
+          }
+        }
+      };
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
-        const events = buffer.split("\n\n");
+        const events = buffer.split(/\r?\n\r?\n/);
         buffer = events.pop() ?? "";
-
         for (const evt of events) {
-          const line = evt.trim();
-          if (!line.startsWith("data:")) continue;
-          const jsonStr = line.slice(5).trim();
-          if (!jsonStr) continue;
-          try {
-            const msg = JSON.parse(jsonStr) as {
-              type: "meta" | "delta" | "done" | "error";
-              text?: string;
-              fullText?: string;
-              groundingMeta?: GroundingMeta;
-              error?: string;
-            };
-            if (msg.type === "meta" && msg.groundingMeta) {
-              setGroundingMeta(msg.groundingMeta);
-            } else if (msg.type === "delta" && msg.text) {
-              accumulated += msg.text;
-              setDraftContent(accumulated);
-            } else if (msg.type === "done") {
-              const finalText = msg.fullText || accumulated;
-              setDraftContent(finalText);
-              setOriginalAiContent(finalText);
-              if (msg.groundingMeta) setGroundingMeta(msg.groundingMeta);
-            } else if (msg.type === "error") {
-              throw new Error(msg.error || "Streaming error");
-            }
-          } catch (parseErr) {
-            if (parseErr instanceof Error && parseErr.message !== "Unexpected end of JSON input") {
-              throw parseErr;
-            }
-          }
+          processEvent(evt);
         }
       }
+
+      // Flush any trailing frame remaining in buffer
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        processEvent(buffer);
+      }
+
+      const finalOutput = (finishedWithText || accumulated).trim();
+      if (!finalOutput) {
+        throw new Error(
+          "No cover letter prose was returned by the model. Please try generating again."
+        );
+      }
+      setNotice(
+        `Draft generated for ${activeTargetJob.company} — review, tweak if needed, and click Save draft.`
+      );
     } catch (err) {
       if ((err as Error).name !== "AbortError") {
         setError(
@@ -616,14 +749,20 @@ export function CoverLettersWorkspace({
 
     setSavingDraft(true);
     try {
+      const validTemplateId =
+        activeTemplate && UUID_RE.test(activeTemplate.id)
+          ? activeTemplate.id
+          : null;
+      const validResumeId =
+        selectedResumeId && UUID_RE.test(selectedResumeId)
+          ? selectedResumeId
+          : null;
+
       const payload = {
         opportunityId: activeTargetJob.opportunityId ?? null,
         discoveredJobId: activeTargetJob.discoveredJobId ?? null,
-        resumeVariantId: selectedResumeId || null,
-        templateId:
-          activeTemplate && !activeTemplate.id.startsWith("tpl-")
-            ? activeTemplate.id
-            : null,
+        resumeVariantId: validResumeId,
+        templateId: validTemplateId,
         templateName: activeTemplate?.name ?? "",
         title,
         company: activeTargetJob.company,
@@ -638,6 +777,7 @@ export function CoverLettersWorkspace({
         voiceMatchPct: liveTelemetry.voiceMatchPct,
         status: statusToSave,
         groundingMeta: groundingMeta ?? {},
+        sourceKind: originalAiContent ? "ai_generated" : "manual",
         learnFromEdit: true,
       };
 
@@ -651,7 +791,7 @@ export function CoverLettersWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         draft?: SavedDraft;
         learnedVoiceRule?: string | null;
         error?: string;
@@ -684,8 +824,18 @@ export function CoverLettersWorkspace({
     setLoadingVersions(true);
     try {
       const res = await fetch(`/api/cover-letters/${letterId}/versions`);
-      const json = (await res.json()) as { versions?: CoverLetterVersion[] };
-      if (res.ok && json.versions) setVersions(json.versions);
+      const json = (await res.json().catch(() => ({}))) as {
+        versions?: CoverLetterVersion[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || "Failed to load version history");
+      }
+      if (json.versions) setVersions(json.versions);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load version history"
+      );
     } finally {
       setLoadingVersions(false);
     }
@@ -693,30 +843,69 @@ export function CoverLettersWorkspace({
 
   async function handleRestoreVersion(letterId: string, versionId: string) {
     if (!canPersist) return;
-    const res = await fetch(`/api/cover-letters/${letterId}/versions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ versionId }),
-    });
-    const json = (await res.json()) as { draft?: SavedDraft; error?: string };
-    if (res.ok && json.draft) {
+    setRestoringVersionId(versionId);
+    setError(null);
+    try {
+      const res = await fetch(`/api/cover-letters/${letterId}/versions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ versionId }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        draft?: SavedDraft;
+        error?: string;
+      };
+      if (!res.ok || !json.draft) {
+        throw new Error(json.error || "Failed to restore version");
+      }
       setDraftContent(json.draft.content);
       setDrafts((prev) =>
         prev.map((d) => (d.id === json.draft!.id ? json.draft! : d))
       );
       setNotice("Version restored.");
       void loadVersions(letterId);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to restore version"
+      );
+    } finally {
+      setRestoringVersionId(null);
     }
   }
 
   async function handleDeleteDraft(id: string) {
-    setDrafts((prev) => prev.filter((d) => d.id !== id));
-    if (activeDraftId === id) {
-      setActiveDraftId(null);
-      setStudioOpen(false);
+    setError(null);
+    setNotice(null);
+    if (!canPersist) {
+      setDrafts((prev) => prev.filter((d) => d.id !== id));
+      if (activeDraftId === id) {
+        setActiveDraftId(null);
+        setStudioOpen(false);
+      }
+      setNotice("Draft deleted.");
+      return;
     }
-    if (!canPersist) return;
-    await fetch(`/api/cover-letters/${id}`, { method: "DELETE" });
+
+    setDeletingDraftId(id);
+    try {
+      const res = await fetch(`/api/cover-letters/${id}`, { method: "DELETE" });
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(json.error || "Failed to delete cover letter");
+      }
+      setDrafts((prev) => prev.filter((d) => d.id !== id));
+      if (activeDraftId === id) {
+        setActiveDraftId(null);
+        setStudioOpen(false);
+      }
+      setNotice("Cover letter deleted.");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to delete cover letter"
+      );
+    } finally {
+      setDeletingDraftId(null);
+    }
   }
 
   // Template upload & CRUD
@@ -767,12 +956,16 @@ export function CoverLettersWorkspace({
       setError(err instanceof Error ? err.message : "Upload failed");
     } finally {
       setUploadingTemplate(false);
+      e.target.value = "";
     }
   }
 
   async function handleSaveTemplate(e: React.FormEvent) {
     e.preventDefault();
-    if (!tplName.trim() || !tplBody.trim()) return;
+    if (!tplName.trim() || tplBody.trim().length < 10) {
+      setError("Provide a template name and at least 10 characters of body text.");
+      return;
+    }
     if (!canPersist) {
       const localTpl: CoverLetterTemplate = {
         id: `preview-tpl-${Date.now()}`,
@@ -832,9 +1025,29 @@ export function CoverLettersWorkspace({
   }
 
   async function handleDeleteTemplate(id: string) {
-    setTemplates((prev) => prev.filter((t) => t.id !== id));
-    if (!canPersist) return;
-    await fetch(`/api/cover-letters/templates/${id}`, { method: "DELETE" });
+    setError(null);
+    if (!canPersist) {
+      setTemplates((prev) => prev.filter((t) => t.id !== id));
+      return;
+    }
+    setDeletingTemplateId(id);
+    try {
+      const res = await fetch(`/api/cover-letters/templates/${id}`, {
+        method: "DELETE",
+      });
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(json.error || "Failed to delete template");
+      }
+      setTemplates((prev) => prev.filter((t) => t.id !== id));
+      setNotice("Template deleted.");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to delete template"
+      );
+    } finally {
+      setDeletingTemplateId(null);
+    }
   }
 
   // Writing Sample upload & Voice DNA CRUD
@@ -883,6 +1096,7 @@ export function CoverLettersWorkspace({
       setError(err instanceof Error ? err.message : "Upload failed");
     } finally {
       setUploadingSample(false);
+      e.target.value = "";
     }
   }
 
@@ -956,54 +1170,136 @@ export function CoverLettersWorkspace({
 
   async function handleToggleSample(sample: WritingSample) {
     const next = !sample.active;
+    setError(null);
     setSamples((prev) =>
       prev.map((s) => (s.id === sample.id ? { ...s, active: next } : s))
     );
     if (!canPersist) return;
-    await fetch(`/api/cover-letters/samples/${sample.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ active: next }),
-    });
+    try {
+      const res = await fetch(`/api/cover-letters/samples/${sample.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ active: next }),
+      });
+      if (!res.ok) {
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(json.error || "Failed to update writing sample");
+      }
+    } catch (err) {
+      setSamples((prev) =>
+        prev.map((s) => (s.id === sample.id ? { ...s, active: sample.active } : s))
+      );
+      setError(
+        err instanceof Error ? err.message : "Failed to update writing sample"
+      );
+    }
   }
 
   async function handleDeleteSample(id: string) {
-    setSamples((prev) => prev.filter((s) => s.id !== id));
-    if (!canPersist) return;
-    await fetch(`/api/cover-letters/samples/${id}`, { method: "DELETE" });
+    setError(null);
+    if (!canPersist) {
+      setSamples((prev) => prev.filter((s) => s.id !== id));
+      return;
+    }
+    setDeletingSampleId(id);
+    try {
+      const res = await fetch(`/api/cover-letters/samples/${id}`, {
+        method: "DELETE",
+      });
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(json.error || "Failed to delete writing sample");
+      }
+      setSamples((prev) => prev.filter((s) => s.id !== id));
+      setNotice("Writing sample deleted.");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to delete writing sample"
+      );
+    } finally {
+      setDeletingSampleId(null);
+    }
   }
 
   async function handleToggleVoiceRule(rule: LearnedVoiceRule) {
     const next = !rule.active;
+    setError(null);
     setVoiceRules((prev) =>
       prev.map((r) => (r.id === rule.id ? { ...r, active: next } : r))
     );
     if (!canPersist) return;
-    await fetch("/api/cover-letters/voice", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ toggleRuleId: rule.id, toggleRuleActive: next }),
-    });
+    try {
+      const res = await fetch("/api/cover-letters/voice", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ toggleRuleId: rule.id, toggleRuleActive: next }),
+      });
+      if (!res.ok) {
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(json.error || "Failed to update voice rule");
+      }
+    } catch (err) {
+      setVoiceRules((prev) =>
+        prev.map((r) => (r.id === rule.id ? { ...r, active: rule.active } : r))
+      );
+      setError(
+        err instanceof Error ? err.message : "Failed to update voice rule"
+      );
+    }
   }
 
   async function handleDeleteVoiceRule(ruleId: string) {
-    setVoiceRules((prev) => prev.filter((r) => r.id !== ruleId));
-    if (!canPersist) return;
-    await fetch("/api/cover-letters/voice", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ deleteRuleId: ruleId }),
-    });
+    setError(null);
+    if (!canPersist) {
+      setVoiceRules((prev) => prev.filter((r) => r.id !== ruleId));
+      return;
+    }
+    setDeletingRuleId(ruleId);
+    try {
+      const res = await fetch("/api/cover-letters/voice", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deleteRuleId: ruleId }),
+      });
+      if (!res.ok) {
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(json.error || "Failed to delete voice rule");
+      }
+      setVoiceRules((prev) => prev.filter((r) => r.id !== ruleId));
+      setNotice("Voice rule removed.");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to delete voice rule"
+      );
+    } finally {
+      setDeletingRuleId(null);
+    }
   }
 
   async function handleUpdateAvoidPhrases(nextList: string[]) {
+    const previous = avoidPhrases;
+    setError(null);
     setAvoidPhrases(nextList);
     if (!canPersist) return;
-    await fetch("/api/cover-letters/voice", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ avoidPhrases: nextList }),
-    });
+    setSavingAvoidPhrases(true);
+    try {
+      const res = await fetch("/api/cover-letters/voice", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ avoidPhrases: nextList }),
+      });
+      if (!res.ok) {
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(json.error || "Failed to update avoided phrases");
+      }
+    } catch (err) {
+      setAvoidPhrases(previous);
+      setError(
+        err instanceof Error ? err.message : "Failed to update avoided phrases"
+      );
+    } finally {
+      setSavingAvoidPhrases(false);
+    }
   }
 
   async function handleCopyText(id: string, text: string) {
@@ -1033,6 +1329,7 @@ export function CoverLettersWorkspace({
         </div>
         <div className="flex items-center gap-2">
           <Button
+            type="button"
             size="sm"
             variant="outline"
             onClick={() => setActiveTab("browser-prompts")}
@@ -1040,7 +1337,7 @@ export function CoverLettersWorkspace({
             <SparklesIcon className="mr-1.5 size-3.5" />
             Paste-a-Job Prompt
           </Button>
-          <Button size="sm" onClick={startNewDraft}>
+          <Button type="button" size="sm" onClick={startNewDraft}>
             <PlusIcon className="mr-1.5 size-3.5" />
             New Cover Letter
           </Button>
@@ -1104,7 +1401,7 @@ export function CoverLettersWorkspace({
         </TabButton>
         <TabButton
           active={activeTab === "browser-prompts"}
-          count={initialData.applicationPrompts.length}
+          count={promptCount}
           onClick={() => setActiveTab("browser-prompts")}
         >
           Browser Prompts (Paste-a-Job)
@@ -1114,17 +1411,22 @@ export function CoverLettersWorkspace({
       {/* TAB 1: LETTERS (Saved Drafts List or Streaming Studio) */}
       {activeTab === "letters" &&
         (studioOpen ? (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                onClick={() => setStudioOpen(false)}
-              >
-                <ArrowLeftIcon className="mr-1.5 size-3.5" />
-                All letters
-              </Button>
+          <div ref={studioRef} className="space-y-4 scroll-mt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setStudioOpen(false)}
+                >
+                  <ArrowLeftIcon className="mr-1.5 size-3.5" />
+                  All letters
+                </Button>
+                <Badge variant="secondary" className="text-[11px]">
+                  {activeDraftId ? "Editing Draft" : "New Cover Letter"}
+                </Badge>
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 {activeDraftId && canPersist && (
                   <>
@@ -1229,32 +1531,42 @@ export function CoverLettersWorkspace({
                     Version History
                   </span>
                   {loadingVersions && (
-                    <Loader2Icon className="size-3.5 animate-spin" />
+                    <Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
                   )}
                 </div>
-                <div className="divide-y divide-border rounded-lg border border-border bg-card">
-                  {versions.map((ver) => (
-                    <div
-                      key={ver.id}
-                      className="flex items-center justify-between px-3 py-2 text-xs"
-                    >
-                      <span>
-                        <strong className="font-mono">v{ver.versionNumber}</strong>{" "}
-                        · {ver.sourceKind} · {ver.wordCount}w · {ver.createdAt}
-                      </span>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        onClick={() =>
-                          handleRestoreVersion(activeDraftId, ver.id)
-                        }
+                {!loadingVersions && versions.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    No saved versions yet. Save this draft to record a version snapshot.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-border rounded-lg border border-border bg-card">
+                    {versions.map((ver) => (
+                      <div
+                        key={ver.id}
+                        className="flex items-center justify-between px-3 py-2 text-xs"
                       >
-                        Restore
-                      </Button>
-                    </div>
-                  ))}
-                </div>
+                        <span>
+                          <strong className="font-mono">v{ver.versionNumber}</strong>{" "}
+                          · {ver.sourceKind} · {ver.wordCount}w · {ver.createdAt}
+                        </span>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={restoringVersionId === ver.id}
+                          onClick={() =>
+                            handleRestoreVersion(activeDraftId, ver.id)
+                          }
+                        >
+                          {restoringVersionId === ver.id && (
+                            <Loader2Icon className="mr-1 size-3 animate-spin" />
+                          )}
+                          Restore
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1266,10 +1578,11 @@ export function CoverLettersWorkspace({
                     Target Opportunity / Job
                   </span>
                   <Select
-                    value={selectedJobId}
+                    value={isCustomTarget ? CUSTOM_JOB_ID : selectedJobId}
                     onValueChange={(v) => {
                       if (!v) return;
                       setSelectedJobId(v);
+                      setError(null);
                       const found = targetJobs.find((j) => j.id === v);
                       if (found) {
                         setCustomCompany(found.company);
@@ -1278,12 +1591,14 @@ export function CoverLettersWorkspace({
                         if (found.resumeVariantId) {
                           setSelectedResumeId(found.resumeVariantId);
                         }
+                      } else if (v === CUSTOM_JOB_ID) {
+                        requestAnimationFrame(() => companyInputRef.current?.focus());
                       }
                     }}
                   >
                     <SelectTrigger className="w-full">
                       <SelectValue>
-                        {selectedJobId === CUSTOM_JOB_ID
+                        {isCustomTarget
                           ? "Custom Role…"
                           : `${activeTargetJob.company} — ${activeTargetJob.role}`}
                       </SelectValue>
@@ -1301,18 +1616,46 @@ export function CoverLettersWorkspace({
                   </Select>
                 </div>
 
-                {selectedJobId === CUSTOM_JOB_ID && (
-                  <div className="grid grid-cols-1 gap-2">
-                    <Input
-                      placeholder="Company"
-                      value={customCompany}
-                      onChange={(e) => setCustomCompany(e.target.value)}
-                    />
-                    <Input
-                      placeholder="Role title (e.g. Executive Assistant to CEO)"
-                      value={customRole}
-                      onChange={(e) => setCustomRole(e.target.value)}
-                    />
+                {isCustomTarget && (
+                  <div className="space-y-2 rounded-lg border border-border/70 bg-muted/20 p-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        Company
+                      </span>
+                      <Input
+                        ref={companyInputRef}
+                        placeholder="e.g. Stripe, Linear, or Acme Corp"
+                        value={customCompany}
+                        onChange={(e) => {
+                          setCustomCompany(e.target.value);
+                          setError(null);
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        Role title
+                      </span>
+                      <Input
+                        placeholder="e.g. Executive Assistant to CEO"
+                        value={customRole}
+                        onChange={(e) => {
+                          setCustomRole(e.target.value);
+                          setError(null);
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        Job Description (optional — paste for tighter tailoring)
+                      </span>
+                      <Textarea
+                        rows={3}
+                        placeholder="Paste key responsibilities or the full job description…"
+                        value={customJobDescription}
+                        onChange={(e) => setCustomJobDescription(e.target.value)}
+                      />
+                    </label>
                   </div>
                 )}
 
@@ -1331,48 +1674,66 @@ export function CoverLettersWorkspace({
                   <span className="text-[11px] font-medium text-muted-foreground">
                     Grounding Resume Variant
                   </span>
-                  <Select
-                    value={selectedResumeId}
-                    onValueChange={(v) => v && setSelectedResumeId(v)}
-                  >
-                    <SelectTrigger className="w-full">
-                      <SelectValue placeholder="Default Resume">
-                        {initialData.resumeOptions.find(
-                          (r) => r.id === selectedResumeId
-                        )?.name ?? "Default Resume"}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      {initialData.resumeOptions.map((r) => (
-                        <SelectItem key={r.id} value={r.id}>
-                          {r.name} ({r.version})
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  {initialData.resumeOptions.length === 0 ? (
+                    <div className="flex items-center justify-between rounded-lg border border-dashed border-border bg-muted/20 px-2.5 py-2 text-[11px] text-muted-foreground">
+                      <span>No resume uploaded yet</span>
+                      <Link
+                        href="/resumes"
+                        className="font-medium text-foreground underline underline-offset-2"
+                      >
+                        Upload →
+                      </Link>
+                    </div>
+                  ) : (
+                    <Select
+                      value={selectedResumeId}
+                      onValueChange={(v) => v && setSelectedResumeId(v)}
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue placeholder="Default Resume">
+                          {initialData.resumeOptions.find(
+                            (r) => r.id === selectedResumeId
+                          )?.name ?? "Default Resume"}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        {initialData.resumeOptions.map((r) => (
+                          <SelectItem key={r.id} value={r.id}>
+                            {r.name} ({r.version})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
                 </div>
 
                 <div className="space-y-1">
                   <span className="text-[11px] font-medium text-muted-foreground">
                     Template Structure
                   </span>
-                  <Select
-                    value={selectedTemplateId}
-                    onValueChange={(v) => v && setSelectedTemplateId(v)}
-                  >
-                    <SelectTrigger className="w-full">
-                      <SelectValue>
-                        {activeTemplate?.name ?? "Select template"}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      {templates.map((t) => (
-                        <SelectItem key={t.id} value={t.id}>
-                          {t.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  {templates.length === 0 ? (
+                    <p className="rounded-lg border border-dashed border-border bg-muted/20 px-2.5 py-2 text-[11px] text-muted-foreground">
+                      Using default Executive Partner structure.
+                    </p>
+                  ) : (
+                    <Select
+                      value={activeTemplate?.id ?? selectedTemplateId}
+                      onValueChange={(v) => v && setSelectedTemplateId(v)}
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue>
+                          {activeTemplate?.name ?? "Select template"}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        {templates.map((t) => (
+                          <SelectItem key={t.id} value={t.id}>
+                            {t.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
                 </div>
 
                 <div className="space-y-1">
@@ -1499,15 +1860,21 @@ export function CoverLettersWorkspace({
 
                   <div className="flex items-center gap-2">
                     {streaming ? (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="destructive"
-                        onClick={() => abortControllerRef.current?.abort()}
-                      >
-                        <SquareIcon className="mr-1 size-3" />
-                        Stop
-                      </Button>
+                      <>
+                        <span className="inline-flex items-center gap-1 text-[11px] text-primary font-medium">
+                          <Loader2Icon className="size-3 animate-spin" />
+                          Streaming…
+                        </span>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="destructive"
+                          onClick={() => abortControllerRef.current?.abort()}
+                        >
+                          <SquareIcon className="mr-1 size-3" />
+                          Stop
+                        </Button>
+                      </>
                     ) : (
                       <Button
                         type="button"
@@ -1612,7 +1979,7 @@ export function CoverLettersWorkspace({
             <p className="mx-auto max-w-md text-xs text-muted-foreground">
               Stream a tailored letter grounded in your real resume, Exa company hooks, writing samples, and edit-learned voice rules.
             </p>
-            <Button size="sm" onClick={startNewDraft}>
+            <Button type="button" size="sm" onClick={startNewDraft}>
               <PlusIcon className="mr-1.5 size-3.5" />
               Open Cover Letter Studio
             </Button>
@@ -1683,10 +2050,15 @@ export function CoverLettersWorkspace({
                           type="button"
                           size="icon-xs"
                           variant="ghost"
+                          disabled={deletingDraftId === draft.id}
                           onClick={() => handleDeleteDraft(draft.id)}
                           aria-label="Delete draft"
                         >
-                          <Trash2Icon className="size-3.5 text-muted-foreground" />
+                          {deletingDraftId === draft.id ? (
+                            <Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
+                          ) : (
+                            <Trash2Icon className="size-3.5 text-muted-foreground" />
+                          )}
                         </Button>
                       </div>
                     </TableCell>
@@ -1836,6 +2208,12 @@ export function CoverLettersWorkspace({
                         setSelectedTemplateId(tpl.id);
                         setStudioOpen(true);
                         setActiveTab("letters");
+                        requestAnimationFrame(() => {
+                          studioRef.current?.scrollIntoView({
+                            behavior: "smooth",
+                            block: "start",
+                          });
+                        });
                       }}
                     >
                       Use in Studio
@@ -1845,9 +2223,15 @@ export function CoverLettersWorkspace({
                         type="button"
                         size="icon-xs"
                         variant="ghost"
+                        disabled={deletingTemplateId === tpl.id}
+                        aria-label="Delete template"
                         onClick={() => handleDeleteTemplate(tpl.id)}
                       >
-                        <Trash2Icon className="size-3.5 text-muted-foreground" />
+                        {deletingTemplateId === tpl.id ? (
+                          <Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
+                        ) : (
+                          <Trash2Icon className="size-3.5 text-muted-foreground" />
+                        )}
                       </Button>
                     )}
                   </div>
@@ -2007,7 +2391,7 @@ export function CoverLettersWorkspace({
                           </p>
                           {s.detectedPatterns.length > 0 && (
                             <div className="flex flex-wrap gap-1 mt-1.5">
-                              {s.detectedPatterns.map((p) => (
+                              {s.detectedPatterns.slice(0, 3).map((p) => (
                                 <Badge
                                   key={p}
                                   variant="secondary"
@@ -2016,6 +2400,11 @@ export function CoverLettersWorkspace({
                                   {p}
                                 </Badge>
                               ))}
+                              {s.detectedPatterns.length > 3 && (
+                                <span className="text-[10px] text-muted-foreground self-center pl-0.5">
+                                  +{s.detectedPatterns.length - 3}
+                                </span>
+                              )}
                             </div>
                           )}
                         </TableCell>
@@ -2032,9 +2421,15 @@ export function CoverLettersWorkspace({
                             type="button"
                             size="icon-xs"
                             variant="ghost"
+                            disabled={deletingSampleId === s.id}
+                            aria-label="Delete writing sample"
                             onClick={() => handleDeleteSample(s.id)}
                           >
-                            <Trash2Icon className="size-3.5 text-muted-foreground" />
+                            {deletingSampleId === s.id ? (
+                              <Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
+                            ) : (
+                              <Trash2Icon className="size-3.5 text-muted-foreground" />
+                            )}
                           </Button>
                         </TableCell>
                       </TableRow>
@@ -2093,9 +2488,15 @@ export function CoverLettersWorkspace({
                       type="button"
                       size="icon-xs"
                       variant="ghost"
+                      disabled={deletingRuleId === rule.id}
+                      aria-label="Delete voice rule"
                       onClick={() => handleDeleteVoiceRule(rule.id)}
                     >
-                      <Trash2Icon className="size-3.5 text-muted-foreground" />
+                      {deletingRuleId === rule.id ? (
+                        <Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
+                      ) : (
+                        <Trash2Icon className="size-3.5 text-muted-foreground" />
+                      )}
                     </Button>
                   </div>
                 ))}
@@ -2149,7 +2550,15 @@ export function CoverLettersWorkspace({
                 value={newAvoidPhrase}
                 onChange={(e) => setNewAvoidPhrase(e.target.value)}
               />
-              <Button type="submit" size="sm" variant="outline">
+              <Button
+                type="submit"
+                size="sm"
+                variant="outline"
+                disabled={savingAvoidPhrases}
+              >
+                {savingAvoidPhrases && (
+                  <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
+                )}
                 Add
               </Button>
             </form>
@@ -2172,6 +2581,8 @@ export function CoverLettersWorkspace({
           initialDiscoveredJobId={searchParams.get("job")}
           initialSourceUrl={searchParams.get("url") ?? ""}
           showHistory
+          onPromptCreated={() => setPromptCount((c) => c + 1)}
+          onPromptDeleted={() => setPromptCount((c) => Math.max(0, c - 1))}
         />
       )}
     </div>

@@ -24,6 +24,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import {
   getMissingApplicationProfileFields,
@@ -60,6 +68,7 @@ export interface BrowserPromptGeneratorProps {
   showHistory?: boolean;
   compact?: boolean;
   onPromptCreated?: (prompt: ApplicationPromptRecord) => void;
+  onPromptDeleted?: (id: string) => void;
   onMarkedApplied?: (opportunityId: string | null) => void;
 }
 
@@ -94,6 +103,7 @@ function BrowserPromptGeneratorInner({
   showHistory = true,
   compact = false,
   onPromptCreated,
+  onPromptDeleted,
   onMarkedApplied,
 }: BrowserPromptGeneratorProps) {
   const matchedInitialTarget = React.useMemo(() => {
@@ -182,7 +192,12 @@ function BrowserPromptGeneratorInner({
 
   const [generating, setGenerating] = React.useState(false);
   const [savingEdits, setSavingEdits] = React.useState(false);
-  const [markingApplied, setMarkingApplied] = React.useState(false);
+  const [markingAppliedId, setMarkingAppliedId] = React.useState<string | null>(
+    null
+  );
+  const [deletingPromptId, setDeletingPromptId] = React.useState<string | null>(
+    null
+  );
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [statusNotice, setStatusNotice] = React.useState<string | null>(null);
@@ -235,6 +250,15 @@ function BrowserPromptGeneratorInner({
     e.preventDefault();
     setError(null);
     setStatusNotice(null);
+
+    if (!configured) {
+      setError("Supabase env vars are not configured yet.");
+      return;
+    }
+    if (!authenticated) {
+      setError("Sign in to generate and save AI Browser Application Prompts.");
+      return;
+    }
 
     const selectedTarget =
       mode === "pipeline"
@@ -406,7 +430,7 @@ function BrowserPromptGeneratorInner({
   }
 
   async function handleMarkApplied(target: ApplicationPromptRecord) {
-    setMarkingApplied(true);
+    setMarkingAppliedId(target.id);
     setError(null);
     setStatusNotice(null);
     try {
@@ -416,7 +440,7 @@ function BrowserPromptGeneratorInner({
           method: "POST",
         }
       );
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         prompt?: ApplicationPromptRecord;
         opportunityId?: string | null;
         error?: string;
@@ -437,22 +461,34 @@ function BrowserPromptGeneratorInner({
         err instanceof Error ? err.message : "Failed to mark applied"
       );
     } finally {
-      setMarkingApplied(false);
+      setMarkingAppliedId(null);
     }
   }
 
   async function handleDeletePrompt(id: string) {
+    setDeletingPromptId(id);
+    setError(null);
+    setStatusNotice(null);
     try {
       const res = await fetch(`/api/applications/browser-prompt/${id}`, {
         method: "DELETE",
       });
-      if (!res.ok) return;
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(json.error || "Failed to delete browser prompt");
+      }
       setPrompts((prev) => prev.filter((p) => p.id !== id));
       if (activePrompt?.id === id) {
         setActivePrompt(null);
       }
-    } catch {
-      // ignore
+      setStatusNotice("Browser prompt deleted.");
+      onPromptDeleted?.(id);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to delete browser prompt"
+      );
+    } finally {
+      setDeletingPromptId(null);
     }
   }
 
@@ -582,59 +618,92 @@ function BrowserPromptGeneratorInner({
         </div>
 
         {mode === "pipeline" ? (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <span className="text-xs font-medium text-muted-foreground">
-                Target Opportunity / Inbox Job
-              </span>
-              <Select
-                value={selectedTargetId}
-                onValueChange={(val) => {
-                  if (!val) return;
-                  setSelectedTargetId(val);
-                  const found = targetOptions.find((t) => t.id === val);
-                  if (found) {
-                    setSourceUrl(found.sourceUrl);
-                    setCompany(found.company);
-                    setRole(found.role);
-                    if (found.resumeVariantId) {
-                      setSelectedResumeId(found.resumeVariantId);
-                    }
-                  }
-                }}
-              >
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="Choose a tracked role">
-                    {(() => {
-                      const found = targetOptions.find(
-                        (t) => t.id === selectedTargetId
-                      );
-                      return found
-                        ? `${found.company} — ${found.role}`
-                        : "Choose a tracked role";
-                    })()}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {targetOptions.map((t) => (
-                    <SelectItem key={t.id} value={t.id}>
-                      {t.company} — {t.role} ({t.stage})
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+          targetOptions.length === 0 &&
+          !initialOpportunityId &&
+          !initialDiscoveredJobId ? (
+            <div className="rounded-lg border border-dashed border-border bg-muted/20 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <p className="text-xs font-medium text-foreground">
+                  No tracked pipeline opportunities or inbox jobs yet
+                </p>
+                <p className="text-[11px] text-muted-foreground">
+                  Paste any hiring portal URL or raw job description to generate a prompt right away.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => setMode("url")}
+                >
+                  Paste Portal URL
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => setMode("jd")}
+                >
+                  Paste Raw JD
+                </Button>
+              </div>
             </div>
-            <label className="space-y-1.5">
-              <span className="text-xs font-medium text-muted-foreground">
-                Portal URL Override (optional)
-              </span>
-              <Input
-                value={sourceUrl}
-                onChange={(e) => setSourceUrl(e.target.value)}
-                placeholder="https://boards.greenhouse.io/..."
-              />
-            </label>
-          </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <span className="text-xs font-medium text-muted-foreground">
+                  Target Opportunity / Inbox Job
+                </span>
+                <Select
+                  value={selectedTargetId}
+                  onValueChange={(val) => {
+                    if (!val) return;
+                    setSelectedTargetId(val);
+                    const found = targetOptions.find((t) => t.id === val);
+                    if (found) {
+                      setSourceUrl(found.sourceUrl);
+                      setCompany(found.company);
+                      setRole(found.role);
+                      if (found.resumeVariantId) {
+                        setSelectedResumeId(found.resumeVariantId);
+                      }
+                    }
+                  }}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue placeholder="Choose a tracked role">
+                      {(() => {
+                        const found = targetOptions.find(
+                          (t) => t.id === selectedTargetId
+                        );
+                        return found
+                          ? `${found.company} — ${found.role}`
+                          : "Choose a tracked role";
+                      })()}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {targetOptions.map((t) => (
+                      <SelectItem key={t.id} value={t.id}>
+                        {t.company} — {t.role} ({t.stage})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-muted-foreground">
+                  Portal URL Override (optional)
+                </span>
+                <Input
+                  value={sourceUrl}
+                  onChange={(e) => setSourceUrl(e.target.value)}
+                  placeholder="https://boards.greenhouse.io/..."
+                />
+              </label>
+            </div>
+          )
         ) : mode === "url" ? (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="space-y-1.5 sm:col-span-2">
@@ -711,38 +780,50 @@ function BrowserPromptGeneratorInner({
             <span className="text-xs font-medium text-muted-foreground">
               Resume File to Upload
             </span>
-            <div className="flex items-center gap-2">
-              <Select
-                value={selectedResumeId}
-                onValueChange={(v) => v && setSelectedResumeId(v)}
-              >
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="Select resume variant">
-                    {selectedResume
-                      ? `${selectedResume.name} (${selectedResume.version})`
-                      : "Default Resume"}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {resumeOptions.map((r) => (
-                    <SelectItem key={r.id} value={r.id}>
-                      {r.name} ({r.version})
-                      {r.isDefault ? " · Default" : ""}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              {selectedResume && (
-                <a
-                  href={`/api/resumes/${selectedResume.id}/export?format=docx`}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-border px-2.5 text-xs font-medium text-foreground hover:bg-muted"
-                  title={`Download ${selectedResume.exportFilename}`}
+            {resumeOptions.length === 0 ? (
+              <div className="flex h-8 items-center justify-between rounded-lg border border-dashed border-border bg-muted/20 px-2.5 text-xs text-muted-foreground">
+                <span>No resume uploaded yet</span>
+                <Link
+                  href="/resumes"
+                  className="font-medium text-foreground underline underline-offset-2"
                 >
-                  <DownloadIcon className="size-3.5" />
-                  DOCX
-                </a>
-              )}
-            </div>
+                  Upload →
+                </Link>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <Select
+                  value={selectedResumeId}
+                  onValueChange={(v) => v && setSelectedResumeId(v)}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue placeholder="Select resume variant">
+                      {selectedResume
+                        ? `${selectedResume.name} (${selectedResume.version})`
+                        : "Default Resume"}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {resumeOptions.map((r) => (
+                      <SelectItem key={r.id} value={r.id}>
+                        {r.name} ({r.version})
+                        {r.isDefault ? " · Default" : ""}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {selectedResume && (
+                  <a
+                    href={`/api/resumes/${selectedResume.id}/export?format=docx`}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-border px-2.5 text-xs font-medium text-foreground hover:bg-muted"
+                    title={`Download ${selectedResume.exportFilename}`}
+                  >
+                    <DownloadIcon className="size-3.5" />
+                    DOCX
+                  </a>
+                )}
+              </div>
+            )}
           </div>
 
           <label className="space-y-1.5">
@@ -883,10 +964,10 @@ function BrowserPromptGeneratorInner({
                 type="button"
                 size="sm"
                 variant={activePrompt.markedAppliedAt ? "outline" : "secondary"}
-                disabled={markingApplied}
+                disabled={markingAppliedId === activePrompt.id}
                 onClick={() => handleMarkApplied(activePrompt)}
               >
-                {markingApplied ? (
+                {markingAppliedId === activePrompt.id ? (
                   <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
                 ) : (
                   <CheckCircle2Icon className="mr-1.5 size-3.5" />
@@ -964,78 +1045,113 @@ function BrowserPromptGeneratorInner({
       {/* History Table */}
       {showHistory && prompts.length > 0 && (
         <div className="rounded-xl border border-border bg-card overflow-hidden">
-          <div className="border-b border-border px-4 py-2.5">
+          <div className="border-b border-border bg-muted/20 px-4 py-2.5">
             <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               Recent Browser Application Prompts ({prompts.length})
             </h4>
           </div>
-          <div className="divide-y divide-border">
-            {prompts.map((item) => (
-              <div
-                key={item.id}
-                className={cn(
-                  "flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs hover:bg-muted/30 transition-colors",
-                  activePrompt?.id === item.id && "bg-muted/40"
-                )}
-              >
-                <button
-                  type="button"
-                  onClick={() => setActivePrompt(item)}
-                  className="cursor-pointer text-left flex-1 min-w-[200px]"
-                >
-                  <p className="font-medium text-foreground">
-                    {item.company} — {item.role}
-                  </p>
-                  <p className="text-[11px] text-muted-foreground truncate">
-                    {item.resumeExportFilename}
-                    {item.sourceUrl ? ` · ${item.sourceUrl}` : ""}
-                  </p>
-                </button>
-                <div className="flex items-center gap-2">
-                  {item.markedAppliedAt ? (
-                    <Badge variant="secondary" className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px]">
-                      Applied
-                    </Badge>
-                  ) : item.copiedAt ? (
-                    <Badge variant="outline" className="text-[10px]">
-                      Copied
-                    </Badge>
-                  ) : (
-                    <Badge variant="outline" className="text-[10px]">
-                      Drafted
-                    </Badge>
-                  )}
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    onClick={() => handleCopyPrompt(item)}
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Target Role</TableHead>
+                <TableHead className="hidden md:table-cell">Resume File</TableHead>
+                <TableHead className="w-24">Status</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {prompts.map((item) => {
+                const isMarking = markingAppliedId === item.id;
+                const isDeleting = deletingPromptId === item.id;
+                return (
+                  <TableRow
+                    key={item.id}
+                    className={cn(activePrompt?.id === item.id && "bg-muted/40")}
                   >
-                    {copiedId === item.id ? "Copied" : "Copy"}
-                  </Button>
-                  {!item.markedAppliedAt && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => handleMarkApplied(item)}
-                    >
-                      Mark Applied
-                    </Button>
-                  )}
-                  <Button
-                    type="button"
-                    size="icon-xs"
-                    variant="ghost"
-                    onClick={() => handleDeletePrompt(item.id)}
-                    aria-label="Delete prompt"
-                  >
-                    <Trash2Icon className="size-3.5 text-muted-foreground" />
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
+                    <TableCell>
+                      <button
+                        type="button"
+                        onClick={() => setActivePrompt(item)}
+                        className="cursor-pointer text-left group max-w-md"
+                      >
+                        <p className="text-xs font-semibold text-foreground group-hover:text-primary transition-colors">
+                          {item.company} — {item.role}
+                        </p>
+                        {item.sourceUrl && (
+                          <p className="text-[11px] text-muted-foreground truncate max-w-sm">
+                            {item.sourceUrl}
+                          </p>
+                        )}
+                      </button>
+                    </TableCell>
+                    <TableCell className="hidden md:table-cell">
+                      <code className="font-mono text-[11px] text-muted-foreground">
+                        {item.resumeExportFilename}
+                      </code>
+                    </TableCell>
+                    <TableCell>
+                      {item.markedAppliedAt ? (
+                        <Badge
+                          variant="secondary"
+                          className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px]"
+                        >
+                          Applied
+                        </Badge>
+                      ) : item.copiedAt ? (
+                        <Badge variant="outline" className="text-[10px]">
+                          Copied
+                        </Badge>
+                      ) : (
+                        <Badge variant="outline" className="text-[10px]">
+                          Drafted
+                        </Badge>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() => handleCopyPrompt(item)}
+                        >
+                          {copiedId === item.id ? "Copied" : "Copy"}
+                        </Button>
+                        {!item.markedAppliedAt && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            disabled={isMarking}
+                            onClick={() => handleMarkApplied(item)}
+                          >
+                            {isMarking && (
+                              <Loader2Icon className="mr-1 size-3 animate-spin" />
+                            )}
+                            Mark Applied
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          disabled={isDeleting}
+                          onClick={() => handleDeletePrompt(item.id)}
+                          aria-label="Delete prompt"
+                        >
+                          {isDeleting ? (
+                            <Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
+                          ) : (
+                            <Trash2Icon className="size-3.5 text-muted-foreground" />
+                          )}
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
         </div>
       )}
     </div>

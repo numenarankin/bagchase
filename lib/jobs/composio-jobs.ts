@@ -1,5 +1,6 @@
 import "server-only";
 
+import { executeComposioSessionTool } from "@/lib/composio/session";
 import { getEnv, isComposioConfigured } from "@/lib/env";
 import {
   canonicalizeJobUrl,
@@ -136,34 +137,27 @@ export async function searchComposioJobSearch(params: {
       args.num_results = params.limit ?? 8;
     }
 
-    // Step 2: Execute discovered tool scoped to the authenticated userId
-    const executeRes = await fetch(
-      `https://backend.composio.dev/api/v3/tools/execute/${encodeURIComponent(searchTool.slug)}`,
-      {
-        method: "POST",
-        headers: {
-          "x-api-key": apiKey,
-          "content-type": "application/json",
-          accept: "application/json",
-        },
-        body: JSON.stringify({
-          user_id: params.userId ?? "bagchase-cron",
-          arguments: args,
-        }),
-        signal: AbortSignal.timeout(15_000),
-      }
-    );
+    // Step 2: Execute discovered tool via Composio v3.1 Tool Router Session (supports Instant Toolkits)
+    const exec = await executeComposioSessionTool({
+      composioApiKey: apiKey,
+      userId: params.userId ?? "bagchase-cron",
+      toolkitSlug: "job_search",
+      toolSlug: searchTool.slug,
+      arguments: args,
+      estimatedCostUsd: 0.002,
+      timeoutMs: 12_000,
+    });
 
-    if (!executeRes.ok) {
+    if (!exec.ok || !exec.data) {
       return {
         jobs: [],
         skipped: true,
         toolSlugUsed: searchTool.slug,
-        reason: `Composio ${searchTool.slug} skipped (HTTP ${executeRes.status}).`,
+        reason: exec.errorMessage ?? `Composio ${searchTool.slug} skipped (HTTP ${exec.status}).`,
       };
     }
 
-    const execPayload = (await executeRes.json()) as {
+    const execPayload = exec.data as {
       successful?: boolean;
       data?: Record<string, unknown>;
       log_id?: string;

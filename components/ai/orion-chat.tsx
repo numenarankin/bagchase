@@ -152,6 +152,7 @@ export function OrionChat({
   >([]);
   const [contextItems, setContextItems] = useState<OrionContextItem[]>([]);
   const [contextSearch, setContextSearch] = useState("");
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
 
   const greeting = useGreeting();
@@ -211,12 +212,24 @@ export function OrionChat({
 
   async function uploadFiles(fileList: FileList | File[] | null) {
     if (!fileList || fileList.length === 0) return;
+    setUploadNotice(null);
     const incoming = Array.from(fileList);
 
     const remainingSlots = Math.max(
       0,
       MAX_ATTACHMENTS_PER_MESSAGE - stagedAttachments.length
     );
+    if (remainingSlots === 0) {
+      setUploadNotice(
+        `Maximum ${MAX_ATTACHMENTS_PER_MESSAGE} files per message. Remove one to attach another.`
+      );
+      return;
+    }
+    if (incoming.length > remainingSlots) {
+      setUploadNotice(
+        `Attached ${remainingSlots} of ${incoming.length} files (max ${MAX_ATTACHMENTS_PER_MESSAGE} per message).`
+      );
+    }
     const toProcess = incoming.slice(0, remainingSlots);
 
     for (const file of toProcess) {
@@ -351,6 +364,7 @@ export function OrionChat({
     setInput("");
     setStagedAttachments([]);
     setContextItems([]);
+    setUploadNotice(null);
   }
 
   const dropHandlers = {
@@ -399,7 +413,7 @@ export function OrionChat({
       contextItems.length > 0);
 
   const hasComposerChips =
-    contextItems.length > 0 || stagedAttachments.length > 0;
+    contextItems.length > 0 || stagedAttachments.length > 0 || Boolean(uploadNotice);
 
   const totalContextItems =
     contextOptions.opportunities.length + contextOptions.resumes.length;
@@ -464,8 +478,8 @@ export function OrionChat({
               strokeWidth={1.6}
             />
           )}
-          <span className="max-w-[180px] truncate">
-            {a.error ? `${a.name} (${a.error})` : a.name}
+          <span className="max-w-[220px] truncate">
+            {a.error ? `${a.name} — ${a.error}` : a.name}
           </span>
           <button
             type="button"
@@ -477,6 +491,20 @@ export function OrionChat({
           </button>
         </span>
       ))}
+      {uploadNotice ? (
+        <span className="inline-flex items-center gap-1.5 rounded-sm border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] text-foreground">
+          <AlertCircle className="size-3 shrink-0 text-amber-500" />
+          <span>{uploadNotice}</span>
+          <button
+            type="button"
+            aria-label="Dismiss upload notice"
+            onClick={() => setUploadNotice(null)}
+            className="rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
+          >
+            <XClose className="size-2.5" strokeWidth={1.7} />
+          </button>
+        </span>
+      ) : null}
     </div>
   );
 
@@ -495,7 +523,11 @@ export function OrionChat({
           <Plus strokeWidth={1.6} />
         </Button>
 
-        <DropdownMenu>
+        <DropdownMenu
+          onOpenChange={(isOpen) => {
+            if (!isOpen) setContextSearch("");
+          }}
+        >
           <DropdownMenuTrigger
             disabled={streaming}
             render={
@@ -503,7 +535,7 @@ export function OrionChat({
                 type="button"
                 aria-label="Attach CRM context"
                 className={cn(
-                  "inline-flex h-8 items-center gap-1.5 rounded-sm border px-2 font-mono text-[11px] transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-sm border px-2 font-mono text-[11px] transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
                   contextItems.length > 0
                     ? "border-primary/35 bg-primary/[0.08] text-foreground hover:bg-primary/12"
                     : "border-border/70 bg-transparent text-muted-foreground hover:border-border hover:bg-accent/60 hover:text-foreground"
@@ -526,86 +558,123 @@ export function OrionChat({
             sideOffset={6}
             className="max-h-80 w-72 overflow-y-auto rounded-sm border border-border p-1"
           >
-            {totalContextItems > 8 && (
-              <div className="px-1.5 pt-1 pb-1.5">
-                <input
-                  type="text"
-                  value={contextSearch}
-                  onChange={(e) => setContextSearch(e.target.value)}
-                  onKeyDown={(e) => e.stopPropagation()}
-                  placeholder="Filter opportunities or resumes…"
-                  className="h-7 w-full rounded-sm border border-border bg-background px-2 text-xs outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
-                />
+            {totalContextItems === 0 ? (
+              <div className="space-y-2.5 p-2.5">
+                <p className="text-xs font-medium text-foreground">
+                  No pipeline roles or resumes yet
+                </p>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  Orion is already grounded in your Dream Job rubric &amp;
+                  profile. Add an opportunity or upload a resume to pin it with{" "}
+                  <span className="font-mono text-foreground">@Context</span>.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <Link
+                    href="/pipeline"
+                    className="rounded-sm border border-border/80 px-2 py-1 font-mono text-[10px] uppercase tracking-wider text-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                  >
+                    Open Pipeline
+                  </Link>
+                  <Link
+                    href="/resumes"
+                    className="rounded-sm border border-border/80 px-2 py-1 font-mono text-[10px] uppercase tracking-wider text-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                  >
+                    Upload Resume
+                  </Link>
+                </div>
               </div>
+            ) : (
+              <>
+                {totalContextItems > 8 && (
+                  <div className="px-1.5 pt-1 pb-1.5">
+                    <input
+                      type="text"
+                      value={contextSearch}
+                      onChange={(e) => setContextSearch(e.target.value)}
+                      onKeyDown={(e) => e.stopPropagation()}
+                      placeholder="Filter opportunities or resumes…"
+                      className="h-7 w-full rounded-sm border border-border bg-background px-2 text-xs outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                    />
+                  </div>
+                )}
+
+                <DropdownMenuGroup>
+                  <DropdownMenuLabel className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+                    <Briefcase className="size-3" />
+                    Opportunities
+                  </DropdownMenuLabel>
+                  {filteredOpps.length === 0 ? (
+                    <p className="px-2 py-1.5 text-xs text-muted-foreground">
+                      {searchLower
+                        ? "No matching opportunities."
+                        : "No active opportunities yet."}
+                    </p>
+                  ) : (
+                    filteredOpps.map((item) => {
+                      const isSelected = contextItems.some(
+                        (c) => c.id === item.id
+                      );
+                      return (
+                        <DropdownMenuCheckboxItem
+                          key={item.id}
+                          checked={isSelected}
+                          onCheckedChange={() => toggleContextItem(item)}
+                          className="rounded-sm py-1.5 text-xs"
+                        >
+                          <div className="flex min-w-0 flex-1 flex-col">
+                            <span className="truncate font-medium text-foreground">
+                              {item.shortLabel}
+                            </span>
+                            <span className="truncate font-mono text-[10px] text-muted-foreground">
+                              {item.meta}
+                            </span>
+                          </div>
+                        </DropdownMenuCheckboxItem>
+                      );
+                    })
+                  )}
+                </DropdownMenuGroup>
+
+                <DropdownMenuSeparator />
+
+                <DropdownMenuGroup>
+                  <DropdownMenuLabel className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+                    <FileText className="size-3" />
+                    Resume Variants
+                  </DropdownMenuLabel>
+                  {filteredResumes.length === 0 ? (
+                    <p className="px-2 py-1.5 text-xs text-muted-foreground">
+                      {searchLower
+                        ? "No matching resume variants."
+                        : "No resume variants uploaded yet."}
+                    </p>
+                  ) : (
+                    filteredResumes.map((item) => {
+                      const isSelected = contextItems.some(
+                        (c) => c.id === item.id
+                      );
+                      return (
+                        <DropdownMenuCheckboxItem
+                          key={item.id}
+                          checked={isSelected}
+                          onCheckedChange={() => toggleContextItem(item)}
+                          className="rounded-sm py-1.5 text-xs"
+                        >
+                          <div className="flex min-w-0 flex-1 flex-col">
+                            <span className="truncate font-medium text-foreground">
+                              {item.label}
+                            </span>
+                            <span className="truncate font-mono text-[10px] text-muted-foreground">
+                              {item.meta}
+                            </span>
+                          </div>
+                        </DropdownMenuCheckboxItem>
+                      );
+                    })
+                  )}
+                </DropdownMenuGroup>
+              </>
             )}
-
-            <DropdownMenuGroup>
-              <DropdownMenuLabel className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-                <Briefcase className="size-3" />
-                Opportunities
-              </DropdownMenuLabel>
-              {filteredOpps.length === 0 ? (
-                <p className="px-2 py-1.5 text-xs text-muted-foreground">
-                  No active opportunities yet.
-                </p>
-              ) : (
-                filteredOpps.map((item) => {
-                  const isSelected = contextItems.some((c) => c.id === item.id);
-                  return (
-                    <DropdownMenuCheckboxItem
-                      key={item.id}
-                      checked={isSelected}
-                      onCheckedChange={() => toggleContextItem(item)}
-                      className="rounded-sm py-1.5 text-xs"
-                    >
-                      <div className="flex min-w-0 flex-1 flex-col">
-                        <span className="truncate font-medium text-foreground">
-                          {item.shortLabel}
-                        </span>
-                        <span className="truncate font-mono text-[10px] text-muted-foreground">
-                          {item.meta}
-                        </span>
-                      </div>
-                    </DropdownMenuCheckboxItem>
-                  );
-                })
-              )}
-            </DropdownMenuGroup>
-
-            <DropdownMenuSeparator />
-
-            <DropdownMenuGroup>
-              <DropdownMenuLabel className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-                <FileText className="size-3" />
-                Resume Variants
-              </DropdownMenuLabel>
-              {filteredResumes.length === 0 ? (
-                <p className="px-2 py-1.5 text-xs text-muted-foreground">
-                  No resume variants uploaded yet.
-                </p>
-              ) : (
-                filteredResumes.map((item) => {
-                  const isSelected = contextItems.some((c) => c.id === item.id);
-                  return (
-                    <DropdownMenuCheckboxItem
-                      key={item.id}
-                      checked={isSelected}
-                      onCheckedChange={() => toggleContextItem(item)}
-                      className="rounded-sm py-1.5 text-xs"
-                    >
-                      <div className="flex min-w-0 flex-1 flex-col">
-                        <span className="truncate font-medium text-foreground">
-                          {item.label}
-                        </span>
-                        <span className="truncate font-mono text-[10px] text-muted-foreground">
-                          {item.meta}
-                        </span>
-                      </div>
-                    </DropdownMenuCheckboxItem>
-                  );
-                })
-              )}
-            </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
@@ -707,10 +776,11 @@ export function OrionChat({
                 {firstName ? `${greeting}, ${firstName}` : greeting}
               </h1>
               <p className="mt-2 font-mono text-[11px] text-muted-foreground">
-                {stats.activeRoles} active role{stats.activeRoles === 1 ? "" : "s"} ·{" "}
-                {stats.resumeCount} resume variant{stats.resumeCount === 1 ? "" : "s"} ·{" "}
-                {stats.draftsReady} draft{stats.draftsReady === 1 ? "" : "s"} ready · attach
-                any entity with @ Context
+                {stats.activeRoles === 0 &&
+                stats.resumeCount === 0 &&
+                stats.draftsReady === 0
+                  ? "Grounded in your Dream Job rubric & profile · attach roles or resumes anytime via @Context"
+                  : `${stats.activeRoles} active role${stats.activeRoles === 1 ? "" : "s"} · ${stats.resumeCount} resume variant${stats.resumeCount === 1 ? "" : "s"} · ${stats.draftsReady} draft${stats.draftsReady === 1 ? "" : "s"} ready`}
               </p>
             </motion.div>
 

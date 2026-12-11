@@ -53,6 +53,7 @@ import {
   SNOOZE_PRESET_OPTIONS,
 } from "@/lib/gmail/time";
 import type {
+  GmailHealthView,
   InboxMessageView,
   InboxThreadView,
   InboxVoiceStyle,
@@ -233,7 +234,7 @@ function ThreadReaderBody({
     followUpRemindAt: string | null;
     scheduledFor: string | null;
   }) => Promise<boolean>;
-  onSaveReplyDraft: (body: string) => Promise<void>;
+  onSaveReplyDraft: (body: string) => Promise<boolean>;
   onOpenDraftEditor: (draft: InboxThreadView) => void;
   onOpenShortcuts: () => void;
 }) {
@@ -1230,11 +1231,12 @@ function ThreadReaderBody({
                 {replyDraft.trim() ? (
                   <button
                     type="button"
+                    disabled={sending}
                     onClick={async () => {
-                      await onSaveReplyDraft(replyDraft.trim());
-                      setReplyDraft("");
+                      const saved = await onSaveReplyDraft(replyDraft.trim());
+                      if (saved) setReplyDraft("");
                     }}
-                    className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
+                    className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground disabled:opacity-50"
                   >
                     Save draft
                   </button>
@@ -1298,6 +1300,8 @@ function ThreadReaderBody({
 
 export function ThreadReader(props: {
   thread: InboxThreadView | null;
+  gmail: GmailHealthView;
+  hasAnyThreads: boolean;
   allLabels: string[];
   opportunities: OpportunitySummaryOption[];
   quickAttachments: QuickAttachmentOption[];
@@ -1334,14 +1338,51 @@ export function ThreadReader(props: {
     followUpRemindAt: string | null;
     scheduledFor: string | null;
   }) => Promise<boolean>;
-  onSaveReplyDraft: (body: string) => Promise<void>;
+  onSaveReplyDraft: (body: string) => Promise<boolean>;
   onOpenDraftEditor: (draft: InboxThreadView) => void;
   onOpenShortcuts: () => void;
+  onOpenCompose: () => void;
+  onOpenOutboundQueue: () => void;
 }) {
   if (!props.thread) {
+    const gmailConnected = props.gmail.status === "connected";
     return (
-      <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-        <p className="text-xs text-muted-foreground">Select a conversation.</p>
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+        <div className="flex size-10 items-center justify-center rounded-sm border border-border/70 bg-muted/40 text-primary">
+          <MailIcon className="size-4" />
+        </div>
+        <div className="space-y-1">
+          <p className="font-heading text-sm font-semibold text-foreground">
+            {props.hasAnyThreads
+              ? "Select a conversation"
+              : gmailConnected
+                ? "Your inbox is all clear"
+                : "No synced conversations yet"}
+          </p>
+          <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
+            {props.hasAnyThreads
+              ? "Pick a thread on the left to read messages, apply stage moves, or draft a ZDR AI reply."
+              : gmailConnected
+                ? "Recruiter replies and outbound threads will appear here as they sync. Review ready-to-send drafts in your Outbound Queue."
+                : "Connect Gmail in the banner above to sync recruiter replies and auto-stop sequences, or stage warm outreach from Jobs and Network."}
+          </p>
+        </div>
+        <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+          <button
+            type="button"
+            onClick={props.onOpenOutboundQueue}
+            className="inline-flex h-8 cursor-pointer items-center rounded-sm bg-primary px-3 font-mono text-[10.5px] font-medium uppercase tracking-wider text-primary-foreground hover:opacity-90"
+          >
+            Open Outbound Queue
+          </button>
+          <button
+            type="button"
+            onClick={props.onOpenCompose}
+            className="inline-flex h-8 cursor-pointer items-center rounded-sm border border-border/70 px-3 font-mono text-[10.5px] uppercase tracking-wider text-foreground hover:bg-muted"
+          >
+            Compose
+          </button>
+        </div>
       </div>
     );
   }

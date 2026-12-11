@@ -176,7 +176,7 @@ export function AuthClient({
         {!supabaseConfigured && (
           <div
             role="status"
-            className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-200 dark:text-amber-200"
+            className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-800 dark:text-amber-200"
           >
             <div className="flex items-start gap-2.5">
               <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-400" />

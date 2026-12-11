@@ -89,7 +89,13 @@ export function DashboardWorkPanel({
   const [isPending, startTransition] = useTransition();
   const [tab, setTab] = useState<TabKey>("jobs");
   const [tasks, setTasks] = useState<DashboardTask[]>(initialTasks);
+  const [prevInitialTasks, setPrevInitialTasks] = useState(initialTasks);
   const [addingTask, setAddingTask] = useState(false);
+
+  if (prevInitialTasks !== initialTasks) {
+    setPrevInitialTasks(initialTasks);
+    setTasks(initialTasks);
+  }
   const [promotedMap, setPromotedMap] = useState<
     Record<string, { opportunityId: string; code: string }>
   >({});
@@ -145,27 +151,42 @@ export function DashboardWorkPanel({
     }));
 
     startTransition(async () => {
-      const res = await promoteDiscoveredJobAction(job.id);
-      if (!res.ok) {
+      try {
+        const res = await promoteDiscoveredJobAction(job.id);
+        if (!res.ok) {
+          setPromotedMap((prev) => {
+            const copy = { ...prev };
+            delete copy[job.id];
+            return copy;
+          });
+          setFeedbackBanner({ tone: "error", text: res.error });
+          return;
+        }
+
+        setPromotedMap((prev) => ({
+          ...prev,
+          [job.id]: { opportunityId: res.opportunityId, code: res.code },
+        }));
+        setFeedbackBanner({
+          tone: "ok",
+          text: `Promoted ${job.company} (${res.code}) to Pipeline.`,
+          href: bagchaseHref.pipeline(res.opportunityId),
+          linkLabel: "Open in Pipeline →",
+        });
+      } catch (err) {
         setPromotedMap((prev) => {
           const copy = { ...prev };
           delete copy[job.id];
           return copy;
         });
-        setFeedbackBanner({ tone: "error", text: res.error });
-        return;
+        setFeedbackBanner({
+          tone: "error",
+          text:
+            err instanceof Error
+              ? err.message
+              : "Could not promote job. Please try again.",
+        });
       }
-
-      setPromotedMap((prev) => ({
-        ...prev,
-        [job.id]: { opportunityId: res.opportunityId, code: res.code },
-      }));
-      setFeedbackBanner({
-        tone: "ok",
-        text: `Promoted ${job.company} (${res.code}) to Pipeline.`,
-        href: bagchaseHref.pipeline(res.opportunityId),
-        linkLabel: "Open in Pipeline →",
-      });
     });
   }
 
@@ -176,10 +197,21 @@ export function DashboardWorkPanel({
     if (!isLive) return;
 
     startTransition(async () => {
-      const res = await dismissDiscoveredJobAction(jobId);
-      if (!res.ok) {
+      try {
+        const res = await dismissDiscoveredJobAction(jobId);
+        if (!res.ok) {
+          setDismissedIds((prev) => prev.filter((id) => id !== jobId));
+          setFeedbackBanner({ tone: "error", text: res.error });
+        }
+      } catch (err) {
         setDismissedIds((prev) => prev.filter((id) => id !== jobId));
-        setFeedbackBanner({ tone: "error", text: res.error });
+        setFeedbackBanner({
+          tone: "error",
+          text:
+            err instanceof Error
+              ? err.message
+              : "Could not dismiss job. Please try again.",
+        });
       }
     });
   }
@@ -193,10 +225,21 @@ export function DashboardWorkPanel({
     if (!isLive) return;
 
     startTransition(async () => {
-      const res = await restoreDiscoveredJobsAction(toRestore);
-      if (!res.ok) {
+      try {
+        const res = await restoreDiscoveredJobsAction(toRestore);
+        if (!res.ok) {
+          setDismissedIds(toRestore);
+          setFeedbackBanner({ tone: "error", text: res.error });
+        }
+      } catch (err) {
         setDismissedIds(toRestore);
-        setFeedbackBanner({ tone: "error", text: res.error });
+        setFeedbackBanner({
+          tone: "error",
+          text:
+            err instanceof Error
+              ? err.message
+              : "Could not restore dismissed jobs.",
+        });
       }
     });
   }
@@ -215,28 +258,39 @@ export function DashboardWorkPanel({
     if (!isLive) return;
 
     startTransition(async () => {
-      const res = await toggleTaskAction({
-        taskId: id,
-        completed: nextCompleted,
-      });
-      if (!res.ok) {
+      try {
+        const res = await toggleTaskAction({
+          taskId: id,
+          completed: nextCompleted,
+        });
+        if (!res.ok) {
+          setTasks(snapshot);
+          setFeedbackBanner({ tone: "error", text: res.error });
+        }
+      } catch (err) {
         setTasks(snapshot);
-        setFeedbackBanner({ tone: "error", text: res.error });
+        setFeedbackBanner({
+          tone: "error",
+          text:
+            err instanceof Error
+              ? err.message
+              : "Could not update task status.",
+        });
       }
     });
   }
 
-  function handleAddTask(input: {
+  async function handleAddTask(input: {
     title: string;
     company: string;
     duePreset: DuePreset;
-  }) {
+  }): Promise<boolean> {
     setFeedbackBanner(null);
 
     if (!isLive) {
       setTasks((prev) => [
         {
-          id: `local-task-${prev.length + 1}`,
+          id: `local-task-${Date.now()}-${prev.length + 1}`,
           title: input.title,
           company: input.company || "—",
           category: "Follow-up",
@@ -252,10 +306,10 @@ export function DashboardWorkPanel({
         },
         ...prev,
       ]);
-      return;
+      return true;
     }
 
-    startTransition(async () => {
+    try {
       const res = await createTaskAction({
         title: input.title,
         company: input.company || undefined,
@@ -264,10 +318,20 @@ export function DashboardWorkPanel({
       });
       if (!res.ok) {
         setFeedbackBanner({ tone: "error", text: res.error });
-        return;
+        return false;
       }
       setTasks((prev) => [res.task, ...prev]);
-    });
+      return true;
+    } catch (err) {
+      setFeedbackBanner({
+        tone: "error",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Could not create task. Please try again.",
+      });
+      return false;
+    }
   }
 
   function handleDeleteTask(id: string) {
@@ -278,10 +342,21 @@ export function DashboardWorkPanel({
     if (!isLive) return;
 
     startTransition(async () => {
-      const res = await deleteTaskAction(id);
-      if (!res.ok) {
+      try {
+        const res = await deleteTaskAction(id);
+        if (!res.ok) {
+          setTasks(snapshot);
+          setFeedbackBanner({ tone: "error", text: res.error });
+        }
+      } catch (err) {
         setTasks(snapshot);
-        setFeedbackBanner({ tone: "error", text: res.error });
+        setFeedbackBanner({
+          tone: "error",
+          text:
+            err instanceof Error
+              ? err.message
+              : "Could not delete task. Please try again.",
+        });
       }
     });
   }
@@ -388,7 +463,9 @@ export function DashboardWorkPanel({
                 <TableCell colSpan={5} className="py-10 text-center">
                   <div className="flex flex-col items-center justify-center gap-3">
                     <p className="text-xs text-muted-foreground">
-                      No inbox jobs waiting for triage.
+                      {dismissedIds.length > 0
+                        ? "All visible inbox jobs triaged. Restore dismissed roles above or review more in Jobs."
+                        : "No inbox jobs waiting for triage."}
                     </p>
                     <div className="flex flex-wrap items-center justify-center gap-2">
                       <Link
@@ -434,7 +511,7 @@ export function DashboardWorkPanel({
                     className="group cursor-pointer hover:bg-muted/25 [&>td]:py-3.5"
                   >
                     <TableCell className="px-0 font-medium text-foreground">
-                      <div className="flex flex-col gap-1">
+                      <div className="flex flex-col gap-0.5">
                         <Link
                           href={jobHref}
                           onClick={(e) => e.stopPropagation()}
@@ -452,38 +529,53 @@ export function DashboardWorkPanel({
                         {connectionBadge ? (
                           <span
                             title={job.connectionSummary ?? connectionBadge}
-                            className="inline-flex w-fit items-center rounded-[0.15rem] border border-primary/30 bg-primary/10 px-1.5 py-0.25 font-mono text-[9px] uppercase tracking-wider text-primary"
+                            className="font-mono text-[10px] uppercase tracking-wider text-primary"
                           >
                             {connectionBadge}
                           </span>
-                        ) : null}
+                        ) : (
+                          <span className="font-mono text-[10px] text-muted-foreground/70">
+                            {job.foundLabel}
+                          </span>
+                        )}
                       </div>
                     </TableCell>
 
-                    <TableCell className="pl-4 pr-0 text-foreground/85">
-                      <div className="flex flex-col gap-1">
+                    <TableCell className="pl-4 pr-0 text-foreground/90">
+                      <div className="flex flex-col gap-0.5">
                         <Link
                           href={jobHref}
                           onClick={(e) => e.stopPropagation()}
-                          className="transition-colors hover:text-primary"
+                          className="truncate transition-colors hover:text-primary"
                         >
                           {job.role}
                         </Link>
                         {eaPills.length > 0 ? (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {eaPills.map((pill) => (
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] tracking-wide">
+                            {eaPills.map((pill, idx) => (
                               <span
                                 key={pill.label}
-                                className={cn(
-                                  "rounded-[0.15rem] border px-1.5 py-0.25 font-mono text-[9px] uppercase tracking-wider",
-                                  pill.tone === "positive"
-                                    ? "border-primary/30 bg-primary/5 text-primary"
-                                    : pill.tone === "warn"
-                                      ? "border-amber-500/40 bg-amber-500/10 text-amber-400"
-                                      : "border-border/60 text-muted-foreground"
-                                )}
+                                className="inline-flex items-center gap-2"
                               >
-                                {pill.label}
+                                {idx > 0 ? (
+                                  <span
+                                    aria-hidden
+                                    className="text-muted-foreground/40"
+                                  >
+                                    ·
+                                  </span>
+                                ) : null}
+                                <span
+                                  className={cn(
+                                    pill.tone === "positive"
+                                      ? "text-primary/90"
+                                      : pill.tone === "warn"
+                                        ? "text-amber-500 dark:text-amber-400"
+                                        : "text-muted-foreground"
+                                  )}
+                                >
+                                  {pill.label}
+                                </span>
                               </span>
                             ))}
                           </div>
@@ -546,7 +638,7 @@ export function DashboardWorkPanel({
                               e.stopPropagation();
                               handleDismissJob(job.id);
                             }}
-                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/60 opacity-0 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/60 opacity-45 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
                           >
                             <XIcon className="size-3.5" />
                           </button>
@@ -564,6 +656,7 @@ export function DashboardWorkPanel({
           tasks={tasks}
           adding={addingTask}
           pending={isPending}
+          onStartAdd={() => setAddingTask(true)}
           onCancelAdd={() => setAddingTask(false)}
           onToggleTask={handleToggleTask}
           onAddTask={handleAddTask}

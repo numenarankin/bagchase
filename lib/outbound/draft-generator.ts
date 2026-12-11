@@ -349,6 +349,7 @@ export async function generateOutboundDraftBundle(
     schema: OutboundDraftBundleSchema,
     schemaName: "OutboundDraftBundle",
     temperature: 0.45,
+    maxOutputTokens: 4096,
     system: [
       "You are an elite personal outbound ghostwriter for a senior Executive Assistant / Operations job search.",
       "Write plain-text-only emails that read like a sharp, warm human sent them from personal Gmail.",

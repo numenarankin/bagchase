@@ -88,6 +88,7 @@ export function ContactInspector({
   onUpdateStatus,
 }: ContactInspectorProps) {
   const [copiedEmail, setCopiedEmail] = useState(false);
+  const [updatingStatus, setUpdatingStatus] = useState(false);
   const [renderedAtMs] = useState(() => Date.now());
 
   if (!contact) {
@@ -529,11 +530,26 @@ export function ContactInspector({
 
         <button
           type="button"
-          onClick={() => void onUpdateStatus(contact.id, nextQuickStatus)}
-          className="flex h-6 w-full cursor-pointer items-center justify-center gap-1.5 rounded-md text-[11px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+          disabled={updatingStatus}
+          onClick={async () => {
+            if (updatingStatus) return;
+            setUpdatingStatus(true);
+            try {
+              await onUpdateStatus(contact.id, nextQuickStatus);
+            } finally {
+              setUpdatingStatus(false);
+            }
+          }}
+          className="flex h-6 w-full cursor-pointer items-center justify-center gap-1.5 rounded-md text-[11px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
         >
-          <CheckCircle className="size-3" strokeWidth={1.6} />
-          <span>Mark as “{nextQuickStatus}”</span>
+          {updatingStatus ? (
+            <RefreshCw02 className="size-3 animate-spin" strokeWidth={1.7} />
+          ) : (
+            <CheckCircle className="size-3" strokeWidth={1.6} />
+          )}
+          <span>
+            {updatingStatus ? "Updating status…" : `Mark as “${nextQuickStatus}”`}
+          </span>
         </button>
       </div>
     </aside>

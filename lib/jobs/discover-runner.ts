@@ -23,9 +23,15 @@ import {
   mapDbRowToDiscoveredJob,
 } from "@/lib/jobs/queries";
 import {
+  batchScoreJobsWithLlm,
+  computeDeterministicConversionScore,
+  computeDeterministicFitScore,
   computeFourTierAffinity,
+  evaluateEaGatePenalties,
+  extractDeterministicEaDetails,
   extractEaJobDetails,
   scoreAndEmbedJob,
+  type BatchScoreInputItem,
 } from "@/lib/jobs/scoring";
 import type { DiscoveredJob, RawCandidateJob } from "@/lib/jobs/types";
 import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
@@ -35,6 +41,7 @@ export interface RunDiscoveryOptions {
   userId: string;
   triggerKind: "cron" | "manual" | "url_import" | "trigger_scan";
   maxJobsToScore?: number;
+  immediateAiLimit?: number;
   requestedChannels?: string[];
 }
 
@@ -45,8 +52,28 @@ export interface RunDiscoveryResult {
   evaluatedCount: number;
   matchedCount: number;
   dedupedCount: number;
+  pendingAiCount: number;
   warnings: string[];
   jobs: DiscoveredJob[];
+}
+
+/**
+ * Strips hallucinated tech/startup bias from saved rubric queries unless the
+ * candidate's Dream Job prompt explicitly asked for startups / Chief of Staff.
+ */
+function sanitizeQueryForIndustryBreadth(
+  query: string,
+  dreamJobPrompt: string
+): string {
+  const promptLower = dreamJobPrompt.toLowerCase();
+  let cleaned = query.trim();
+  if (!/\bstartup/i.test(promptLower)) {
+    cleaned = cleaned.replace(/\bstartups?\b/gi, "").replace(/\bventure[- ]backed\b/gi, "");
+  }
+  if (!/\bchief of staff\b/i.test(promptLower)) {
+    cleaned = cleaned.replace(/"?chief of staff"?/gi, "");
+  }
+  return cleaned.replace(/\s+/g, " ").trim();
 }
 
 function buildSearchQueries(
@@ -56,20 +83,66 @@ function buildSearchQueries(
 ): string[] {
   const out: string[] = [];
   for (const q of rubricQueries) {
-    if (q.trim()) out.push(q.trim());
+    const cleaned = sanitizeQueryForIndustryBreadth(q, dreamJobPrompt);
+    if (cleaned.length >= 6) out.push(cleaned);
   }
-  if (out.length === 0) {
-    for (const title of targetTitles.slice(0, 3)) {
-      out.push(`${title} remote W-2 full-time benefits`);
-    }
+  for (const title of targetTitles.slice(0, 4)) {
+    const t = title.replace(/\s*\(remote\)\s*/gi, "").trim();
+    if (t) out.push(`${t} remote full-time benefits`);
   }
   if (out.length === 0 && dreamJobPrompt.trim()) {
     out.push(dreamJobPrompt.trim().slice(0, 140));
   }
   if (out.length === 0) {
-    out.push("Executive Assistant remote W-2 direct hire");
+    out.push("Executive Assistant remote full-time benefits");
   }
-  return Array.from(new Set(out)).slice(0, 4);
+  return Array.from(new Set(out)).slice(0, 5);
+}
+
+/**
+ * Builds clean, industry-broad job-board queries for JSearch (LinkedIn, Indeed,
+ * Glassdoor, ZipRecruiter) — avoids stuffing boolean/salary/startup clauses that
+ * filter out healthcare, finance, enterprise, insurance, and nonprofit employers.
+ */
+function buildBroadAggregatorQueries(
+  targetTitles: string[],
+  dreamJobPrompt: string
+): string[] {
+  const promptLower = dreamJobPrompt.toLowerCase();
+  const wantsStartup = /\bstartup/i.test(promptLower);
+  const wantsCos = /\bchief of staff\b/i.test(promptLower);
+
+  const candidates: string[] = [];
+  for (const raw of targetTitles) {
+    let t = raw
+      .replace(/\s*\(remote\)\s*/gi, "")
+      .replace(/\s*\/\s*EA\b/gi, "")
+      .trim();
+    if (!wantsStartup) t = t.replace(/\bfounder\b/gi, "").replace(/\bstartup\b/gi, "");
+    if (!wantsCos && /chief of staff/i.test(t)) continue;
+    t = t.replace(/\s+/g, " ").trim();
+    if (t.length >= 4) candidates.push(t);
+  }
+
+  // Always include core industry-neutral EA variants when searching for EA roles
+  const combined = `${targetTitles.join(" ")} ${dreamJobPrompt}`.toLowerCase();
+  if (/executive assistant|\bea\b/.test(combined)) {
+    candidates.push(
+      "Executive Assistant",
+      "Senior Executive Assistant",
+      "Executive Business Partner",
+      "C-Suite Executive Assistant",
+      "Administrative Business Partner"
+    );
+  }
+
+  const deduped = Array.from(
+    new Set(candidates.map((c) => c.trim()).filter(Boolean))
+  );
+  return (deduped.length > 0 ? deduped : ["Executive Assistant", "Senior Executive Assistant"]).slice(
+    0,
+    5
+  );
 }
 
 /**
@@ -115,15 +188,53 @@ async function cacheDiscoveredAtsSlugs(candidates: RawCandidateJob[]): Promise<v
   }
 }
 
+const CHANNEL_TIMEOUT_MS = 18_000;
+
+async function runWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`)),
+          timeoutMs
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 /**
- * Multi-Channel Discovery, Dedupe, EA Extraction, 4-Tier Affinity, Embedding & Dual-Axis Scoring Orchestrator.
- * Shared by both `POST /api/jobs/scan` and `GET /api/cron/discover-jobs`.
+ * Multi-Channel High-Volume Discovery, Dedupe, Bulk Ingest, and Batched Dual-Axis Scoring.
+ *
+ * Stage 1 (inside request, ~15–25s):
+ * - Pulls up to 250–350 raw roles across ALL industries (JSearch 5x5 pages, Exa ATS across
+ *   Workday/iCIMS/UKG/Taleo/ADP/Paycom/Paylocity/Greenhouse/Ashby/Lever, Exa Semantic,
+ *   ATS feeds, Firecrawl, Composio job_search).
+ * - Runs instant deterministic EA verification + 4-tier affinity + baseline scores on ALL
+ *   surviving candidates (up to `maxJobsToScore`, default 250) and bulk-persists them immediately.
+ * - Immediately AI-batch-scores the top `immediateAiLimit` (default 30) roles in parallel
+ *   batches of 10 via Gemini 4 Hydrogen (~7–9s).
+ *
+ * Stage 2 (background via Next.js `after()` / cron, zero Vercel 60s timeout):
+ * - `scorePendingDiscoveredJobsForUser()` finishes AI-scoring every remaining ingested job
+ *   in parallel batches of 10 using the full server-side `maxDuration = 300` runtime.
  */
 export async function runDiscoveryForUser(
   options: RunDiscoveryOptions
 ): Promise<RunDiscoveryResult> {
+  const requestStartedAtMs = Date.now();
+  const softDeadlineMs = requestStartedAtMs + 42_000;
   const { supabase, userId, triggerKind } = options;
-  const maxJobsToScore = options.maxJobsToScore ?? 15;
+  const maxJobsToIngest = options.maxJobsToScore ?? 250;
+  const immediateAiLimit = options.immediateAiLimit ?? 30;
   const warnings: string[] = [];
 
   const ctx = await loadUserScoringContext(supabase, userId);
@@ -131,6 +242,10 @@ export async function runDiscoveryForUser(
   const queries = buildSearchQueries(
     searchConfig.targetTitles,
     searchConfig.dreamJobRubric.searchQueries,
+    searchConfig.dreamJobPrompt
+  );
+  const aggregatorQueries = buildBroadAggregatorQueries(
+    searchConfig.targetTitles,
     searchConfig.dreamJobPrompt
   );
 
@@ -149,7 +264,7 @@ export async function runDiscoveryForUser(
       trigger_kind: triggerKind,
       channels_used: [],
       status: "running",
-      exa_queries: queries,
+      exa_queries: Array.from(new Set([...aggregatorQueries, ...queries])).slice(0, 8),
     })
     .select("id")
     .single();
@@ -178,7 +293,7 @@ export async function runDiscoveryForUser(
       .select("company_domain, company_name, ats_provider, board_slug")
       .in("ats_provider", ["greenhouse", "ashby", "lever"])
       .order("last_checked_at", { ascending: false })
-      .limit(10);
+      .limit(15);
 
     for (const b of (cachedBoards ?? []) as Array<Record<string, unknown>>) {
       atsBoards.push({
@@ -200,7 +315,7 @@ export async function runDiscoveryForUser(
         const res = await discoverAtsFeedsForBoards(
           atsBoards,
           searchConfig.targetTitles,
-          10
+          15
         );
         if (res.jobs.length > 0) channelsUsed.push("ats_feeds");
         rawCandidates.push(...res.jobs);
@@ -216,9 +331,9 @@ export async function runDiscoveryForUser(
       name: "exa_ats",
       run: async () => {
         const res = await searchExaAtsDomains({
-          queries: queries.slice(0, 2),
+          queries: queries.slice(0, 3),
           userId,
-          numResultsPerQuery: 6,
+          numResultsPerQuery: 20,
         });
         if (res.skipped && res.reason) {
           warnings.push(`Exa ATS skipped: ${res.reason}`);
@@ -235,11 +350,13 @@ export async function runDiscoveryForUser(
       name: "linkedin_jobs",
       run: async () => {
         const res = await searchJSearchJobs({
-          queries: queries.slice(0, 2),
+          queries: aggregatorQueries,
           userId,
           remoteOnly: true,
-          datePosted: "week",
-          maxQueries: 2,
+          datePosted: "month",
+          maxQueries: 5,
+          numPages: 5,
+          hydrateAtsLinks: false,
         });
         if (res.spendCapHit && res.reason) {
           warnings.push(res.reason);
@@ -261,7 +378,7 @@ export async function runDiscoveryForUser(
           dreamJobPrompt: searchConfig.dreamJobPrompt,
           queries: queries.slice(0, 2),
           userId,
-          numResults: 6,
+          numResults: 20,
         });
         if (res.skipped && res.reason) {
           warnings.push(`Exa semantic skipped: ${res.reason}`);
@@ -274,7 +391,7 @@ export async function runDiscoveryForUser(
           const triggers = await searchExaBuyingTriggers({
             targetTitles: searchConfig.targetTitles,
             userId,
-            numResults: 4,
+            numResults: 6,
           });
           if (triggers.jobs.length > 0) {
             channelsUsed.push("buying_triggers");
@@ -291,9 +408,9 @@ export async function runDiscoveryForUser(
       name: "firecrawl",
       run: async () => {
         const res = await searchFirecrawlJobs({
-          queries: queries.slice(0, 1),
+          queries: aggregatorQueries.slice(0, 1),
           userId,
-          limitPerQuery: 4,
+          limitPerQuery: 10,
         });
         if (!res.skipped && res.jobs.length > 0) {
           channelsUsed.push("firecrawl");
@@ -308,10 +425,10 @@ export async function runDiscoveryForUser(
       name: "composio_jobs",
       run: async () => {
         const res = await searchComposioJobSearch({
-          queries: queries.slice(0, 1),
+          queries: aggregatorQueries.slice(0, 1),
           userId,
           remoteOnly: true,
-          limit: 6,
+          limit: 25,
         });
         if (!res.skipped && res.jobs.length > 0) {
           channelsUsed.push("composio_jobs");
@@ -321,7 +438,9 @@ export async function runDiscoveryForUser(
     });
   }
 
-  const settled = await Promise.allSettled(tasks.map((t) => t.run()));
+  const settled = await Promise.allSettled(
+    tasks.map((t) => runWithTimeout(t.run(), CHANNEL_TIMEOUT_MS, t.name))
+  );
   let channelFailures = 0;
   for (let i = 0; i < settled.length; i += 1) {
     if (settled[i].status === "rejected") {
@@ -341,7 +460,7 @@ export async function runDiscoveryForUser(
     .from("discovered_jobs")
     .select("canonical_url, dedupe_hash")
     .eq("user_id", userId)
-    .limit(2000);
+    .limit(5000);
 
   const existingUrls = new Set<string>();
   const existingHashes = new Set<string>();
@@ -382,142 +501,295 @@ export async function runDiscoveryForUser(
     });
   }
 
-  const startedAtMs = Date.now();
-  const softDeadlineMs = startedAtMs + 42_000; // Finish gracefully well under 60s Vercel limits
-  const truncated = uniqueCandidates.length > maxJobsToScore;
-  const toProcess = uniqueCandidates.slice(0, maxJobsToScore);
-
+  const toIngest = uniqueCandidates.slice(0, maxJobsToIngest);
+  const truncated = uniqueCandidates.length > maxJobsToIngest;
   const resumeNameById = new Map(ctx.resumeVariants.map((rv) => [rv.id, rv.name]));
-  const persistedJobs: DiscoveredJob[] = [];
-  let evaluatedCount = 0;
-  let matchedCount = 0;
-  let hitTimeBudget = false;
+  const defaultResumeId =
+    ctx.resumeVariants.find((r) => r.isDefault)?.id ?? ctx.resumeVariants[0]?.id ?? null;
 
-  const CONCURRENCY = 6;
-  for (let offset = 0; offset < toProcess.length; offset += CONCURRENCY) {
-    if (offset > 0 && Date.now() >= softDeadlineMs) {
-      hitTimeBudget = true;
-      break;
+  const fitWeight =
+    typeof searchConfig.scoringWeights.fitWeight === "number" &&
+    searchConfig.scoringWeights.fitWeight > 0
+      ? searchConfig.scoringWeights.fitWeight
+      : 0.65;
+  const conversionWeight =
+    typeof searchConfig.scoringWeights.conversionWeight === "number" &&
+    searchConfig.scoringWeights.conversionWeight >= 0
+      ? searchConfig.scoringWeights.conversionWeight
+      : 1 - fitWeight;
+  const weightSum = fitWeight + conversionWeight || 1;
+
+  // STAGE 1: Fast deterministic extraction + 4-tier affinity + baseline score on ALL candidates
+  const preparedRows: Array<{
+    payload: Record<string, unknown>;
+    batchMeta: Omit<BatchScoreInputItem, "id">;
+  }> = [];
+
+  const AFFINITY_BATCH = 20;
+  for (let i = 0; i < toIngest.length; i += AFFINITY_BATCH) {
+    const slice = toIngest.slice(i, i + AFFINITY_BATCH);
+    const preparedSlice = await Promise.all(
+      slice.map(async ({ candidate, dedupeHash }) => {
+        const extracted = extractDeterministicEaDetails(candidate);
+        const cleanTitle =
+          extracted.title && /[a-z0-9]{2,}/i.test(extracted.title)
+            ? extracted.title
+            : candidate.title && /[a-z0-9]{2,}/i.test(candidate.title)
+              ? candidate.title
+              : "Executive Assistant";
+        extracted.title = cleanTitle;
+
+        const affinity = await computeFourTierAffinity({
+          supabase,
+          userId,
+          company: extracted.company,
+          companyDomain: candidate.companyDomain,
+          description: candidate.description,
+          profileAffiliations: ctx.profileAffiliations,
+        });
+
+        const gateInfo = evaluateEaGatePenalties(extracted, searchConfig);
+        const conv = computeDeterministicConversionScore({
+          extracted,
+          affinity,
+          publishedAt: candidate.publishedAt,
+          sourceKind: candidate.sourceKind,
+        });
+        const detFit = computeDeterministicFitScore(extracted, searchConfig, gateInfo);
+        const priorityScore = Math.max(
+          0,
+          Math.min(
+            100,
+            Math.round(
+              (fitWeight / weightSum) * detFit.fitScore +
+                (conversionWeight / weightSum) * conv.conversionScore
+            )
+          )
+        );
+
+        const payload: Record<string, unknown> = {
+          user_id: userId,
+          canonical_url: candidate.canonicalUrl,
+          dedupe_hash: dedupeHash,
+          apply_url: candidate.applyUrl,
+          external_job_id: candidate.externalJobId ?? null,
+          source_kind: candidate.sourceKind,
+          discovery_channel: candidate.discoveryChannel,
+          source: candidate.source,
+          title: extracted.title,
+          company: extracted.company,
+          company_domain: candidate.companyDomain,
+          company_stage: extracted.companyStage ?? null,
+          remote_status: extracted.remoteStatus,
+          remote_verification: extracted.remoteVerification,
+          employment_type: extracted.employmentType,
+          healthcare_status: extracted.healthcareStatus,
+          employer_kind: extracted.employerKind,
+          location: extracted.location,
+          salary_min_usd: extracted.salaryMinUsd ?? null,
+          salary_max_usd: extracted.salaryMaxUsd ?? null,
+          comp_raw_text: extracted.compRawText ?? null,
+          benefits_summary: extracted.benefitsSummary ?? null,
+          status: "inbox",
+          is_expired: false,
+          fit_score: detFit.fitScore,
+          conversion_score: conv.conversionScore,
+          priority_score: priorityScore,
+          match_breakdown: {
+            ...detFit.matchBreakdown,
+            connectionAndAffinity: conv.conversionScore,
+          },
+          score_explanations: {
+            fitSummary: detFit.agentSummary,
+            conversionSummary: conv.conversionSummary,
+            eaGateFlags: gateInfo.flags,
+            precedentsUsed: 0,
+            aiScoringPending: true,
+          },
+          best_connection_tier: affinity.bestConnectionTier,
+          connection_summary: affinity.connectionSummary,
+          scored_config_version: searchConfig.configVersion,
+          recommended_resume_variant_id: defaultResumeId,
+          agent_summary: detFit.agentSummary,
+          agent_rationale: detFit.agentRationale,
+          match_strengths: detFit.matchStrengths,
+          match_gaps: detFit.matchGaps,
+          description: candidate.description.slice(0, 14_000),
+          responsibilities: extracted.responsibilities,
+          requirements: extracted.requirements,
+          skills: extracted.skills,
+          exa_document_id: candidate.exaDocumentId ?? null,
+          exa_published_date: candidate.publishedAt ?? null,
+          scan_run_id: runId,
+        };
+
+        return {
+          payload,
+          batchMeta: {
+            title: extracted.title,
+            company: extracted.company,
+            location: extracted.location,
+            remoteVerification: extracted.remoteVerification,
+            employmentType: extracted.employmentType,
+            healthcareStatus: extracted.healthcareStatus,
+            employerKind: extracted.employerKind,
+            salaryMinUsd: extracted.salaryMinUsd ?? null,
+            salaryMaxUsd: extracted.salaryMaxUsd ?? null,
+            compRawText: extracted.compRawText ?? null,
+            benefitsSummary: extracted.benefitsSummary ?? null,
+            description: candidate.description.slice(0, 2000),
+            conversionScore: conv.conversionScore,
+            connectionSummary: affinity.connectionSummary,
+            bestConnectionTier: affinity.bestConnectionTier,
+            eaGateFlags: gateInfo.flags,
+            capScore: gateInfo.capScore,
+          },
+        };
+      })
+    );
+    preparedRows.push(...preparedSlice);
+  }
+
+  // Sort highest deterministic priority first so top roles get AI-scored immediately
+  preparedRows.sort(
+    (a, b) => Number(b.payload.priority_score ?? 0) - Number(a.payload.priority_score ?? 0)
+  );
+
+  // Bulk upsert ALL surviving jobs into `discovered_jobs` in chunks of 50
+  const insertedRowsById = new Map<
+    string,
+    { row: Record<string, unknown>; batchMeta: Omit<BatchScoreInputItem, "id"> }
+  >();
+  const UPSERT_CHUNK = 50;
+  for (let i = 0; i < preparedRows.length; i += UPSERT_CHUNK) {
+    const chunk = preparedRows.slice(i, i + UPSERT_CHUNK);
+    const metaByUrl = new Map(
+      chunk.map((item) => [String(item.payload.canonical_url), item.batchMeta])
+    );
+    const { data: insertedChunk, error: upsertErr } = await supabase
+      .from("discovered_jobs")
+      .upsert(
+        chunk.map((c) => c.payload),
+        { onConflict: "user_id,canonical_url" }
+      )
+      .select("*");
+
+    if (upsertErr) {
+      warnings.push(`Bulk upsert warning: ${upsertErr.message}`);
+      continue;
     }
 
-    const batch = toProcess.slice(offset, offset + CONCURRENCY);
-    await Promise.all(
-      batch.map(async ({ candidate, dedupeHash }) => {
-        try {
-          evaluatedCount += 1;
-          const extracted = await extractEaJobDetails(candidate, userId);
+    for (const row of (insertedChunk ?? []) as Array<Record<string, unknown>>) {
+      const id = String(row.id ?? "");
+      const meta = metaByUrl.get(String(row.canonical_url ?? ""));
+      if (id && meta) {
+        insertedRowsById.set(id, { row, batchMeta: meta });
+      }
+    }
+  }
 
-          // Guard against degenerate 1-char/punctuation extracted titles (e.g. ",")
-          const cleanTitle =
-            extracted.title && /[a-z0-9]{2,}/i.test(extracted.title)
-              ? extracted.title
-              : candidate.title && /[a-z0-9]{2,}/i.test(candidate.title)
-                ? candidate.title
-                : "Executive Assistant";
-          extracted.title = cleanTitle;
+  // STAGE 2A: Immediately AI-batch-score the top `immediateAiLimit` roles (10 per LLM call, 3 parallel = ~7s)
+  const allInsertedEntries = Array.from(insertedRowsById.entries());
+  const immediateEntries = allInsertedEntries.slice(0, immediateAiLimit);
+  const LLM_BATCH_SIZE = 10;
+  const immediateBatches: Array<BatchScoreInputItem[]> = [];
+  for (let i = 0; i < immediateEntries.length; i += LLM_BATCH_SIZE) {
+    immediateBatches.push(
+      immediateEntries.slice(i, i + LLM_BATCH_SIZE).map(([id, entry]) => ({
+        id,
+        ...entry.batchMeta,
+      }))
+    );
+  }
 
-          const affinity = await computeFourTierAffinity({
-            supabase,
+  let aiScoredNow = 0;
+  if (immediateBatches.length > 0 && Date.now() < softDeadlineMs) {
+    const remainingMs = Math.max(8_000, softDeadlineMs - Date.now());
+    const batchResults = await Promise.allSettled(
+      immediateBatches.map((batch) =>
+        runWithTimeout(
+          batchScoreJobsWithLlm({
             userId,
-            company: extracted.company,
-            companyDomain: candidate.companyDomain,
-            description: candidate.description,
-            profileAffiliations: ctx.profileAffiliations,
-          });
-
-          const scored = await scoreAndEmbedJob({
-            supabase,
-            userId,
-            candidate,
-            extracted,
-            affinity,
+            items: batch,
             searchConfig,
             memoryRules: ctx.memoryRules,
             dealbreakers: ctx.dealbreakers,
             resumeVariants: ctx.resumeVariants,
-          });
-
-          const insertPayload: Record<string, unknown> = {
-            user_id: userId,
-            canonical_url: candidate.canonicalUrl,
-            dedupe_hash: dedupeHash,
-            apply_url: candidate.applyUrl,
-            external_job_id: candidate.externalJobId ?? null,
-            source_kind: candidate.sourceKind,
-            discovery_channel: candidate.discoveryChannel,
-            source: candidate.source,
-            title: extracted.title,
-            company: extracted.company,
-            company_domain: candidate.companyDomain,
-            company_stage: extracted.companyStage ?? null,
-            remote_status: extracted.remoteStatus,
-            remote_verification: extracted.remoteVerification,
-            employment_type: extracted.employmentType,
-            healthcare_status: extracted.healthcareStatus,
-            employer_kind: extracted.employerKind,
-            location: extracted.location,
-            salary_min_usd: extracted.salaryMinUsd ?? null,
-            salary_max_usd: extracted.salaryMaxUsd ?? null,
-            comp_raw_text: extracted.compRawText ?? null,
-            benefits_summary: extracted.benefitsSummary ?? null,
-            status: "inbox",
-            is_expired: false,
-            fit_score: scored.fitScore,
-            conversion_score: scored.conversionScore,
-            priority_score: scored.priorityScore,
-            match_breakdown: scored.matchBreakdown,
-            score_explanations: scored.scoreExplanations,
-            best_connection_tier: affinity.bestConnectionTier,
-            connection_summary: affinity.connectionSummary,
-            scored_config_version: searchConfig.configVersion,
-            recommended_resume_variant_id: scored.recommendedResumeVariantId,
-            agent_summary: scored.agentSummary,
-            agent_rationale: scored.agentRationale,
-            match_strengths: scored.matchStrengths,
-            match_gaps: scored.matchGaps,
-            description: candidate.description.slice(0, 14_000),
-            responsibilities: extracted.responsibilities,
-            requirements: extracted.requirements,
-            skills: extracted.skills,
-            exa_document_id: candidate.exaDocumentId ?? null,
-            exa_published_date: candidate.publishedAt ?? null,
-            scan_run_id: runId,
-          };
-
-          if (scored.embeddingLiteral) {
-            insertPayload.embedding = scored.embeddingLiteral;
-          }
-
-          const { data: inserted, error: insertErr } = await supabase
-            .from("discovered_jobs")
-            .upsert(insertPayload, { onConflict: "user_id,canonical_url" })
-            .select("*")
-            .single();
-
-          if (!insertErr && inserted) {
-            const dto = mapDbRowToDiscoveredJob(inserted as Record<string, unknown>, {
-              resumeNameById,
-            });
-            persistedJobs.push(dto);
-            if (scored.fitScore >= searchConfig.matchScoreThreshold) {
-              matchedCount += 1;
-            }
-          }
-        } catch (err) {
-          warnings.push(
-            `Scoring failed for ${candidate.company}: ${
-              err instanceof Error ? err.message : "unknown error"
-            }`
-          );
-        }
-      })
+          }),
+          remainingMs,
+          "batch_ai_score"
+        )
+      )
     );
+
+    const updates: Array<Promise<void>> = [];
+    for (const br of batchResults) {
+      if (br.status !== "fulfilled") continue;
+      for (const [jobId, scored] of br.value.entries()) {
+        const existing = insertedRowsById.get(jobId);
+        if (!existing) continue;
+        aiScoredNow += 1;
+
+        const prevExplanations =
+          (existing.row.score_explanations as Record<string, unknown> | null) ?? {};
+        const nextExplanations = {
+          ...prevExplanations,
+          fitSummary: scored.agentSummary,
+          aiScoringPending: false,
+        };
+
+        const patch = {
+          fit_score: scored.fitScore,
+          priority_score: scored.priorityScore,
+          match_breakdown: scored.matchBreakdown,
+          score_explanations: nextExplanations,
+          remote_verification: scored.remoteVerification,
+          employment_type: scored.employmentType,
+          healthcare_status: scored.healthcareStatus,
+          employer_kind: scored.employerKind,
+          agent_summary: scored.agentSummary,
+          agent_rationale: scored.agentRationale,
+          match_strengths: scored.matchStrengths,
+          match_gaps: scored.matchGaps,
+          recommended_resume_variant_id: scored.recommendedResumeVariantId,
+        };
+
+        Object.assign(existing.row, patch);
+
+        updates.push(
+          (async () => {
+            await supabase
+              .from("discovered_jobs")
+              .update(patch)
+              .eq("id", jobId)
+              .eq("user_id", userId);
+          })()
+        );
+      }
+    }
+
+    if (updates.length > 0) {
+      await Promise.allSettled(updates);
+    }
   }
+
+  const persistedJobs: DiscoveredJob[] = [];
+  let matchedCount = 0;
+  for (const [, entry] of insertedRowsById.entries()) {
+    const dto = mapDbRowToDiscoveredJob(entry.row, { resumeNameById });
+    persistedJobs.push(dto);
+    if (dto.fitScore >= searchConfig.matchScoreThreshold) {
+      matchedCount += 1;
+    }
+  }
+
+  const evaluatedCount = persistedJobs.length;
+  const pendingAiCount = Math.max(0, evaluatedCount - aiScoredNow);
 
   const finalStatus: "completed" | "partial" | "failed" =
     channelFailures > 0 && persistedJobs.length === 0 && rawCandidates.length === 0
       ? "failed"
-      : truncated || hitTimeBudget || channelFailures > 0
+      : truncated || channelFailures > 0
         ? "partial"
         : "completed";
 
@@ -544,8 +816,173 @@ export async function runDiscoveryForUser(
     evaluatedCount,
     matchedCount,
     dedupedCount,
+    pendingAiCount,
     warnings,
     jobs: persistedJobs.sort((a, b) => b.priorityScore - a.priorityScore),
+  };
+}
+
+/**
+ * STAGE 2B (Background server-side batch AI scorer):
+ * Invoked via Next.js `after()` (outside the client HTTP wait!) and by `/api/cron/discover-jobs`.
+ * Drains all `discovered_jobs` rows with `score_explanations->>'aiScoringPending' = 'true'`
+ * in parallel batches of 10 using Gemini 4 Hydrogen (~40 jobs every 8s).
+ */
+export async function scorePendingDiscoveredJobsForUser(params: {
+  supabase: SupabaseClient;
+  userId: string;
+  maxJobs?: number;
+  timeBudgetMs?: number;
+}): Promise<{ scoredCount: number; remainingCount: number }> {
+  const { supabase, userId } = params;
+  const maxJobs = params.maxJobs ?? 220;
+  const deadlineMs = Date.now() + (params.timeBudgetMs ?? 200_000);
+
+  const { data: pendingRows } = await supabase
+    .from("discovered_jobs")
+    .select("*")
+    .eq("user_id", userId)
+    .eq("status", "inbox")
+    .eq("score_explanations->>aiScoringPending", "true")
+    .order("priority_score", { ascending: false })
+    .limit(maxJobs);
+
+  const rows = (pendingRows ?? []) as Array<Record<string, unknown>>;
+  if (rows.length === 0) {
+    return { scoredCount: 0, remainingCount: 0 };
+  }
+
+  const ctx = await loadUserScoringContext(supabase, userId);
+  const { searchConfig } = ctx;
+
+  const items: BatchScoreInputItem[] = rows.map((row) => {
+    const explanations = (row.score_explanations as Record<string, unknown> | null) ?? {};
+    const eaGateFlags = Array.isArray(explanations.eaGateFlags)
+      ? (explanations.eaGateFlags as string[])
+      : [];
+    const extractedLike = {
+      title: String(row.title ?? "Executive Assistant"),
+      company: String(row.company ?? "Company"),
+      companyStage: typeof row.company_stage === "string" ? row.company_stage : null,
+      location: String(row.location ?? "US Remote"),
+      remoteStatus: (row.remote_status as "Remote" | "Hybrid" | "On-site") ?? "Remote",
+      remoteVerification:
+        (row.remote_verification as BatchScoreInputItem["remoteVerification"]) ?? "unclear",
+      employmentType:
+        (row.employment_type as BatchScoreInputItem["employmentType"]) ?? "unclear",
+      healthcareStatus:
+        (row.healthcare_status as BatchScoreInputItem["healthcareStatus"]) ?? "unlisted",
+      employerKind:
+        (row.employer_kind as BatchScoreInputItem["employerKind"]) ?? "direct_hire",
+      salaryMinUsd: typeof row.salary_min_usd === "number" ? row.salary_min_usd : null,
+      salaryMaxUsd: typeof row.salary_max_usd === "number" ? row.salary_max_usd : null,
+      compRawText: typeof row.comp_raw_text === "string" ? row.comp_raw_text : null,
+      benefitsSummary: typeof row.benefits_summary === "string" ? row.benefits_summary : null,
+      responsibilities: [],
+      requirements: [],
+      skills: [],
+    };
+    const gateInfo = evaluateEaGatePenalties(extractedLike, searchConfig);
+
+    return {
+      id: String(row.id),
+      title: extractedLike.title,
+      company: extractedLike.company,
+      location: extractedLike.location,
+      remoteVerification: extractedLike.remoteVerification,
+      employmentType: extractedLike.employmentType,
+      healthcareStatus: extractedLike.healthcareStatus,
+      employerKind: extractedLike.employerKind,
+      salaryMinUsd: extractedLike.salaryMinUsd,
+      salaryMaxUsd: extractedLike.salaryMaxUsd,
+      compRawText: extractedLike.compRawText,
+      benefitsSummary: extractedLike.benefitsSummary,
+      description: String(row.description ?? "").slice(0, 2000),
+      conversionScore: Number(row.conversion_score ?? 45),
+      connectionSummary:
+        typeof row.connection_summary === "string" ? row.connection_summary : null,
+      bestConnectionTier:
+        (row.best_connection_tier as BatchScoreInputItem["bestConnectionTier"]) ?? "cold",
+      eaGateFlags: eaGateFlags.length > 0 ? eaGateFlags : gateInfo.flags,
+      capScore: gateInfo.capScore,
+    };
+  });
+
+  const rowById = new Map(rows.map((r) => [String(r.id), r]));
+  const BATCH_SIZE = 10;
+  const PARALLEL_BATCHES = 4;
+  let scoredCount = 0;
+
+  for (let i = 0; i < items.length; i += BATCH_SIZE * PARALLEL_BATCHES) {
+    if (Date.now() >= deadlineMs) break;
+
+    const wave: Array<BatchScoreInputItem[]> = [];
+    for (let b = 0; b < PARALLEL_BATCHES; b += 1) {
+      const start = i + b * BATCH_SIZE;
+      const chunk = items.slice(start, start + BATCH_SIZE);
+      if (chunk.length > 0) wave.push(chunk);
+    }
+
+    const waveResults = await Promise.allSettled(
+      wave.map((batch) =>
+        batchScoreJobsWithLlm({
+          userId,
+          items: batch,
+          searchConfig,
+          memoryRules: ctx.memoryRules,
+          dealbreakers: ctx.dealbreakers,
+          resumeVariants: ctx.resumeVariants,
+        })
+      )
+    );
+
+    const dbUpdates: Array<Promise<void>> = [];
+    for (const res of waveResults) {
+      if (res.status !== "fulfilled") continue;
+      for (const [jobId, scored] of res.value.entries()) {
+        const orig = rowById.get(jobId);
+        const prevExplanations =
+          (orig?.score_explanations as Record<string, unknown> | null) ?? {};
+        scoredCount += 1;
+
+        dbUpdates.push(
+          (async () => {
+            await supabase
+              .from("discovered_jobs")
+              .update({
+                fit_score: scored.fitScore,
+                priority_score: scored.priorityScore,
+                match_breakdown: scored.matchBreakdown,
+                score_explanations: {
+                  ...prevExplanations,
+                  fitSummary: scored.agentSummary,
+                  aiScoringPending: false,
+                },
+                remote_verification: scored.remoteVerification,
+                employment_type: scored.employmentType,
+                healthcare_status: scored.healthcareStatus,
+                employer_kind: scored.employerKind,
+                agent_summary: scored.agentSummary,
+                agent_rationale: scored.agentRationale,
+                match_strengths: scored.matchStrengths,
+                match_gaps: scored.matchGaps,
+                recommended_resume_variant_id: scored.recommendedResumeVariantId,
+              })
+              .eq("id", jobId)
+              .eq("user_id", userId);
+          })()
+        );
+      }
+    }
+
+    if (dbUpdates.length > 0) {
+      await Promise.allSettled(dbUpdates);
+    }
+  }
+
+  return {
+    scoredCount,
+    remainingCount: Math.max(0, rows.length - scoredCount),
   };
 }
 
@@ -669,7 +1106,7 @@ export async function importAndScoreSingleJob(params: {
       channels_used: ["manual_url"],
       status: "completed",
       evaluated_count: 1,
-      matched_count: scored.priorityScore >= ctx.searchConfig.matchScoreThreshold ? 1 : 0,
+      matched_count: scored.fitScore >= ctx.searchConfig.matchScoreThreshold ? 1 : 0,
       deduped_count: existing ? 1 : 0,
       completed_at: new Date().toISOString(),
     })

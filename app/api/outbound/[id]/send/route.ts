@@ -157,14 +157,20 @@ export async function POST(
     );
   }
 
-  // 1. Hard-block Hunter `invalid` or `bounced` recipient
+  // 1. Hard-block Hunter `invalid` or `bounced` recipient email.
+  // If the user explicitly supplied a different alternate email, validate that
+  // alternate email via `assertRecipientsNotHunterBlocked` below instead of
+  // blocking on the contact's stale invalid email.
+  const contactStoredEmail = (recipientContact?.email ?? "").trim().toLowerCase();
+  const isSendingToStoredEmail = !contactStoredEmail || toEmail === contactStoredEmail;
   if (
-    recipientContact?.email_verification_status === "invalid" ||
-    recipientContact?.email_verification_status === "bounced"
+    isSendingToStoredEmail &&
+    (recipientContact?.email_verification_status === "invalid" ||
+      recipientContact?.email_verification_status === "bounced")
   ) {
     return NextResponse.json(
       {
-        error: `Send blocked: ${toEmail} is marked ${recipientContact.email_verification_status} by Hunter.io. Find an alternate email or use the Companion LinkedIn DM.`,
+        error: `Send blocked: ${toEmail} is marked ${recipientContact.email_verification_status} by Hunter.io. Enter an alternate verified email or use the Companion LinkedIn DM.`,
         code: "hunter_invalid_blocked",
       },
       { status: 422 }

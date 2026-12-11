@@ -67,17 +67,26 @@ export async function POST(
       hint: parsed.hint,
     });
 
-    await supabase
+    const { error: updateErr } = await supabase
       .from("outreach_messages")
       .update({
         original_ai_subject: bundle.subject,
         original_ai_body: bundle.body,
+        final_subject: null,
+        final_body: null,
         followup_drafts: bundle.followupDrafts,
         companion_linkedin_dm: bundle.companionLinkedinDm,
         mode: bundle.mode,
       })
       .eq("id", id)
       .eq("user_id", user.id);
+
+    if (updateErr) {
+      return NextResponse.json(
+        { error: `Failed to save regenerated draft: ${updateErr.message}` },
+        { status: 500 }
+      );
+    }
 
     return NextResponse.json({
       ok: true,

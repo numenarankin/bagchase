@@ -263,7 +263,7 @@ export async function generateMorningBriefNarrative(
       schema: BriefNarrativeSchema,
       schemaName: "morning_brief_narrative",
       temperature: 0.2,
-      maxOutputTokens: 450,
+      maxOutputTokens: 2048,
       system:
         "You write ultra-crisp 2-sentence executive morning briefings for a personal job-search CRM. " +
         "Return structured segments that concatenate directly into the exact summaryText (preserve spaces cleanly). " +

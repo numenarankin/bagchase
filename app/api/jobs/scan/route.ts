@@ -1,6 +1,10 @@
-import { NextResponse } from "next/server";
-import { runDiscoveryForUser } from "@/lib/jobs/discover-runner";
+import { after, NextResponse } from "next/server";
+import {
+  runDiscoveryForUser,
+  scorePendingDiscoveredJobsForUser,
+} from "@/lib/jobs/discover-runner";
 import { scanRequestSchema } from "@/lib/jobs/schemas";
+import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
 import { tryCreateServerSupabaseClient } from "@/lib/supabase/server";
 
 export const maxDuration = 300;
@@ -89,14 +93,47 @@ export async function POST(request: Request) {
     );
   }
 
+  // Auto-recover any stale `discovery_runs` rows stuck in `running` older than 2 minutes
+  const staleCutoffIso = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+  await supabase
+    .from("discovery_runs")
+    .update({
+      status: "failed",
+      error_message: "Recovered stale scan run that exceeded 2 minutes without completion.",
+      completed_at: nowIso,
+    })
+    .eq("user_id", user.id)
+    .eq("status", "running")
+    .lt("started_at", staleCutoffIso);
+
   try {
     const result = await runDiscoveryForUser({
       supabase,
       userId: user.id,
       triggerKind: "manual",
-      maxJobsToScore: parsed.data.maxJobs ?? 15,
+      maxJobsToScore: parsed.data.maxJobs ?? 250,
+      immediateAiLimit: 30,
       requestedChannels: parsed.data.channels,
     });
+
+    // Continue AI-scoring all remaining ingested jobs server-side AFTER returning the HTTP response
+    if (result.pendingAiCount > 0) {
+      const targetUserId = user.id;
+      after(async () => {
+        const admin = tryCreateAdminSupabaseClient();
+        if (!admin) return;
+        try {
+          await scorePendingDiscoveredJobsForUser({
+            supabase: admin,
+            userId: targetUserId,
+            maxJobs: 220,
+            timeBudgetMs: 210_000,
+          });
+        } catch {
+          // Non-fatal: deterministic baseline scores remain saved and cron drains any backlog
+        }
+      });
+    }
 
     return NextResponse.json({
       ok: true,

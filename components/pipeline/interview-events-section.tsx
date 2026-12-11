@@ -117,6 +117,13 @@ export function InterviewEventsSection({
     setSaving(true);
     setErrorMsg(null);
 
+    const rawUrl = meetingUrl.trim();
+    const normalizedMeetingUrl = rawUrl
+      ? /^https?:\/\//i.test(rawUrl)
+        ? rawUrl
+        : `https://${rawUrl}`
+      : null;
+
     const scheduledAt = scheduledLocal
       ? new Date(scheduledLocal).toISOString()
       : null;
@@ -126,7 +133,7 @@ export function InterviewEventsSection({
       scheduledAt,
       durationMinutes: Math.max(15, Number.parseInt(durationMinutes, 10) || 45),
       interviewers: parseInterviewersInput(interviewerNames),
-      meetingUrl: meetingUrl.trim() || null,
+      meetingUrl: normalizedMeetingUrl,
       prepNotes: prepNotes.trim(),
     };
 
@@ -140,7 +147,7 @@ export function InterviewEventsSection({
         body: JSON.stringify(payload),
       });
 
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         interview?: InterviewEvent;
         error?: string;
       };
@@ -173,6 +180,7 @@ export function InterviewEventsSection({
     status: InterviewEventStatus
   ) {
     const prev = events;
+    setErrorMsg(null);
     onEventsChange(
       events.map((ev) => (ev.id === eventId ? { ...ev, status } : ev))
     );
@@ -185,34 +193,43 @@ export function InterviewEventsSection({
           body: JSON.stringify({ status }),
         }
       );
-      const data = (await res.json()) as { interview?: InterviewEvent };
+      const data = (await res.json().catch(() => ({}))) as {
+        interview?: InterviewEvent;
+        error?: string;
+      };
       if (!res.ok || !data.interview) {
         onEventsChange(prev);
+        setErrorMsg(data.error || "Could not update interview status.");
         return;
       }
       onEventsChange(
-        events.map((ev) => (ev.id === eventId ? data.interview! : ev))
+        prev.map((ev) => (ev.id === eventId ? data.interview! : ev))
       );
     } catch {
       onEventsChange(prev);
+      setErrorMsg("Network error updating interview status.");
     }
   }
 
   async function handleDelete(eventId: string) {
     const prev = events;
+    setErrorMsg(null);
     onEventsChange(events.filter((ev) => ev.id !== eventId));
     try {
       const res = await fetch(
         `/api/opportunities/${opportunityId}/interviews/${eventId}`,
         { method: "DELETE" }
       );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         onEventsChange(prev);
+        setErrorMsg(data.error || "Could not delete interview round.");
       } else {
         onAnnounce("Removed interview round");
       }
     } catch {
       onEventsChange(prev);
+      setErrorMsg("Network error deleting interview round.");
     }
   }
 
@@ -224,7 +241,7 @@ export function InterviewEventsSection({
         `/api/opportunities/${opportunityId}/interviews/${eventId}/prep`,
         { method: "POST" }
       );
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         interview?: InterviewEvent;
         error?: string;
       };
@@ -295,7 +312,11 @@ export function InterviewEventsSection({
               }}
             >
               <SelectTrigger size="sm" className="h-7 w-full text-xs">
-                <SelectValue />
+                <SelectValue>
+                  {INTERVIEW_ROUND_TYPE_OPTIONS.find(
+                    (o) => o.value === roundType
+                  )?.label ?? roundType}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {INTERVIEW_ROUND_TYPE_OPTIONS.map((opt) => (
@@ -335,7 +356,8 @@ export function InterviewEventsSection({
           />
 
           <input
-            type="url"
+            type="text"
+            inputMode="url"
             value={meetingUrl}
             onChange={(e) => setMeetingUrl(e.target.value)}
             placeholder="Meeting URL (Zoom / Meet, optional)"
@@ -408,7 +430,11 @@ export function InterviewEventsSection({
                         size="sm"
                         className="h-6 w-24 px-1.5 text-[10px]"
                       >
-                        <SelectValue />
+                        <SelectValue>
+                          {INTERVIEW_STATUS_OPTIONS.find(
+                            (st) => st.value === ev.status
+                          )?.label ?? ev.status}
+                        </SelectValue>
                       </SelectTrigger>
                       <SelectContent>
                         {INTERVIEW_STATUS_OPTIONS.map((st) => (

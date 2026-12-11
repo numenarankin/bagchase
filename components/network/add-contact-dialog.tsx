@@ -105,12 +105,12 @@ function AddContactForm({
           verifyEmail,
         }),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         contact?: NetworkContact;
         error?: string;
       };
       if (!res.ok || !json.contact) {
-        setError(json.error ?? "Failed to save contact.");
+        setError(json.error ?? `Failed to save contact (HTTP ${res.status}).`);
         return;
       }
 

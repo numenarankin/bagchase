@@ -174,7 +174,9 @@ function OpportunityDetailContent({
   const [contactSearch, setContactSearch] = useState("");
   const [availableContacts, setAvailableContacts] = useState<SearchableContact[]>([]);
   const [loadingContacts, setLoadingContacts] = useState(false);
+  const [contactPickerError, setContactPickerError] = useState<string | null>(null);
   const [creatingContactMode, setCreatingContactMode] = useState(false);
+  const [creatingContact, setCreatingContact] = useState(false);
   const [newContactName, setNewContactName] = useState("");
   const [newContactTitle, setNewContactTitle] = useState("");
   const [newContactEmail, setNewContactEmail] = useState("");
@@ -186,6 +188,7 @@ function OpportunityDetailContent({
   const [threadSearch, setThreadSearch] = useState("");
   const [availableThreads, setAvailableThreads] = useState<SearchableThread[]>([]);
   const [loadingThreads, setLoadingThreads] = useState(false);
+  const [threadPickerError, setThreadPickerError] = useState<string | null>(null);
 
   // Subtasks CRUD
   const [newSubtask, setNewSubtask] = useState("");
@@ -214,7 +217,7 @@ function OpportunityDetailContent({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         card?: PipelineCard;
         error?: string;
       };
@@ -226,6 +229,7 @@ function OpportunityDetailContent({
         });
         return;
       }
+      setStatusBanner(null);
       onReplaceCard(data.card);
       if (announceText) onAnnounce(announceText);
     } catch {
@@ -425,7 +429,10 @@ function OpportunityDetailContent({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      const data = (await res.json()) as { card?: PipelineCard; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        card?: PipelineCard;
+        error?: string;
+      };
       if (!res.ok || !data.card) {
         setStatusBanner({
           tone: "error",
@@ -433,6 +440,7 @@ function OpportunityDetailContent({
         });
         return;
       }
+      setStatusBanner(null);
       onReplaceCard(data.card);
       onAnnounce(msg);
     } catch {
@@ -473,127 +481,213 @@ function OpportunityDetailContent({
   // ── Contacts CRUD ───────────────────────────────────────────────────────
   async function loadAvailableContacts(q: string) {
     setLoadingContacts(true);
+    setContactPickerError(null);
     try {
       const res = await fetch(
         `/api/opportunities/${card.id}/contacts?q=${encodeURIComponent(q)}`
       );
-      if (res.ok) {
-        const data = (await res.json()) as { contacts?: SearchableContact[] };
-        setAvailableContacts(data.contacts ?? []);
+      const data = (await res.json().catch(() => ({}))) as {
+        contacts?: SearchableContact[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setContactPickerError(data.error || "Could not load contacts.");
+        return;
       }
+      setAvailableContacts(data.contacts ?? []);
+    } catch {
+      setContactPickerError("Network error loading contacts.");
     } finally {
       setLoadingContacts(false);
     }
   }
 
   async function handleLinkExistingContact(contactId: string) {
-    const res = await fetch(`/api/opportunities/${card.id}/contacts`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contactId,
-        persona: newContactPersona,
-        isPrimary: card.contacts.length === 0,
-      }),
-    });
-    const data = (await res.json()) as { card?: PipelineCard; error?: string };
-    if (res.ok && data.card) {
-      onReplaceCard(data.card);
-      setContactPickerOpen(false);
-      onAnnounce("Linked contact to opportunity");
-    } else {
+    try {
+      const res = await fetch(`/api/opportunities/${card.id}/contacts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contactId,
+          persona: newContactPersona,
+          isPrimary: card.contacts.length === 0,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        card?: PipelineCard;
+        error?: string;
+      };
+      if (res.ok && data.card) {
+        onReplaceCard(data.card);
+        setContactPickerOpen(false);
+        setStatusBanner(null);
+        onAnnounce("Linked contact to opportunity");
+      } else {
+        setStatusBanner({
+          tone: "error",
+          text: data.error || "Could not link contact.",
+        });
+      }
+    } catch {
       setStatusBanner({
         tone: "error",
-        text: data.error || "Could not link contact.",
+        text: "Network error linking contact.",
       });
     }
   }
 
   async function handleCreateAndLinkContact(e: React.FormEvent) {
     e.preventDefault();
-    if (!newContactName.trim()) return;
-    const res = await fetch(`/api/opportunities/${card.id}/contacts`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        newContact: {
-          name: newContactName.trim(),
-          title: newContactTitle.trim(),
-          company: card.company,
-          email: newContactEmail.trim() || null,
-        },
-        persona: newContactPersona,
-        isPrimary: card.contacts.length === 0,
-      }),
-    });
-    const data = (await res.json()) as { card?: PipelineCard; error?: string };
-    if (res.ok && data.card) {
-      onReplaceCard(data.card);
-      setNewContactName("");
-      setNewContactTitle("");
-      setNewContactEmail("");
-      setCreatingContactMode(false);
-      setContactPickerOpen(false);
-      onAnnounce("Created and linked contact");
-    } else {
-      setStatusBanner({
-        tone: "error",
-        text: data.error || "Could not create contact.",
+    if (!newContactName.trim() || creatingContact) return;
+    setCreatingContact(true);
+    setContactPickerError(null);
+    try {
+      const res = await fetch(`/api/opportunities/${card.id}/contacts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          newContact: {
+            name: newContactName.trim(),
+            title: newContactTitle.trim(),
+            company: card.company,
+            email: newContactEmail.trim() || null,
+          },
+          persona: newContactPersona,
+          isPrimary: card.contacts.length === 0,
+        }),
       });
+      const data = (await res.json().catch(() => ({}))) as {
+        card?: PipelineCard;
+        error?: string;
+      };
+      if (res.ok && data.card) {
+        onReplaceCard(data.card);
+        setNewContactName("");
+        setNewContactTitle("");
+        setNewContactEmail("");
+        setCreatingContactMode(false);
+        setContactPickerOpen(false);
+        setStatusBanner(null);
+        onAnnounce("Created and linked contact");
+      } else {
+        const msg = data.error || "Could not create contact.";
+        setContactPickerError(msg);
+        setStatusBanner({ tone: "error", text: msg });
+      }
+    } catch {
+      const msg = "Network error creating contact.";
+      setContactPickerError(msg);
+      setStatusBanner({ tone: "error", text: msg });
+    } finally {
+      setCreatingContact(false);
     }
   }
 
   async function handleUnlinkContact(contactId: string) {
-    const res = await fetch(
-      `/api/opportunities/${card.id}/contacts?contactId=${encodeURIComponent(contactId)}`,
-      { method: "DELETE" }
-    );
-    const data = (await res.json()) as { card?: PipelineCard };
-    if (res.ok && data.card) {
-      onReplaceCard(data.card);
-      onAnnounce("Unlinked contact");
+    try {
+      const res = await fetch(
+        `/api/opportunities/${card.id}/contacts?contactId=${encodeURIComponent(contactId)}`,
+        { method: "DELETE" }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        card?: PipelineCard;
+        error?: string;
+      };
+      if (res.ok && data.card) {
+        onReplaceCard(data.card);
+        onAnnounce("Unlinked contact");
+      } else {
+        setStatusBanner({
+          tone: "error",
+          text: data.error || "Could not unlink contact.",
+        });
+      }
+    } catch {
+      setStatusBanner({
+        tone: "error",
+        text: "Network error unlinking contact.",
+      });
     }
   }
 
   // ── Gmail Threads CRUD ──────────────────────────────────────────────────
   async function loadAvailableThreads(q: string) {
     setLoadingThreads(true);
+    setThreadPickerError(null);
     try {
       const res = await fetch(
         `/api/opportunities/${card.id}/threads?q=${encodeURIComponent(q)}`
       );
-      if (res.ok) {
-        const data = (await res.json()) as { threads?: SearchableThread[] };
-        setAvailableThreads(data.threads ?? []);
+      const data = (await res.json().catch(() => ({}))) as {
+        threads?: SearchableThread[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setThreadPickerError(data.error || "Could not load Gmail threads.");
+        return;
       }
+      setAvailableThreads(data.threads ?? []);
+    } catch {
+      setThreadPickerError("Network error loading Gmail threads.");
     } finally {
       setLoadingThreads(false);
     }
   }
 
   async function handleLinkThread(threadId: string) {
-    const res = await fetch(`/api/opportunities/${card.id}/threads`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ threadId }),
-    });
-    const data = (await res.json()) as { card?: PipelineCard };
-    if (res.ok && data.card) {
-      onReplaceCard(data.card);
-      setThreadPickerOpen(false);
-      onAnnounce("Linked Gmail thread");
+    try {
+      const res = await fetch(`/api/opportunities/${card.id}/threads`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ threadId }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        card?: PipelineCard;
+        error?: string;
+      };
+      if (res.ok && data.card) {
+        onReplaceCard(data.card);
+        setThreadPickerOpen(false);
+        setStatusBanner(null);
+        onAnnounce("Linked Gmail thread");
+      } else {
+        setStatusBanner({
+          tone: "error",
+          text: data.error || "Could not link Gmail thread.",
+        });
+      }
+    } catch {
+      setStatusBanner({
+        tone: "error",
+        text: "Network error linking Gmail thread.",
+      });
     }
   }
 
   async function handleUnlinkThread(threadId: string) {
-    const res = await fetch(
-      `/api/opportunities/${card.id}/threads?threadId=${encodeURIComponent(threadId)}`,
-      { method: "DELETE" }
-    );
-    const data = (await res.json()) as { card?: PipelineCard };
-    if (res.ok && data.card) {
-      onReplaceCard(data.card);
-      onAnnounce("Unlinked Gmail thread");
+    try {
+      const res = await fetch(
+        `/api/opportunities/${card.id}/threads?threadId=${encodeURIComponent(threadId)}`,
+        { method: "DELETE" }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        card?: PipelineCard;
+        error?: string;
+      };
+      if (res.ok && data.card) {
+        onReplaceCard(data.card);
+        onAnnounce("Unlinked Gmail thread");
+      } else {
+        setStatusBanner({
+          tone: "error",
+          text: data.error || "Could not unlink Gmail thread.",
+        });
+      }
+    } catch {
+      setStatusBanner({
+        tone: "error",
+        text: "Network error unlinking Gmail thread.",
+      });
     }
   }
 
@@ -603,17 +697,34 @@ function OpportunityDetailContent({
     const trimmed = newSubtask.trim();
     if (!trimmed) return;
     setNewSubtask("");
-    const res = await fetch(`/api/opportunities/${card.id}/subtasks`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: trimmed }),
-    });
-    const data = (await res.json()) as { subtask?: PipelineSubtask };
-    if (res.ok && data.subtask) {
-      onUpdateCard(card.id, (prev) => ({
-        ...prev,
-        subtasks: [...prev.subtasks, data.subtask!],
-      }));
+    try {
+      const res = await fetch(`/api/opportunities/${card.id}/subtasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: trimmed }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        subtask?: PipelineSubtask;
+        error?: string;
+      };
+      if (res.ok && data.subtask) {
+        onUpdateCard(card.id, (prev) => ({
+          ...prev,
+          subtasks: [...prev.subtasks, data.subtask!],
+        }));
+      } else {
+        setNewSubtask(trimmed);
+        setStatusBanner({
+          tone: "error",
+          text: data.error || "Could not add checklist item.",
+        });
+      }
+    } catch {
+      setNewSubtask(trimmed);
+      setStatusBanner({
+        tone: "error",
+        text: "Network error adding checklist item.",
+      });
     }
   }
 
@@ -625,21 +736,39 @@ function OpportunityDetailContent({
         s.id === st.id ? { ...s, done: nextDone } : s
       ),
     }));
-    const res = await fetch(
-      `/api/opportunities/${card.id}/subtasks/${st.id}`,
-      {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ done: nextDone }),
+    try {
+      const res = await fetch(
+        `/api/opportunities/${card.id}/subtasks/${st.id}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ done: nextDone }),
+        }
+      );
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        onUpdateCard(card.id, (prev) => ({
+          ...prev,
+          subtasks: prev.subtasks.map((s) =>
+            s.id === st.id ? { ...s, done: st.done } : s
+          ),
+        }));
+        setStatusBanner({
+          tone: "error",
+          text: data.error || "Could not update checklist item.",
+        });
       }
-    );
-    if (!res.ok) {
+    } catch {
       onUpdateCard(card.id, (prev) => ({
         ...prev,
         subtasks: prev.subtasks.map((s) =>
           s.id === st.id ? { ...s, done: st.done } : s
         ),
       }));
+      setStatusBanner({
+        tone: "error",
+        text: "Network error updating checklist item.",
+      });
     }
   }
 
@@ -654,16 +783,29 @@ function OpportunityDetailContent({
         s.id === subtaskId ? { ...s, title: trimmed } : s
       ),
     }));
-    const res = await fetch(
-      `/api/opportunities/${card.id}/subtasks/${subtaskId}`,
-      {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: trimmed }),
+    try {
+      const res = await fetch(
+        `/api/opportunities/${card.id}/subtasks/${subtaskId}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: trimmed }),
+        }
+      );
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        onUpdateCard(card.id, (prev) => ({ ...prev, subtasks: prevList }));
+        setStatusBanner({
+          tone: "error",
+          text: data.error || "Could not rename checklist item.",
+        });
       }
-    );
-    if (!res.ok) {
+    } catch {
       onUpdateCard(card.id, (prev) => ({ ...prev, subtasks: prevList }));
+      setStatusBanner({
+        tone: "error",
+        text: "Network error renaming checklist item.",
+      });
     }
   }
 
@@ -673,12 +815,25 @@ function OpportunityDetailContent({
       ...prev,
       subtasks: prev.subtasks.filter((s) => s.id !== subtaskId),
     }));
-    const res = await fetch(
-      `/api/opportunities/${card.id}/subtasks/${subtaskId}`,
-      { method: "DELETE" }
-    );
-    if (!res.ok) {
+    try {
+      const res = await fetch(
+        `/api/opportunities/${card.id}/subtasks/${subtaskId}`,
+        { method: "DELETE" }
+      );
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        onUpdateCard(card.id, (prev) => ({ ...prev, subtasks: prevList }));
+        setStatusBanner({
+          tone: "error",
+          text: data.error || "Could not delete checklist item.",
+        });
+      }
+    } catch {
       onUpdateCard(card.id, (prev) => ({ ...prev, subtasks: prevList }));
+      setStatusBanner({
+        tone: "error",
+        text: "Network error deleting checklist item.",
+      });
     }
   }
 
@@ -688,18 +843,35 @@ function OpportunityDetailContent({
     const trimmed = newNote.trim();
     if (!trimmed) return;
     setNewNote("");
-    const res = await fetch(`/api/opportunities/${card.id}/notes`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: trimmed }),
-    });
-    const data = (await res.json()) as { activity?: PipelineActivity };
-    if (res.ok && data.activity) {
-      onUpdateCard(card.id, (prev) => ({
-        ...prev,
-        lastActivityLabel: "Just now",
-        activity: [data.activity!, ...prev.activity],
-      }));
+    try {
+      const res = await fetch(`/api/opportunities/${card.id}/notes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: trimmed }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        activity?: PipelineActivity;
+        error?: string;
+      };
+      if (res.ok && data.activity) {
+        onUpdateCard(card.id, (prev) => ({
+          ...prev,
+          lastActivityLabel: "Just now",
+          activity: [data.activity!, ...prev.activity],
+        }));
+      } else {
+        setNewNote(trimmed);
+        setStatusBanner({
+          tone: "error",
+          text: data.error || "Could not save note.",
+        });
+      }
+    } catch {
+      setNewNote(trimmed);
+      setStatusBanner({
+        tone: "error",
+        text: "Network error saving note.",
+      });
     }
   }
 
@@ -714,13 +886,26 @@ function OpportunityDetailContent({
         a.id === noteId ? { ...a, message: trimmed } : a
       ),
     }));
-    const res = await fetch(`/api/opportunities/${card.id}/notes/${noteId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: trimmed }),
-    });
-    if (!res.ok) {
+    try {
+      const res = await fetch(`/api/opportunities/${card.id}/notes/${noteId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: trimmed }),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        onUpdateCard(card.id, (prev) => ({ ...prev, activity: prevAct }));
+        setStatusBanner({
+          tone: "error",
+          text: data.error || "Could not update note.",
+        });
+      }
+    } catch {
       onUpdateCard(card.id, (prev) => ({ ...prev, activity: prevAct }));
+      setStatusBanner({
+        tone: "error",
+        text: "Network error updating note.",
+      });
     }
   }
 
@@ -730,11 +915,24 @@ function OpportunityDetailContent({
       ...prev,
       activity: prev.activity.filter((a) => a.id !== noteId),
     }));
-    const res = await fetch(`/api/opportunities/${card.id}/notes/${noteId}`, {
-      method: "DELETE",
-    });
-    if (!res.ok) {
+    try {
+      const res = await fetch(`/api/opportunities/${card.id}/notes/${noteId}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        onUpdateCard(card.id, (prev) => ({ ...prev, activity: prevAct }));
+        setStatusBanner({
+          tone: "error",
+          text: data.error || "Could not delete note.",
+        });
+      }
+    } catch {
       onUpdateCard(card.id, (prev) => ({ ...prev, activity: prevAct }));
+      setStatusBanner({
+        tone: "error",
+        text: "Network error deleting note.",
+      });
     }
   }
 
@@ -990,7 +1188,8 @@ function OpportunityDetailContent({
 
                   {editingUrl ? (
                     <input
-                      type="url"
+                      type="text"
+                      inputMode="url"
                       value={urlDraft}
                       onChange={(e) => setUrlDraft(e.target.value)}
                       onBlur={commitUrlEdit}
@@ -1193,7 +1392,10 @@ function OpportunityDetailContent({
               }}
             >
               <SelectTrigger size="sm" className="w-full text-xs">
-                <SelectValue />
+                <SelectValue>
+                  {tracks.find((t) => t.key === card.trackKey)?.name ??
+                    card.trackKey}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {tracks.map((t) => (
@@ -1220,7 +1422,7 @@ function OpportunityDetailContent({
               }}
             >
               <SelectTrigger size="sm" className="w-full text-xs">
-                <SelectValue />
+                <SelectValue>{card.remoteStatus}</SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {REMOTE_STATUSES.map((status) => (
@@ -1250,7 +1452,11 @@ function OpportunityDetailContent({
               }}
             >
               <SelectTrigger size="sm" className="w-full text-xs">
-                <SelectValue />
+                <SelectValue>
+                  {REMOTE_VERIFICATION_OPTIONS.find(
+                    (o) => o.value === card.remoteVerification
+                  )?.label ?? card.remoteVerification}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {REMOTE_VERIFICATION_OPTIONS.map((opt) => (
@@ -1280,7 +1486,11 @@ function OpportunityDetailContent({
               }}
             >
               <SelectTrigger size="sm" className="w-full text-xs">
-                <SelectValue />
+                <SelectValue>
+                  {EMPLOYMENT_TYPE_OPTIONS.find(
+                    (o) => o.value === card.employmentType
+                  )?.label ?? card.employmentType}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {EMPLOYMENT_TYPE_OPTIONS.map((opt) => (
@@ -1310,7 +1520,11 @@ function OpportunityDetailContent({
               }}
             >
               <SelectTrigger size="sm" className="w-full text-xs">
-                <SelectValue />
+                <SelectValue>
+                  {HEALTHCARE_STATUS_OPTIONS.find(
+                    (o) => o.value === card.healthcareStatus
+                  )?.label ?? card.healthcareStatus}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {HEALTHCARE_STATUS_OPTIONS.map((opt) => (
@@ -1343,10 +1557,19 @@ function OpportunityDetailContent({
               }}
             >
               <SelectTrigger size="sm" className="w-full text-xs">
-                <SelectValue />
+                <SelectValue>
+                  {card.resumeVariantId
+                    ? (resumeVariants.find((r) => r.id === card.resumeVariantId)
+                        ?.name ?? card.resumeVariant)
+                    : resumeVariants.length === 0
+                      ? "None uploaded"
+                      : "Unassigned"}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="__none__">Unassigned</SelectItem>
+                <SelectItem value="__none__">
+                  {resumeVariants.length === 0 ? "None uploaded" : "Unassigned"}
+                </SelectItem>
                 {resumeVariants.map((v) => (
                   <SelectItem key={v.id} value={v.id}>
                     {v.name}
@@ -1374,7 +1597,7 @@ function OpportunityDetailContent({
               }}
             >
               <SelectTrigger size="sm" className="w-full text-xs">
-                <SelectValue />
+                <SelectValue>{card.coverLetterStatus}</SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {COVER_LETTER_STATUSES.map((st) => (
@@ -1790,7 +2013,11 @@ function OpportunityDetailContent({
                     }}
                   >
                     <SelectTrigger size="sm" className="h-7 w-full text-xs">
-                      <SelectValue />
+                      <SelectValue>
+                        {CONTACT_PERSONA_OPTIONS.find(
+                          (p) => p.value === newContactPersona
+                        )?.label ?? newContactPersona}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       {CONTACT_PERSONA_OPTIONS.map((p) => (
@@ -1800,6 +2027,12 @@ function OpportunityDetailContent({
                       ))}
                     </SelectContent>
                   </Select>
+
+                  {contactPickerError && (
+                    <p className="rounded border border-destructive/30 bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
+                      {contactPickerError}
+                    </p>
+                  )}
 
                   {creatingContactMode ? (
                     <form
@@ -1832,9 +2065,9 @@ function OpportunityDetailContent({
                         type="submit"
                         size="xs"
                         className="w-full"
-                        disabled={!newContactName.trim()}
+                        disabled={!newContactName.trim() || creatingContact}
                       >
-                        Create &amp; attach
+                        {creatingContact ? "Creating..." : "Create & attach"}
                       </Button>
                     </form>
                   ) : (
@@ -1850,36 +2083,43 @@ function OpportunityDetailContent({
                         className="h-7 w-full rounded-sm border border-input bg-background px-2 text-xs focus:border-ring focus:outline-none"
                       />
                       <div className="max-h-44 space-y-1 overflow-y-auto">
-                        {loadingContacts ? (
-                          <p className="py-2 text-center text-[11px] text-muted-foreground">
-                            Searching...
-                          </p>
-                        ) : availableContacts.length === 0 ? (
-                          <p className="py-2 text-center text-[11px] text-muted-foreground">
-                            No matching contacts.
-                          </p>
-                        ) : (
-                          availableContacts
-                            .filter(
-                              (c) => !card.contacts.some((lc) => lc.id === c.id)
-                            )
-                            .map((c) => (
-                              <button
-                                key={c.id}
-                                type="button"
-                                onClick={() => void handleLinkExistingContact(c.id)}
-                                className="flex w-full cursor-pointer flex-col rounded-sm border border-transparent px-2 py-1.5 text-left text-xs hover:border-border hover:bg-accent/60"
-                              >
-                                <span className="truncate font-medium text-foreground">
-                                  {c.name}
-                                </span>
-                                <span className="truncate text-[10px] text-muted-foreground">
-                                  {c.title}
-                                  {c.company ? ` · ${c.company}` : ""}
-                                </span>
-                              </button>
-                            ))
-                        )}
+                        {(() => {
+                          const unlinkedContacts = availableContacts.filter(
+                            (c) => !card.contacts.some((lc) => lc.id === c.id)
+                          );
+                          if (loadingContacts) {
+                            return (
+                              <p className="py-2 text-center text-[11px] text-muted-foreground">
+                                Searching...
+                              </p>
+                            );
+                          }
+                          if (unlinkedContacts.length === 0) {
+                            return (
+                              <p className="py-2 text-center text-[11px] text-muted-foreground">
+                                {availableContacts.length > 0
+                                  ? "All matching contacts are already linked."
+                                  : "No matching contacts."}
+                              </p>
+                            );
+                          }
+                          return unlinkedContacts.map((c) => (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => void handleLinkExistingContact(c.id)}
+                              className="flex w-full cursor-pointer flex-col rounded-sm border border-transparent px-2 py-1.5 text-left text-xs hover:border-border hover:bg-accent/60"
+                            >
+                              <span className="truncate font-medium text-foreground">
+                                {c.name}
+                              </span>
+                              <span className="truncate text-[10px] text-muted-foreground">
+                                {c.title}
+                                {c.company ? ` · ${c.company}` : ""}
+                              </span>
+                            </button>
+                          ));
+                        })()}
                       </div>
                     </>
                   )}
@@ -2006,36 +2246,48 @@ function OpportunityDetailContent({
                   placeholder="Search Gmail threads..."
                   className="h-7 w-full rounded-sm border border-input bg-background px-2 text-xs focus:border-ring focus:outline-none"
                 />
+                {threadPickerError && (
+                  <p className="rounded border border-destructive/30 bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
+                    {threadPickerError}
+                  </p>
+                )}
                 <div className="max-h-48 space-y-1 overflow-y-auto">
-                  {loadingThreads ? (
-                    <p className="py-2 text-center text-[11px] text-muted-foreground">
-                      Loading threads...
-                    </p>
-                  ) : availableThreads.length === 0 ? (
-                    <p className="py-2 text-center text-[11px] text-muted-foreground">
-                      No synced Gmail threads found.
-                    </p>
-                  ) : (
-                    availableThreads
-                      .filter(
-                        (t) => !card.linkedThreads.some((lt) => lt.id === t.id)
-                      )
-                      .map((t) => (
-                        <button
-                          key={t.id}
-                          type="button"
-                          onClick={() => void handleLinkThread(t.id)}
-                          className="flex w-full cursor-pointer flex-col rounded-sm border border-transparent px-2 py-1.5 text-left text-xs hover:border-border hover:bg-accent/60"
-                        >
-                          <span className="truncate font-medium text-foreground">
-                            {t.subject}
-                          </span>
-                          <span className="truncate text-[10px] text-muted-foreground">
-                            {t.fromName} · {t.lastMessageLabel}
-                          </span>
-                        </button>
-                      ))
-                  )}
+                  {(() => {
+                    const unlinkedThreads = availableThreads.filter(
+                      (t) => !card.linkedThreads.some((lt) => lt.id === t.id)
+                    );
+                    if (loadingThreads) {
+                      return (
+                        <p className="py-2 text-center text-[11px] text-muted-foreground">
+                          Loading threads...
+                        </p>
+                      );
+                    }
+                    if (unlinkedThreads.length === 0) {
+                      return (
+                        <p className="py-2 text-center text-[11px] text-muted-foreground">
+                          {availableThreads.length > 0
+                            ? "All matching threads are already linked."
+                            : "No synced Gmail threads found."}
+                        </p>
+                      );
+                    }
+                    return unlinkedThreads.map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => void handleLinkThread(t.id)}
+                        className="flex w-full cursor-pointer flex-col rounded-sm border border-transparent px-2 py-1.5 text-left text-xs hover:border-border hover:bg-accent/60"
+                      >
+                        <span className="truncate font-medium text-foreground">
+                          {t.subject}
+                        </span>
+                        <span className="truncate text-[10px] text-muted-foreground">
+                          {t.fromName} · {t.lastMessageLabel}
+                        </span>
+                      </button>
+                    ));
+                  })()}
                 </div>
               </PopoverContent>
             </Popover>

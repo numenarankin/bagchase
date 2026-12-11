@@ -136,22 +136,24 @@ function AddOpportunityForm({
         body: JSON.stringify({ url: normalizedUrl }),
       });
 
+      const data = (await res.json().catch(() => ({}))) as {
+        preview?: Record<string, unknown>;
+        job?: Record<string, unknown>;
+        error?: string;
+        company?: string;
+        companyDomain?: string;
+        title?: string;
+        role?: string;
+        location?: string;
+        remoteStatus?: RemoteStatus;
+        remoteVerification?: RemoteVerificationStatus;
+        employmentType?: EmploymentTypeKind;
+        healthcareStatus?: HealthcareCoverageStatus;
+        salaryMinUsd?: number | null;
+        salaryMaxUsd?: number | null;
+      };
+
       if (res.ok) {
-        const data = (await res.json()) as {
-          preview?: Record<string, unknown>;
-          job?: Record<string, unknown>;
-          company?: string;
-          companyDomain?: string;
-          title?: string;
-          role?: string;
-          location?: string;
-          remoteStatus?: RemoteStatus;
-          remoteVerification?: RemoteVerificationStatus;
-          employmentType?: EmploymentTypeKind;
-          healthcareStatus?: HealthcareCoverageStatus;
-          salaryMinUsd?: number | null;
-          salaryMaxUsd?: number | null;
-        };
         const p = (data.preview ?? data.job ?? data) as Record<string, unknown>;
         const detectedCompany =
           typeof p.company === "string" ? p.company : undefined;
@@ -211,6 +213,7 @@ function AddOpportunityForm({
           setMaxCompInput(String(Math.round(detectedMax)));
         }
 
+        setJobUrl(normalizedUrl);
         setAutoFillHint(
           detectedCompany || detectedRole
             ? `Auto-filled from ${detectedCompany ?? "posting URL"}`
@@ -219,6 +222,21 @@ function AddOpportunityForm({
         setPreviewLoading(false);
         return;
       }
+
+      const fallback = parseJobUrlFallback(normalizedUrl);
+      if (fallback && (fallback.company || fallback.role)) {
+        if (fallback.company && !company.trim()) setCompany(fallback.company);
+        if (fallback.role && !role.trim()) setRole(fallback.role);
+        setAutoFillHint(
+          `Detected ${fallback.company ?? "company"} from URL (${data.error ?? "live preview unavailable"}).`
+        );
+      } else {
+        setAutoFillHint(
+          data.error ?? "Could not extract details — fill in company & role below."
+        );
+      }
+      setPreviewLoading(false);
+      return;
     } catch {
       // Fall back to lightweight client URL parse below
     }
@@ -295,7 +313,7 @@ function AddOpportunityForm({
         }),
       });
 
-      const payload = (await res.json()) as {
+      const payload = (await res.json().catch(() => ({}))) as {
         card?: PipelineCard;
         error?: string;
       };
@@ -313,6 +331,26 @@ function AddOpportunityForm({
       setSubmitting(false);
     }
   }
+
+  const selectedStageLabel =
+    PIPELINE_COLUMNS.find((c) => c.id === stage)?.title ?? stage;
+  const selectedTrackLabel =
+    tracks.find((t) => t.key === trackKey)?.name ?? trackKey;
+  const selectedRemoteVerifyLabel =
+    REMOTE_VERIFICATION_OPTIONS.find((o) => o.value === remoteVerification)
+      ?.label ?? remoteVerification;
+  const selectedEmploymentLabel =
+    EMPLOYMENT_TYPE_OPTIONS.find((o) => o.value === employmentType)?.label ??
+    employmentType;
+  const selectedHealthcareLabel =
+    HEALTHCARE_STATUS_OPTIONS.find((o) => o.value === healthcareStatus)
+      ?.label ?? healthcareStatus;
+  const selectedResumeLabel = resumeVariantId
+    ? (resumeVariants.find((v) => v.id === resumeVariantId)?.name ??
+      "Unassigned")
+    : resumeVariants.length === 0
+      ? "None uploaded"
+      : "Unassigned";
 
   return (
     <form onSubmit={handleSubmit} className="space-y-3">
@@ -338,11 +376,13 @@ function AddOpportunityForm({
           </button>
         </div>
         <input
-          type="url"
+          type="text"
+          inputMode="url"
           value={jobUrl}
           onChange={(e) => {
             setJobUrl(e.target.value);
             setAutoFillHint(null);
+            setErrorMsg(null);
           }}
           placeholder="https://boards.greenhouse.io/company/jobs/..."
           className="h-8 w-full rounded-md border border-input bg-transparent px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
@@ -460,7 +500,7 @@ function AddOpportunityForm({
             }}
           >
             <SelectTrigger size="sm" className="w-full text-xs">
-              <SelectValue />
+              <SelectValue>{selectedStageLabel}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               {PIPELINE_COLUMNS.map((col) => (
@@ -483,7 +523,7 @@ function AddOpportunityForm({
             }}
           >
             <SelectTrigger size="sm" className="w-full text-xs">
-              <SelectValue />
+              <SelectValue>{selectedTrackLabel}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               {tracks.map((t) => (
@@ -509,7 +549,7 @@ function AddOpportunityForm({
             }}
           >
             <SelectTrigger size="sm" className="w-full text-[11px]">
-              <SelectValue />
+              <SelectValue>{selectedRemoteVerifyLabel}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               {REMOTE_VERIFICATION_OPTIONS.map((opt) => (
@@ -532,7 +572,7 @@ function AddOpportunityForm({
             }}
           >
             <SelectTrigger size="sm" className="w-full text-[11px]">
-              <SelectValue />
+              <SelectValue>{selectedEmploymentLabel}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               {EMPLOYMENT_TYPE_OPTIONS.map((opt) => (
@@ -555,7 +595,7 @@ function AddOpportunityForm({
             }}
           >
             <SelectTrigger size="sm" className="w-full text-[11px]">
-              <SelectValue />
+              <SelectValue>{selectedHealthcareLabel}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               {HEALTHCARE_STATUS_OPTIONS.map((opt) => (
@@ -581,7 +621,7 @@ function AddOpportunityForm({
             }}
           >
             <SelectTrigger size="sm" className="w-full text-xs">
-              <SelectValue />
+              <SelectValue>{remoteStatus}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               {REMOTE_STATUSES.map((s) => (
@@ -620,7 +660,7 @@ function AddOpportunityForm({
             }}
           >
             <SelectTrigger size="sm" className="w-full text-xs">
-              <SelectValue />
+              <SelectValue>{priority}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               {PRIORITY_LEVELS.map((p) => (
@@ -643,10 +683,14 @@ function AddOpportunityForm({
             }}
           >
             <SelectTrigger size="sm" className="w-full text-xs">
-              <SelectValue />
+              <SelectValue>{selectedResumeLabel}</SelectValue>
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="__none__">Unassigned</SelectItem>
+              <SelectItem value="__none__">
+                {resumeVariants.length === 0
+                  ? "None uploaded"
+                  : "Unassigned"}
+              </SelectItem>
               {resumeVariants.map((v) => (
                 <SelectItem key={v.id} value={v.id}>
                   {v.name}

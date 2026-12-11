@@ -18,14 +18,14 @@ import {
   buildDeterministicResumeParse,
   buildDeterministicRubric,
   completeStepSchema,
-  DEFAULT_AFFILIATIONS,
-  DEFAULT_APPLICATION_PROFILE,
   DEFAULT_EA_DREAM_JOB_PROMPT,
   DEFAULT_RUBRIC,
   dreamJobRubricSchema,
   dreamJobStepSchema,
+  extractResumeExperienceRows,
   gmailPreferencesStepSchema,
-  type CandidateAffiliations,
+  normalizeCandidateAffiliations,
+  normalizeOnboardingApplicationProfile,
   type DreamJobRubric,
   type ParsedResumeResult,
 } from "@/components/onboarding/types";
@@ -248,6 +248,7 @@ async function handleResumeStep(
 
   let parsed: ParsedResumeResult = buildDeterministicResumeParse(rawText);
   let aiUsed = false;
+  let aiWarning: string | null = null;
 
   if (isOpenRouterConfigured()) {
     try {
@@ -259,9 +260,10 @@ async function handleResumeStep(
         schema: openRouterResumeSchema,
         schemaName: "ParsedResume",
         system:
-          "You parse candidate resumes for an Agentic Job-Search CRM focused on Executive Assistant and operations roles. Extract strictly truthful facts directly from the resume text—never invent employers, dates, or schools. For suggestedAffiliations, include schools (with common aliases like SMU for Southern Methodist University), past employers, cities, and communities mentioned.",
+          "You parse candidate resumes for an Agentic Job-Search CRM focused on Executive Assistant and operations roles. Extract strictly truthful facts directly from the resume text—never invent employers, dates, or schools. For suggestedAffiliations, include schools (with common aliases like SMU for Southern Methodist University), past employers (with company name, role, and years), cities, and communities mentioned.",
         prompt: `Parse this resume into structured JSON:\n\n${rawText.slice(0, 18000)}`,
         temperature: 0.1,
+        maxOutputTokens: 6144,
       });
       parsed = {
         candidateName: object.candidateName,
@@ -275,7 +277,8 @@ async function handleResumeStep(
       };
       aiUsed = true;
     } catch {
-      // Fall back cleanly to deterministic parse
+      aiWarning =
+        "AI resume extraction was temporarily unavailable — saved your resume with basic parsing. You can add past employers and schools below.";
     }
   }
 
@@ -374,23 +377,53 @@ async function handleResumeStep(
     await supabase.from("candidate_context_notes").insert(starterNotes);
   }
 
+  const experienceRows = extractResumeExperienceRows(variant.experience);
+  const skillsList = Array.isArray(variant.skills)
+    ? variant.skills.filter((s): s is string => typeof s === "string")
+    : [];
+
+  // Ensure every parsed experience entry is represented in suggestedAffiliations.pastEmployers
+  const normalizedSuggested = normalizeCandidateAffiliations(
+    parsed.suggestedAffiliations
+  );
+  const existingEmpKeys = new Set(
+    normalizedSuggested.pastEmployers.map(
+      (e) => `${e.name.toLowerCase()}::${(e.role ?? "").toLowerCase()}`
+    )
+  );
+  for (const exp of experienceRows) {
+    if (!exp.company) continue;
+    const key = `${exp.company.toLowerCase()}::${exp.role.toLowerCase()}`;
+    if (!existingEmpKeys.has(key)) {
+      existingEmpKeys.add(key);
+      normalizedSuggested.pastEmployers.push({
+        name: exp.company,
+        aliases: [],
+        role: exp.role,
+        years: exp.years,
+      });
+    }
+  }
+
   return NextResponse.json({
     ok: true,
     aiUsed,
+    aiWarning,
     storageWarning,
+    candidateName: parsed.candidateName || null,
     variant: {
       id: variant.id,
       name: variant.name,
       version: variant.version,
       headline: variant.headline,
-      experienceCount: Array.isArray(variant.experience)
-        ? variant.experience.length
-        : 0,
-      skillCount: Array.isArray(variant.skills) ? variant.skills.length : 0,
+      experienceCount: experienceRows.length,
+      skillCount: skillsList.length,
       sourceFileName: variant.source_file_name,
       hasRawText: true,
+      experience: experienceRows,
+      skills: skillsList.slice(0, 12),
     },
-    suggestedAffiliations: parsed.suggestedAffiliations,
+    suggestedAffiliations: normalizedSuggested,
   });
 }
 
@@ -667,14 +700,10 @@ export async function GET() {
       headline: profile?.headline ?? "",
       location: profile?.location ?? "",
       timezone: profile?.timezone || "America/Chicago",
-      affiliations:
-        (profile?.affiliations as CandidateAffiliations | null) ??
-        DEFAULT_AFFILIATIONS,
-      applicationProfile: {
-        ...DEFAULT_APPLICATION_PROFILE,
-        ...((profile?.application_profile as Record<string, unknown> | null) ??
-          {}),
-      },
+      affiliations: normalizeCandidateAffiliations(profile?.affiliations),
+      applicationProfile: normalizeOnboardingApplicationProfile(
+        profile?.application_profile
+      ),
     },
     dreamJob: {
       prompt: config?.dream_job_prompt || DEFAULT_EA_DREAM_JOB_PROMPT,
@@ -694,18 +723,24 @@ export async function GET() {
       configVersion: config?.config_version ?? 1,
     },
     resume: resume
-      ? {
-          id: resume.id,
-          name: resume.name,
-          version: resume.version,
-          headline: resume.headline,
-          experienceCount: Array.isArray(resume.experience)
-            ? resume.experience.length
-            : 0,
-          skillCount: Array.isArray(resume.skills) ? resume.skills.length : 0,
-          sourceFileName: resume.source_file_name,
-          hasRawText: Boolean(resume.raw_text),
-        }
+      ? (() => {
+          const expRows = extractResumeExperienceRows(resume.experience);
+          const skillsList = Array.isArray(resume.skills)
+            ? resume.skills.filter((s): s is string => typeof s === "string")
+            : [];
+          return {
+            id: resume.id,
+            name: resume.name,
+            version: resume.version,
+            headline: resume.headline,
+            experienceCount: expRows.length,
+            skillCount: skillsList.length,
+            sourceFileName: resume.source_file_name,
+            hasRawText: Boolean(resume.raw_text),
+            experience: expRows,
+            skills: skillsList.slice(0, 12),
+          };
+        })()
       : null,
     connections: {
       importedCount: contactsCountRes.count ?? 0,
@@ -804,6 +839,7 @@ export async function POST(request: NextRequest) {
     let targetTitles: string[] = fallback.targetTitles;
     let embeddingLiteral: string | null = null;
     let aiUsed = false;
+    let aiWarning: string | null = null;
 
     if (isOpenRouterConfigured()) {
       const tasks: Promise<void>[] = [];
@@ -818,7 +854,7 @@ export async function POST(request: NextRequest) {
             schema: openRouterRubricSchema,
             schemaName: "DreamJobRubric",
             system:
-              "You distill a job-seeker's plain-English Dream Job description into a concise, transparent search rubric for an Agentic GTM Job-Search CRM (remote Executive Assistant focus). Keep chips crisp (2-6 words each). Generate 3-5 targeted search queries suitable for ATS & Exa discovery.",
+              "You distill a job-seeker's plain-English Dream Job description into a concise, transparent search rubric for an Agentic GTM Job-Search CRM (remote Executive Assistant focus). Keep items crisp (2-8 words each). Generate 3-5 targeted search queries suitable for ATS & Exa discovery.",
             prompt: [
               `Dream Job Prompt: ${input.dreamJobPrompt}`,
               `Work Modes: ${input.workModes.join(", ")}`,
@@ -828,6 +864,7 @@ export async function POST(request: NextRequest) {
               `Annual Compensation Floor (USD): $${input.compFloorUsd.toLocaleString("en-US")}`,
             ].join("\n"),
             temperature: 0.2,
+            maxOutputTokens: 4096,
           })
             .then(({ object }) => {
               rubric = {
@@ -840,7 +877,8 @@ export async function POST(request: NextRequest) {
               aiUsed = true;
             })
             .catch(() => {
-              // Deterministic fallback remains intact
+              aiWarning =
+                "OpenRouter distillation was temporarily unavailable — applied deterministic EA rubric rules.";
             })
         );
       }
@@ -910,6 +948,7 @@ export async function POST(request: NextRequest) {
       rubric,
       targetTitles,
       aiUsed,
+      aiWarning,
       embedded: Boolean(embeddingLiteral),
       configVersion: nextVersion,
     });

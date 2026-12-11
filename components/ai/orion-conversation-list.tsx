@@ -341,7 +341,7 @@ export function OrionConversationList({
                         disabled={isDeleting}
                         aria-label="Delete conversation"
                         onClick={() => onDelete(c.id)}
-                        className="absolute inset-y-0 right-1 my-auto size-6 text-muted-foreground opacity-0 transition-opacity hover:bg-transparent hover:text-error focus-visible:opacity-100 group-hover:opacity-100"
+                        className="absolute inset-y-0 right-1 my-auto size-6 text-muted-foreground opacity-45 transition-opacity hover:bg-transparent hover:text-error focus-visible:opacity-100 group-hover:opacity-100"
                       >
                         {isDeleting ? (
                           <Loading01

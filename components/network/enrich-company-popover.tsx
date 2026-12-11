@@ -92,7 +92,7 @@ export function EnrichCompanyPopover({
           verifyEmails,
         }),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         contacts?: NetworkContact[];
         discoveredCount?: number;
         verifiedCount?: number;
@@ -101,7 +101,7 @@ export function EnrichCompanyPopover({
       };
 
       if (!res.ok) {
-        setError(json.error ?? "Enrichment failed.");
+        setError(json.error ?? `Enrichment failed (HTTP ${res.status}).`);
         return;
       }
 

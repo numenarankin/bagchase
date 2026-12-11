@@ -2,8 +2,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangleIcon,
   ChevronDownIcon,
   ClockIcon,
+  LinkIcon,
   Loader2Icon,
   PaperclipIcon,
   SendIcon,
@@ -26,10 +28,16 @@ import {
   SCHEDULE_PRESET_OPTIONS,
 } from "@/lib/gmail/time";
 import type {
+  GmailHealthView,
   InboxThreadView,
   OpportunitySummaryOption,
   QuickAttachmentOption,
 } from "@/lib/gmail/types";
+
+export interface ComposeActionResult {
+  ok: boolean;
+  error?: string;
+}
 
 export interface ComposePreset {
   to?: string;
@@ -59,6 +67,7 @@ function parseEmailList(raw: string): string[] {
 function ComposeForm({
   initialDraft,
   initialPreset,
+  gmail,
   opportunities,
   quickAttachments,
   timezone,
@@ -68,12 +77,15 @@ function ComposeForm({
 }: {
   initialDraft: InboxThreadView | null;
   initialPreset?: ComposePreset | null;
+  gmail: GmailHealthView;
   opportunities: OpportunitySummaryOption[];
   quickAttachments: QuickAttachmentOption[];
   timezone: string;
   onClose: () => void;
-  onSend: (payload: ComposeSendPayload) => Promise<boolean>;
-  onSaveDraft: (payload: Omit<ComposeSendPayload, "scheduledFor" | "attachments">) => Promise<boolean>;
+  onSend: (payload: ComposeSendPayload) => Promise<ComposeActionResult>;
+  onSaveDraft: (
+    payload: Omit<ComposeSendPayload, "scheduledFor" | "attachments">
+  ) => Promise<ComposeActionResult>;
 }) {
   const matchedPresetOpp = initialPreset?.roleId
     ? opportunities.find((o) => o.id === initialPreset.roleId)
@@ -101,18 +113,68 @@ function ComposeForm({
   const [attachments, setAttachments] = useState<QuickAttachmentOption[]>([]);
   const [uploading, setUploading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [connectingGmail, setConnectingGmail] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const linkedOpp = opportunities.find((o) => o.id === opportunityId) ?? null;
+  const canSendViaGmail =
+    gmail.status === "connected" && gmail.permissionScope === "full-send";
+
+  async function handleConnectGmail() {
+    setConnectingGmail(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/integrations/gmail/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          permissionScope: "full-send",
+          dailySendLimit: gmail.dailySendLimit || 20,
+          returnTo: "/inbox",
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        redirectUrl?: string;
+        authUrl?: string;
+        error?: string;
+      };
+      const targetUrl = data.redirectUrl || data.authUrl;
+      if (res.ok && targetUrl) {
+        window.location.assign(targetUrl);
+        return;
+      }
+      setError(
+        data.error ||
+          `Could not initiate Gmail OAuth (HTTP ${res.status}). Check COMPOSIO_API_KEY in .env.local.`
+      );
+    } catch {
+      setError("Network error reaching /api/integrations/gmail/connect.");
+    } finally {
+      setConnectingGmail(false);
+    }
+  }
 
   async function handleSend(scheduledForIso?: string) {
     const toList = parseEmailList(toEmail);
-    if (toList.length === 0 || !body.trim() || busy) return;
+    if (toList.length === 0) {
+      setError("Enter at least one recipient email address.");
+      return;
+    }
+    if (!body.trim() || busy) return;
+    if (!scheduledForIso && !canSendViaGmail) {
+      setError(
+        gmail.status !== "connected"
+          ? "Connect Gmail first to send immediately, or click Save draft."
+          : "Upgrade Gmail permission to Full Send to send immediately, or click Save draft."
+      );
+      return;
+    }
+
     setBusy(true);
     setError(null);
     try {
-      const ok = await onSend({
+      const result = await onSend({
         draftThreadId: initialDraft?.id ?? null,
         opportunityId: opportunityId === "none" ? null : opportunityId,
         to: toList,
@@ -123,7 +185,11 @@ function ComposeForm({
         attachments,
         scheduledFor: scheduledForIso ?? null,
       });
-      if (ok) onClose();
+      if (result.ok) {
+        onClose();
+      } else if (result.error) {
+        setError(result.error);
+      }
     } finally {
       setBusy(false);
     }
@@ -137,7 +203,7 @@ function ComposeForm({
     setBusy(true);
     setError(null);
     try {
-      const ok = await onSaveDraft({
+      const result = await onSaveDraft({
         draftThreadId: initialDraft?.id ?? null,
         opportunityId: opportunityId === "none" ? null : opportunityId,
         to: parseEmailList(toEmail),
@@ -146,7 +212,11 @@ function ComposeForm({
         subject: subject.trim() || "(no subject)",
         body: body.trim(),
       });
-      if (ok) onClose();
+      if (result.ok) {
+        onClose();
+      } else if (result.error) {
+        setError(result.error);
+      }
     } finally {
       setBusy(false);
     }
@@ -216,8 +286,37 @@ function ComposeForm({
       }}
       className="flex flex-col"
     >
+      {!canSendViaGmail ? (
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangleIcon className="size-3.5 shrink-0" />
+            <span>
+              {gmail.status !== "connected"
+                ? "Connect Gmail first to send emails. You can still save a draft."
+                : `Gmail is in ${gmail.permissionScope} mode — upgrade to Full Send to send directly.`}
+            </span>
+          </span>
+          <button
+            type="button"
+            disabled={connectingGmail}
+            onClick={() => void handleConnectGmail()}
+            className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-sm bg-primary px-2 font-mono text-[10px] font-medium uppercase tracking-wider text-primary-foreground hover:opacity-90 disabled:opacity-50"
+          >
+            {connectingGmail ? (
+              <Loader2Icon className="size-3 animate-spin" />
+            ) : (
+              <LinkIcon className="size-3" />
+            )}
+            {gmail.status !== "connected" ? "Connect Gmail" : "Upgrade"}
+          </button>
+        </div>
+      ) : null}
+
       {error ? (
-        <div className="mb-2 rounded-sm border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+        <div
+          role="alert"
+          className="mb-2 rounded-sm border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+        >
           {error}
         </div>
       ) : null}
@@ -386,19 +485,25 @@ function ComposeForm({
               >
                 Upload from computer…
               </DropdownMenuItem>
-              {quickAttachments.map((att) => (
-                <DropdownMenuItem
-                  key={att.id}
-                  className="cursor-pointer text-xs"
-                  onClick={() =>
-                    setAttachments((prev) =>
-                      prev.some((a) => a.id === att.id) ? prev : [...prev, att]
-                    )
-                  }
-                >
-                  <span className="truncate">{att.name}</span>
-                </DropdownMenuItem>
-              ))}
+              {quickAttachments.length > 0 ? (
+                quickAttachments.map((att) => (
+                  <DropdownMenuItem
+                    key={att.id}
+                    className="cursor-pointer text-xs"
+                    onClick={() =>
+                      setAttachments((prev) =>
+                        prev.some((a) => a.id === att.id) ? prev : [...prev, att]
+                      )
+                    }
+                  >
+                    <span className="truncate">{att.name}</span>
+                  </DropdownMenuItem>
+                ))
+              ) : (
+                <div className="px-2 py-1.5 text-[11px] text-muted-foreground">
+                  No saved resumes yet — upload from computer above.
+                </div>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
 
@@ -439,7 +544,8 @@ function ComposeForm({
 
           <button
             type="submit"
-            disabled={busy || !toEmail.trim() || !body.trim()}
+            disabled={busy || !canSendViaGmail || !toEmail.trim() || !body.trim()}
+            title={!canSendViaGmail ? "Connect Gmail first to send" : undefined}
             className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-sm bg-primary px-3 font-mono text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {busy ? (
@@ -459,6 +565,7 @@ export function ComposeDialog({
   open,
   initialDraft,
   initialPreset,
+  gmail,
   opportunities,
   quickAttachments,
   timezone,
@@ -469,12 +576,15 @@ export function ComposeDialog({
   open: boolean;
   initialDraft: InboxThreadView | null;
   initialPreset?: ComposePreset | null;
+  gmail: GmailHealthView;
   opportunities: OpportunitySummaryOption[];
   quickAttachments: QuickAttachmentOption[];
   timezone: string;
   onClose: () => void;
-  onSend: (payload: ComposeSendPayload) => Promise<boolean>;
-  onSaveDraft: (payload: Omit<ComposeSendPayload, "scheduledFor" | "attachments">) => Promise<boolean>;
+  onSend: (payload: ComposeSendPayload) => Promise<ComposeActionResult>;
+  onSaveDraft: (
+    payload: Omit<ComposeSendPayload, "scheduledFor" | "attachments">
+  ) => Promise<ComposeActionResult>;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -526,6 +636,7 @@ export function ComposeDialog({
           }
           initialDraft={initialDraft}
           initialPreset={initialPreset}
+          gmail={gmail}
           opportunities={opportunities}
           quickAttachments={quickAttachments}
           timezone={timezone}

@@ -28,8 +28,18 @@ export async function POST(request: Request) {
     );
   }
 
-  const { baseVariantId, opportunityId, discoveredJobId, tweakIds } =
-    parsed.data;
+  const {
+    baseVariantId,
+    opportunityId,
+    discoveredJobId,
+    customJob,
+    tweakIds,
+    customTweaks,
+  } = parsed.data;
+
+  const isCustomApply = Boolean(
+    customJob && !opportunityId && !discoveredJobId && customTweaks?.length
+  );
 
   const [baseRes, tweaksRes] = await Promise.all([
     supabase
@@ -38,12 +48,14 @@ export async function POST(request: Request) {
       .eq("id", baseVariantId)
       .eq("user_id", user.id)
       .maybeSingle(),
-    supabase
-      .from("resume_tailoring_suggestions")
-      .select("*")
-      .eq("user_id", user.id)
-      .eq("base_variant_id", baseVariantId)
-      .in("id", tweakIds),
+    !isCustomApply && tweakIds && tweakIds.length > 0
+      ? supabase
+          .from("resume_tailoring_suggestions")
+          .select("*")
+          .eq("user_id", user.id)
+          .eq("base_variant_id", baseVariantId)
+          .in("id", tweakIds)
+      : Promise.resolve({ data: [] }),
   ]);
 
   if (!baseRes.data) {
@@ -53,9 +65,14 @@ export async function POST(request: Request) {
     );
   }
 
-  const selectedTweaks = (tweaksRes.data ?? []).map((row) =>
-    mapTweakRow(row as Record<string, unknown>)
-  );
+  const selectedTweaks = isCustomApply
+    ? (customTweaks ?? []).map((tw) => ({
+        ...tw,
+        status: "pending" as const,
+      }))
+    : (tweaksRes.data ?? []).map((row) =>
+        mapTweakRow(row as Record<string, unknown>)
+      );
   if (selectedTweaks.length === 0) {
     return NextResponse.json(
       { error: "No matching tailoring suggestions found to apply." },
@@ -68,8 +85,8 @@ export async function POST(request: Request) {
   );
 
   // Resolve target company/title (only persist owned target IDs)
-  let targetCompany = "Target Company";
-  let targetRoleTitle = "Executive Assistant";
+  let targetCompany = customJob?.company?.trim() || "Target Company";
+  let targetRoleTitle = customJob?.title?.trim() || "Executive Assistant";
   let resolvedOpportunityId: string | null = null;
   let resolvedDiscoveredJobId: string | null = null;
 
@@ -113,20 +130,24 @@ export async function POST(request: Request) {
   const merged = applyTweaksToVariant(baseVariant, selectedTweaks);
 
   // Count prior tailored versions for this target
-  let priorQuery = supabase
-    .from("resume_variants")
-    .select("id", { count: "exact", head: true })
-    .eq("user_id", user.id);
+  let priorCount = 0;
+  if (resolvedOpportunityId || resolvedDiscoveredJobId) {
+    let priorQuery = supabase
+      .from("resume_variants")
+      .select("id", { count: "exact", head: true })
+      .eq("user_id", user.id);
 
-  if (resolvedOpportunityId) {
-    priorQuery = priorQuery.eq("target_opportunity_id", resolvedOpportunityId);
-  } else if (resolvedDiscoveredJobId) {
-    priorQuery = priorQuery.eq(
-      "target_discovered_job_id",
-      resolvedDiscoveredJobId
-    );
+    if (resolvedOpportunityId) {
+      priorQuery = priorQuery.eq("target_opportunity_id", resolvedOpportunityId);
+    } else if (resolvedDiscoveredJobId) {
+      priorQuery = priorQuery.eq(
+        "target_discovered_job_id",
+        resolvedDiscoveredJobId
+      );
+    }
+    const { count } = await priorQuery;
+    priorCount = count ?? 0;
   }
-  const { count: priorCount } = await priorQuery;
 
   const companySlug =
     targetCompany
@@ -228,15 +249,17 @@ export async function POST(request: Request) {
     },
   });
 
-  // Mark applied tweaks
-  await supabase
-    .from("resume_tailoring_suggestions")
-    .update({ status: "applied", applied_variant_id: created.id })
-    .eq("user_id", user.id)
-    .in(
-      "id",
-      selectedTweaks.map((t) => t.id)
-    );
+  // Mark applied tweaks (only for persisted DB suggestions)
+  if (!isCustomApply && selectedTweaks.length > 0) {
+    await supabase
+      .from("resume_tailoring_suggestions")
+      .update({ status: "applied", applied_variant_id: created.id })
+      .eq("user_id", user.id)
+      .in(
+        "id",
+        selectedTweaks.map((t) => t.id)
+      );
+  }
 
   // Link opportunity.tailored_resume_id and log activity
   if (resolvedOpportunityId) {

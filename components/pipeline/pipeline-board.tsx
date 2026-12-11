@@ -565,7 +565,7 @@ export function PipelineBoard({
             orderedIdsInStage: moveMeta.orderedIdsInStage,
           }),
         });
-        const data = (await res.json()) as {
+        const data = (await res.json().catch(() => ({}))) as {
           card?: PipelineCard;
           reindexed?: boolean;
           error?: string;
@@ -581,7 +581,7 @@ export function PipelineBoard({
           // Reload full board positions when a column was re-indexed
           const refreshed = await fetch("/api/opportunities");
           if (refreshed.ok) {
-            const payload = (await refreshed.json()) as {
+            const payload = (await refreshed.json().catch(() => ({}))) as {
               cards?: PipelineCard[];
             };
             if (payload.cards) {
@@ -642,8 +642,11 @@ export function PipelineBoard({
           method: "DELETE",
         });
         if (!res.ok) {
+          const data = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
           setCards(snapshot);
-          setBoardError("Could not delete opportunity.");
+          setBoardError(data.error || "Could not delete opportunity.");
           return;
         }
         if (target) {
@@ -1143,13 +1146,13 @@ export function PipelineBoard({
         {bucketCards.length === 0 ? (
           <div
             className={cn(
-              "flex min-h-[64px] flex-1 items-center justify-center rounded-lg text-xs transition-colors",
+              "flex min-h-[72px] flex-1 items-center justify-center rounded-lg border border-dashed text-[11px] transition-colors",
               isDropHere
-                ? "border border-dashed border-primary/45 text-primary"
-                : "text-muted-foreground/30"
+                ? "border-primary/45 bg-primary/5 font-medium text-primary"
+                : "border-border/40 text-muted-foreground/35"
             )}
           >
-            {isDropHere ? stage : "—"}
+            {isDropHere ? `Drop in ${stage}` : "No roles"}
           </div>
         ) : (
           <>
@@ -1228,7 +1231,10 @@ export function PipelineBoard({
       )}
 
       {boardError && (
-        <div className="flex items-center justify-between border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive md:px-6">
+        <div
+          role="alert"
+          className="flex items-center justify-between border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive md:px-6"
+        >
           <span>{boardError}</span>
           <button
             type="button"
@@ -1236,6 +1242,34 @@ export function PipelineBoard({
             className="cursor-pointer font-medium hover:underline"
           >
             Dismiss
+          </button>
+        </div>
+      )}
+
+      {cards.length > 0 && visibleCards.length === 0 && (
+        <div className="flex items-center justify-between border-b border-border/60 bg-muted/30 px-4 py-2 text-xs text-muted-foreground md:px-6">
+          <span>
+            All {cards.length} opportunit{cards.length === 1 ? "y is" : "ies are"}{" "}
+            hidden by active filters.
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              setFilters({
+                query: "",
+                remotes: [],
+                priorities: [],
+                compRange: null,
+                signals: [],
+                stages: [],
+                tracks: [],
+                tiers: [],
+                remoteVerifications: [],
+              })
+            }
+            className="cursor-pointer font-medium text-primary hover:underline"
+          >
+            Reset filters
           </button>
         </div>
       )}

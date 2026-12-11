@@ -548,10 +548,10 @@ export async function loadDashboardData(): Promise<DashboardSnapshot> {
     prev30Denom
   );
 
-  // Follow-up adherence %: prefer rollup ratio, else active tasks/opportunities non-overdue ratio
+  // Follow-up adherence %: prefer rollup ratio, else active tasks/opportunities non-overdue ratio; null when no baseline exists yet
   const dbTasks = (tasksRes.data ?? []) as DbTaskRow[];
   const followUpTasks = dbTasks.filter((t) => t.category === "Follow-up");
-  let followUpAdherencePct = 0;
+  let followUpAdherencePct: number | null = null;
   if (wCurr30.due > 0) {
     followUpAdherencePct = Math.min(
       100,
@@ -575,6 +575,7 @@ export async function loadDashboardData(): Promise<DashboardSnapshot> {
 
   const kpis: DashboardKpis = {
     applications7d: Math.max(apps7d, wCurr7.apps),
+    applications30d: Math.max(apps30d, wCurr30.apps),
     applicationsChange7d: pctDelta(
       Math.max(apps7d, wCurr7.apps),
       Math.max(appsPrev7d, wPrev7.apps)
@@ -584,6 +585,7 @@ export async function loadDashboardData(): Promise<DashboardSnapshot> {
       Math.max(appsPrev30d, wPrev30.apps)
     ),
     outboundSent7d: Math.max(outbound7d, wCurr7.outreach),
+    outboundSent30d: Math.max(outbound30d, wCurr30.outreach),
     outboundChange7d: pctDelta(
       Math.max(outbound7d, wCurr7.outreach),
       Math.max(outboundPrev7d, wPrev7.outreach)
@@ -803,6 +805,7 @@ export async function loadDashboardData(): Promise<DashboardSnapshot> {
     serverNowIso: now.toISOString(),
     kpis,
     goals: {
+      hasGoals: weeklyGoalSummary.hasGoals,
       overallPct: weeklyGoalSummary.overallPct,
       weeklyApps: weeklyGoalSummary.weeklyApps,
       weeklyOutbound: weeklyGoalSummary.weeklyOutbound,

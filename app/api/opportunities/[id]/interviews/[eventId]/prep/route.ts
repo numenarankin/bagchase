@@ -210,10 +210,16 @@ export async function POST(_request: Request, context: RouteParams) {
       system: systemPrompt,
       prompt: userPrompt,
       temperature: 0.35,
-      maxOutputTokens: 2000,
+      maxOutputTokens: 6144,
     });
 
     const briefMarkdown = result.text.trim();
+    if (!briefMarkdown) {
+      return NextResponse.json(
+        { error: "AI returned an empty prep brief. Please try again." },
+        { status: 502 }
+      );
+    }
 
     const { data: updated, error: updateErr } = await supabase
       .from("interview_events")

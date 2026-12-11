@@ -35,8 +35,10 @@ export async function PATCH(request: Request) {
   if (input.avoidPhrases !== undefined) {
     const { error } = await supabase
       .from("search_configs")
-      .update({ avoid_phrases: input.avoidPhrases })
-      .eq("user_id", user.id);
+      .upsert(
+        { user_id: user.id, avoid_phrases: input.avoidPhrases },
+        { onConflict: "user_id" }
+      );
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 500 });
     }

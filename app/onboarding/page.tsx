@@ -15,7 +15,9 @@ import {
   DEFAULT_EA_DREAM_JOB_PROMPT,
   DEFAULT_RUBRIC,
   dreamJobRubricSchema,
-  type CandidateAffiliations,
+  extractResumeExperienceRows,
+  normalizeCandidateAffiliations,
+  normalizeOnboardingApplicationProfile,
   type OnboardingInitialState,
 } from "@/components/onboarding/types";
 
@@ -196,14 +198,10 @@ async function OnboardingLoader({ searchParams }: OnboardingPageProps) {
       headline: profile?.headline || "Executive Assistant",
       location: profile?.location ?? "",
       timezone: profile?.timezone || "America/Chicago",
-      affiliations:
-        (profile?.affiliations as CandidateAffiliations | null) ??
-        DEFAULT_AFFILIATIONS,
-      applicationProfile: {
-        ...DEFAULT_APPLICATION_PROFILE,
-        ...((profile?.application_profile as Record<string, unknown> | null) ??
-          {}),
-      },
+      affiliations: normalizeCandidateAffiliations(profile?.affiliations),
+      applicationProfile: normalizeOnboardingApplicationProfile(
+        profile?.application_profile
+      ),
     },
     dreamJob: {
       prompt: config?.dream_job_prompt || DEFAULT_EA_DREAM_JOB_PROMPT,
@@ -224,18 +222,24 @@ async function OnboardingLoader({ searchParams }: OnboardingPageProps) {
       configVersion: config?.config_version ?? 1,
     },
     resume: resume
-      ? {
-          id: resume.id,
-          name: resume.name,
-          version: resume.version,
-          headline: resume.headline,
-          experienceCount: Array.isArray(resume.experience)
-            ? resume.experience.length
-            : 0,
-          skillCount: Array.isArray(resume.skills) ? resume.skills.length : 0,
-          sourceFileName: resume.source_file_name,
-          hasRawText: Boolean(resume.raw_text),
-        }
+      ? (() => {
+          const experienceRows = extractResumeExperienceRows(resume.experience);
+          const skillsList = Array.isArray(resume.skills)
+            ? resume.skills.filter((s): s is string => typeof s === "string")
+            : [];
+          return {
+            id: resume.id,
+            name: resume.name,
+            version: resume.version,
+            headline: resume.headline,
+            experienceCount: experienceRows.length,
+            skillCount: skillsList.length,
+            sourceFileName: resume.source_file_name,
+            hasRawText: Boolean(resume.raw_text),
+            experience: experienceRows,
+            skills: skillsList.slice(0, 12),
+          };
+        })()
       : null,
     connections: {
       importedCount: contactsCountRes.count ?? 0,

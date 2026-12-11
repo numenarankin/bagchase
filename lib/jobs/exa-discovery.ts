@@ -16,17 +16,25 @@ import { assertSafeExternalUrlResolved } from "@/lib/security/encryption";
 import { recordExternalApiUsage } from "@/lib/usage/ledger";
 
 export const EXA_ATS_DOMAINS = [
+  "myworkdayjobs.com",
+  "icims.com",
+  "ultipro.com",
+  "ukg.net",
+  "taleo.net",
+  "workforcenow.adp.com",
+  "paycomonline.net",
+  "recruiting.paylocity.com",
+  "dayforcehcm.com",
+  "jobs.smartrecruiters.com",
+  "jobs.jobvite.com",
+  "bamboohr.com",
+  "apply.workable.com",
   "boards.greenhouse.io",
   "job-boards.greenhouse.io",
   "jobs.ashbyhq.com",
   "jobs.lever.co",
-  "apply.workable.com",
-  "bamboohr.com",
   "jobs.rippling.com",
   "ats.rippling.com",
-  "jobs.smartrecruiters.com",
-  "myworkdayjobs.com",
-  "jobs.jobvite.com",
 ];
 
 function getExaClient(): Exa | null {
@@ -134,17 +142,15 @@ export async function searchExaAtsDomains(params: {
   const jobs: RawCandidateJob[] = [];
   const queriesExecuted: string[] = [];
 
-  for (const query of queries) {
-    try {
+  const settled = await Promise.allSettled(
+    queries.map(async (query) => {
       const response = await exa.searchAndContents(query, {
         type: "auto",
-        numResults: params.numResultsPerQuery ?? 8,
+        numResults: params.numResultsPerQuery ?? 20,
         includeDomains: EXA_ATS_DOMAINS,
-        startPublishedDate: isoDaysAgo(params.daysBack ?? 14),
-        text: { maxCharacters: 4500 },
+        startPublishedDate: isoDaysAgo(params.daysBack ?? 21),
+        text: { maxCharacters: 3200 },
       });
-
-      queriesExecuted.push(query);
 
       void recordExternalApiUsage({
         userId: params.userId ?? null,
@@ -155,34 +161,16 @@ export async function searchExaAtsDomains(params: {
         metadata: { query, resultsCount: response.results.length },
       });
 
+      const queryJobs: RawCandidateJob[] = [];
       for (const item of response.results) {
         if (!item.url) continue;
 
-        // If it's a direct Greenhouse/Ashby/Lever posting, hydrate structured JSON directly
         const ats = parseAtsBoardUrl(item.url);
-        if (
-          ats &&
-          ats.externalJobId &&
-          (ats.provider === "greenhouse" ||
-            ats.provider === "ashby" ||
-            ats.provider === "lever")
-        ) {
-          const hydrated = await hydrateSingleAtsJobUrl(item.url);
-          if (hydrated) {
-            jobs.push({
-              ...hydrated,
-              discoveryChannel: "exa_ats",
-              exaDocumentId: item.id ?? null,
-            });
-            continue;
-          }
-        }
-
         const text = typeof item.text === "string" ? item.text : "";
         const guessed = guessTitleAndCompanyFromResult(item.title ?? "", item.url);
         const comp = extractCompFromText(text);
 
-        jobs.push({
+        queryJobs.push({
           canonicalUrl: canonicalizeJobUrl(item.url),
           applyUrl: item.url,
           externalJobId: ats?.externalJobId ?? null,
@@ -206,8 +194,14 @@ export async function searchExaAtsDomains(params: {
           exaDocumentId: item.id ?? null,
         });
       }
-    } catch {
-      // Isolate individual Exa query failures
+      return { query, jobs: queryJobs };
+    })
+  );
+
+  for (const r of settled) {
+    if (r.status === "fulfilled") {
+      queriesExecuted.push(r.value.query);
+      jobs.push(...r.value.jobs);
     }
   }
 
@@ -242,13 +236,13 @@ export async function searchExaDreamJobSemantic(params: {
   const jobs: RawCandidateJob[] = [];
   const queriesExecuted: string[] = [];
 
-  for (const query of effectiveQueries) {
-    try {
+  const settled = await Promise.allSettled(
+    effectiveQueries.map(async (query) => {
       const response = await exa.searchAndContents(
         `${query} careers job posting remote`,
         {
           type: "neural",
-          numResults: params.numResults ?? 8,
+          numResults: params.numResults ?? 20,
           startPublishedDate: isoDaysAgo(params.daysBack ?? 21),
           excludeDomains: [
             "glassdoor.com",
@@ -258,11 +252,9 @@ export async function searchExaDreamJobSemantic(params: {
             "quora.com",
             "youtube.com",
           ],
-          text: { maxCharacters: 4500 },
+          text: { maxCharacters: 3200 },
         }
       );
-
-      queriesExecuted.push(query);
 
       void recordExternalApiUsage({
         userId: params.userId ?? null,
@@ -273,13 +265,14 @@ export async function searchExaDreamJobSemantic(params: {
         metadata: { query, resultsCount: response.results.length },
       });
 
+      const queryJobs: RawCandidateJob[] = [];
       for (const item of response.results) {
         if (!item.url) continue;
         const text = typeof item.text === "string" ? item.text : "";
         const guessed = guessTitleAndCompanyFromResult(item.title ?? "", item.url);
         const comp = extractCompFromText(text);
 
-        jobs.push({
+        queryJobs.push({
           canonicalUrl: canonicalizeJobUrl(item.url),
           applyUrl: item.url,
           sourceKind: "job_posting",
@@ -302,8 +295,14 @@ export async function searchExaDreamJobSemantic(params: {
           exaDocumentId: item.id ?? null,
         });
       }
-    } catch {
-      // Isolate individual query failures
+      return { query, jobs: queryJobs };
+    })
+  );
+
+  for (const r of settled) {
+    if (r.status === "fulfilled") {
+      queriesExecuted.push(r.value.query);
+      jobs.push(...r.value.jobs);
     }
   }
 

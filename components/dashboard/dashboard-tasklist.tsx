@@ -2,7 +2,7 @@
 
 import { useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { CheckIcon, Trash2Icon } from "lucide-react";
+import { CheckIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import {
   Table,
   TableBody,
@@ -21,6 +21,7 @@ export function DashboardTasklist({
   tasks,
   adding,
   pending = false,
+  onStartAdd,
   onCancelAdd,
   onToggleTask,
   onAddTask,
@@ -29,18 +30,20 @@ export function DashboardTasklist({
   tasks: DashboardTask[];
   adding: boolean;
   pending?: boolean;
+  onStartAdd?: () => void;
   onCancelAdd: () => void;
   onToggleTask: (id: string) => void;
   onAddTask: (input: {
     title: string;
     company: string;
     duePreset: DuePreset;
-  }) => void;
+  }) => Promise<boolean> | boolean;
   onDeleteTask: (id: string) => void;
 }) {
   const [draftTitle, setDraftTitle] = useState("");
   const [draftCompany, setDraftCompany] = useState("");
   const [draftDue, setDraftDue] = useState<DuePreset>("Today");
+  const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const orderedTasks = useMemo(
@@ -61,16 +64,23 @@ export function DashboardTasklist({
     onCancelAdd();
   }
 
-  function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     const title = draftTitle.trim();
-    if (!title) return;
-    onAddTask({
-      title,
-      company: draftCompany.trim(),
-      duePreset: draftDue,
-    });
-    resetDraft();
+    if (!title || submitting) return;
+    setSubmitting(true);
+    try {
+      const ok = await onAddTask({
+        title,
+        company: draftCompany.trim(),
+        duePreset: draftDue,
+      });
+      if (ok) {
+        resetDraft();
+      }
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   return (
@@ -141,15 +151,16 @@ export function DashboardTasklist({
                 <div className="inline-flex items-center gap-3 border-l border-border/60 pl-3">
                   <button
                     type="submit"
-                    disabled={!draftTitle.trim() || pending}
+                    disabled={!draftTitle.trim() || pending || submitting}
                     className="cursor-pointer font-mono text-[11px] font-medium uppercase tracking-wider text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    Add
+                    {submitting ? "Adding…" : "Add"}
                   </button>
                   <button
                     type="button"
+                    disabled={submitting}
                     onClick={resetDraft}
-                    className="cursor-pointer font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
+                    className="cursor-pointer font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground disabled:opacity-40"
                   >
                     Cancel
                   </button>
@@ -159,13 +170,27 @@ export function DashboardTasklist({
           </TableRow>
         ) : null}
 
-        {orderedTasks.length === 0 ? (
+        {orderedTasks.length === 0 && !adding ? (
           <TableRow className="hover:bg-transparent">
             <TableCell
               colSpan={5}
-              className="h-24 text-center text-xs text-muted-foreground"
+              className="py-10 text-center text-xs text-muted-foreground"
             >
-              No open tasks. Follow-up nudges and manual tasks appear here.
+              <div className="flex flex-col items-center justify-center gap-2.5">
+                <span>
+                  No open tasks. Follow-up nudges and manual tasks appear here.
+                </span>
+                {onStartAdd ? (
+                  <button
+                    type="button"
+                    onClick={onStartAdd}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-[0.15rem] border border-border/70 px-2.5 py-1 font-mono text-[10px] font-medium uppercase tracking-wider text-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                  >
+                    <PlusIcon className="size-3" />
+                    Add task
+                  </button>
+                ) : null}
+              </div>
             </TableCell>
           </TableRow>
         ) : (
@@ -230,10 +255,11 @@ export function DashboardTasklist({
               <TableCell className="px-0 text-right">
                 <button
                   type="button"
+                  disabled={pending}
                   aria-label={`Delete task "${task.title}"`}
                   title="Delete task"
                   onClick={() => onDeleteTask(task.id)}
-                  className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/50 opacity-0 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                  className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/60 opacity-45 transition-all hover:bg-muted hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-20"
                 >
                   <Trash2Icon className="size-3" />
                 </button>

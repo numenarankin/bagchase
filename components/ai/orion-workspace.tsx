@@ -75,6 +75,7 @@ export function OrionWorkspace({
     null
   );
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [searchingHistory, setSearchingHistory] = useState(false);
   const [searchResults, setSearchResults] = useState<OrionConversation[] | null>(
@@ -83,6 +84,16 @@ export function OrionWorkspace({
   const [resolvingProposalIds, setResolvingProposalIds] = useState<Set<string>>(
     () => new Set()
   );
+
+  // Maps conversation IDs to stable React keys so promoting a draft conversation
+  // to a persisted DB UUID never unmounts OrionChat mid-stream.
+  const uiKeyMapRef = useRef<Map<string, string>>(new Map());
+  const getUiKey = useCallback((convId: string) => {
+    const existing = uiKeyMapRef.current.get(convId);
+    if (existing) return existing;
+    uiKeyMapRef.current.set(convId, convId);
+    return convId;
+  }, []);
 
   const abortRef = useRef<AbortController | null>(null);
   const lastSendPayloadRef = useRef<OrionSendMessagePayload | null>(null);
@@ -168,11 +179,26 @@ export function OrionWorkspace({
       }
 
       if (target && !target.isDraft) {
+        setWorkspaceError(null);
         setDeletingId(id);
         try {
-          await fetch(`/api/ai/conversations/${id}`, { method: "DELETE" });
+          const res = await fetch(`/api/ai/conversations/${id}`, {
+            method: "DELETE",
+          });
+          if (!res.ok) {
+            const data = (await res.json().catch(() => ({}))) as {
+              error?: string;
+            };
+            setWorkspaceError(
+              data.error ?? "Failed to delete conversation. Please try again."
+            );
+            return;
+          }
         } catch {
-          // Proceed with local cleanup if request fails
+          setWorkspaceError(
+            "Network error while deleting conversation. Please try again."
+          );
+          return;
         } finally {
           setDeletingId((curr) => (curr === id ? null : curr));
         }
@@ -298,6 +324,9 @@ export function OrionWorkspace({
           const createdConv = createData.conversation;
           targetConversationId = createdConv.id;
           const oldDraftId = active.id;
+          // Preserve the same React component instance key across draft -> UUID promotion
+          const stableKey = getUiKey(oldDraftId);
+          uiKeyMapRef.current.set(targetConversationId, stableKey);
           setConversations((prev) =>
             prev.map((c) =>
               c.id === oldDraftId
@@ -311,7 +340,41 @@ export function OrionWorkspace({
             )
           );
           setActiveId(targetConversationId);
-        } catch {
+        } catch (err) {
+          const errMsg =
+            err instanceof Error
+              ? err.message
+              : "Network error while starting conversation.";
+          const tempUserId = nextId("user");
+          const tempAsstId = nextId("asst");
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === active.id
+                ? {
+                    ...c,
+                    messages: [
+                      ...c.messages,
+                      {
+                        id: tempUserId,
+                        role: "user",
+                        text: payload.text,
+                        attachments: payload.attachments,
+                        contextItems: payload.contextItems,
+                        createdAt: now,
+                      },
+                      {
+                        id: tempAsstId,
+                        role: "assistant",
+                        text: "",
+                        status: "error",
+                        errorMessage: errMsg,
+                        createdAt: now + 1,
+                      },
+                    ],
+                  }
+                : c
+            )
+          );
           return;
         }
       }
@@ -540,7 +603,7 @@ export function OrionWorkspace({
         setStreaming(false);
       }
     },
-    [active, nextId, streaming]
+    [active, getUiKey, nextId, streaming]
   );
 
   const handleRetryLast = useCallback(() => {
@@ -555,11 +618,36 @@ export function OrionWorkspace({
       proposalId: string,
       targetStatus: "approved" | "dismissed" | "pending"
     ) => {
+      const targetConvId = activeId;
       setResolvingProposalIds((prev) => {
         const next = new Set(prev);
         next.add(proposalId);
         return next;
       });
+
+      const patchProposal = (
+        updater: (p: OrionActionProposal) => OrionActionProposal
+      ) => {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === targetConvId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === messageId
+                      ? {
+                          ...m,
+                          proposals: (m.proposals ?? []).map((p) =>
+                            p.id === proposalId ? updater(p) : p
+                          ),
+                        }
+                      : m
+                  ),
+                }
+              : c
+          )
+        );
+      };
 
       try {
         const res = await fetch(`/api/ai/proposals/${proposalId}/resolve`, {
@@ -575,80 +663,20 @@ export function OrionWorkspace({
 
         if (data.proposal) {
           const updatedProposal = data.proposal;
-          setConversations((prev) =>
-            prev.map((c) =>
-              c.id === activeId
-                ? {
-                    ...c,
-                    messages: c.messages.map((m) =>
-                      m.id === messageId
-                        ? {
-                            ...m,
-                            proposals: (m.proposals ?? []).map((p) =>
-                              p.id === proposalId ? updatedProposal : p
-                            ),
-                          }
-                        : m
-                    ),
-                  }
-                : c
-            )
-          );
+          patchProposal(() => updatedProposal);
         } else if (!res.ok) {
-          setConversations((prev) =>
-            prev.map((c) =>
-              c.id === activeId
-                ? {
-                    ...c,
-                    messages: c.messages.map((m) =>
-                      m.id === messageId
-                        ? {
-                            ...m,
-                            proposals: (m.proposals ?? []).map((p) =>
-                              p.id === proposalId
-                                ? {
-                                    ...p,
-                                    status: "failed",
-                                    errorMessage:
-                                      data.error ?? "Failed to resolve proposal.",
-                                  }
-                                : p
-                            ),
-                          }
-                        : m
-                    ),
-                  }
-                : c
-            )
-          );
+          patchProposal((p) => ({
+            ...p,
+            status: "failed",
+            errorMessage: data.error ?? "Failed to resolve proposal.",
+          }));
         }
       } catch {
-        setConversations((prev) =>
-          prev.map((c) =>
-            c.id === activeId
-              ? {
-                  ...c,
-                  messages: c.messages.map((m) =>
-                    m.id === messageId
-                      ? {
-                          ...m,
-                          proposals: (m.proposals ?? []).map((p) =>
-                            p.id === proposalId
-                              ? {
-                                  ...p,
-                                  status: "failed",
-                                  errorMessage:
-                                    "Network error while resolving proposal.",
-                                }
-                              : p
-                          ),
-                        }
-                      : m
-                  ),
-                }
-              : c
-          )
-        );
+        patchProposal((p) => ({
+          ...p,
+          status: "failed",
+          errorMessage: "Network error while resolving proposal.",
+        }));
       } finally {
         setResolvingProposalIds((prev) => {
           const next = new Set(prev);
@@ -680,10 +708,25 @@ export function OrionWorkspace({
         loading={searchingHistory}
         deletingId={deletingId}
       />
-      <div className="relative flex min-w-0 flex-1">
+      <div className="relative flex min-w-0 flex-1 flex-col">
+        {workspaceError ? (
+          <div
+            role="alert"
+            className="flex shrink-0 items-center justify-between gap-3 border-b border-destructive/40 bg-destructive/10 px-4 py-2 text-xs text-foreground"
+          >
+            <span>{workspaceError}</span>
+            <button
+              type="button"
+              onClick={() => setWorkspaceError(null)}
+              className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
+            >
+              Dismiss
+            </button>
+          </div>
+        ) : null}
         {active && (
           <OrionChat
-            key={active.id}
+            key={getUiKey(active.id)}
             conversation={active}
             contextOptions={contextOptions}
             starterPrompts={starterPrompts}

@@ -1,3 +1,5 @@
+import type { ApplicationProfile } from "@/lib/applications/types";
+
 export type ResumeArchetype = string;
 
 export interface ResumeExperience {
@@ -189,6 +191,7 @@ export interface ResumesWorkspaceData {
   authenticated: boolean;
   openRouterConfigured: boolean;
   profile: CandidateProfileSummary;
+  applicationProfile?: ApplicationProfile;
   tailoringAggressiveness: "light" | "targeted" | "deep";
   variants: ResumeVariant[];
   contextItems: CandidateContextItem[];

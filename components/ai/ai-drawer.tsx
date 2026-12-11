@@ -27,6 +27,7 @@ import { OrionMarkdown } from "@/components/ai/orion-markdown";
 import { consumeOrionSseStream } from "@/components/ai/orion-sse";
 import { SparkleIcon } from "@/components/ai/sparkle-icon";
 import { useAiDrawer } from "@/components/ai/ai-drawer-context";
+import { useTextareaAutoGrow } from "@/components/ai/use-composer-shape";
 import type {
   DrawerContextPayload,
   OrionActionProposal,
@@ -111,14 +112,22 @@ function OrionSidekickPanel({
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [drawerNotice, setDrawerNotice] = useState<string | null>(null);
   const [resolvingProposalIds, setResolvingProposalIds] = useState<Set<string>>(
     () => new Set()
   );
 
   const seqRef = useRef(1);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const hydratedMessagesOnceRef = useRef(false);
+
+  useTextareaAutoGrow({
+    textareaRef,
+    value: input,
+    maxHeight: 112,
+  });
 
   // Lazily fetch live drawer context only when drawer is open
   useEffect(() => {
@@ -204,6 +213,7 @@ function OrionSidekickPanel({
       abortRef.current?.abort();
       setStreaming(false);
     }
+    setDrawerNotice(null);
     setResetting(true);
     try {
       const res = await fetch("/api/ai/drawer/reset", {
@@ -214,13 +224,24 @@ function OrionSidekickPanel({
       if (res.ok) {
         const data = (await res.json()) as { conversationId?: string };
         setConversationId(data.conversationId ?? null);
+        setMessages([]);
       } else {
+        const errData = (await res.json().catch(() => ({}))) as {
+          error?: string;
+        };
         setConversationId(null);
+        setMessages([]);
+        if (res.status !== 401 && res.status !== 503) {
+          setDrawerNotice(
+            errData.error ?? "Started a fresh local session (server reset failed)."
+          );
+        }
       }
     } catch {
       setConversationId(null);
-    } finally {
       setMessages([]);
+      setDrawerNotice("Started a fresh local session (network offline).");
+    } finally {
       setResetting(false);
     }
   }, [modelChoice, pathname, streaming]);
@@ -424,6 +445,23 @@ function OrionSidekickPanel({
         return next;
       });
 
+      const patchProposal = (
+        updater: (p: OrionActionProposal) => OrionActionProposal
+      ) => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  proposals: (m.proposals ?? []).map((p) =>
+                    p.id === proposalId ? updater(p) : p
+                  ),
+                }
+              : m
+          )
+        );
+      };
+
       try {
         const res = await fetch(`/api/ai/proposals/${proposalId}/resolve`, {
           method: "POST",
@@ -437,19 +475,20 @@ function OrionSidekickPanel({
 
         if (data.proposal) {
           const updatedProposal = data.proposal;
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === messageId
-                ? {
-                    ...m,
-                    proposals: (m.proposals ?? []).map((p) =>
-                      p.id === proposalId ? updatedProposal : p
-                    ),
-                  }
-                : m
-            )
-          );
+          patchProposal(() => updatedProposal);
+        } else if (!res.ok) {
+          patchProposal((p) => ({
+            ...p,
+            status: "failed",
+            errorMessage: data.error ?? "Failed to resolve proposal.",
+          }));
         }
+      } catch {
+        patchProposal((p) => ({
+          ...p,
+          status: "failed",
+          errorMessage: "Network error while resolving proposal.",
+        }));
       } finally {
         setResolvingProposalIds((prev) => {
           const next = new Set(prev);
@@ -525,6 +564,22 @@ function OrionSidekickPanel({
         )}
       </div>
 
+      {drawerNotice ? (
+        <div
+          role="status"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/35 bg-amber-500/10 px-3.5 py-1.5 text-[11px] text-foreground"
+        >
+          <span>{drawerNotice}</span>
+          <button
+            type="button"
+            onClick={() => setDrawerNotice(null)}
+            className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
+
       <div
         ref={scrollerRef}
         className="quiet-scrollbar min-h-0 flex-1 overflow-y-auto px-3.5 py-4"
@@ -583,8 +638,11 @@ function OrionSidekickPanel({
                 <span>
                   {contextData.counts.draftsReady} draft
                   {contextData.counts.draftsReady === 1 ? "" : "s"} ·{" "}
-                  {contextData.counts.repliesWaiting} reply
-                  {contextData.counts.repliesWaiting === 1 ? "" : "ies"} waiting
+                  {contextData.counts.repliesWaiting}{" "}
+                  {contextData.counts.repliesWaiting === 1
+                    ? "reply"
+                    : "replies"}{" "}
+                  waiting
                 </span>
               </div>
             )}
@@ -709,6 +767,7 @@ function OrionSidekickPanel({
       <div className="shrink-0 border-t border-border/70 bg-background p-3">
         <div className="flex flex-col gap-1.5 rounded-sm border border-border bg-card px-2.5 py-2 transition-colors focus-within:border-primary/50">
           <textarea
+            ref={textareaRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {

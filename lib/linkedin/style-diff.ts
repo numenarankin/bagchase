@@ -215,7 +215,7 @@ export async function analyzeAndLearnFromLinkedInEdit(
       system: systemPrompt,
       prompt: userPrompt,
       temperature: 0.2,
-      maxOutputTokens: 450,
+      maxOutputTokens: 4096,
     });
 
     const existingById = new Map(allRules.map((r) => [r.id, r]));

@@ -358,6 +358,7 @@ export async function parseResumeTextStructured(params: {
       feature: "resume_parse",
       userId,
       zdr: true,
+      maxOutputTokens: 4096,
       schema: parsedResumeAiSchema,
       schemaName: "ParsedResume",
       system: [

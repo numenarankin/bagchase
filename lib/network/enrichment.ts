@@ -354,6 +354,7 @@ export async function enrichCompanyDossier(
           "You extract truthful, concise executive outreach hooks and recent company signals from web snippets for a candidate targeting an Executive Assistant or operations role. Never invent funding rounds or news not present in the snippets.",
         prompt: `Company: ${company} (${domain})\n\nSnippets:\n${corpus.slice(0, 9000)}`,
         temperature: 0.1,
+        maxOutputTokens: 4096,
       });
 
       dossier = {
@@ -513,6 +514,7 @@ export async function discoverDecisionMakers(
             system: `You extract real decision-makers currently at ${company} from LinkedIn profile search snippets. Prioritize: 1) Target Executive (CEO/Founder/COO), 2) Chief of Staff / VP Operations / Hiring Manager, 3) Head of People / Talent / Recruiter. Extract ALL mentioned schools (including university acronyms like SMU), past employers, and location accurately so shared-affinity matching works. Never invent people or facts. title must be a concise job title only (max 120 chars, e.g. 'Founder & Managing Partner' or 'Chief of Staff'), never commentary or notes.`,
             prompt: `Target company: ${company}\nTarget role: ${roleHint}\nMax people: ${maxContacts}\n\nSnippets:\n${promptBody.slice(0, 12000)}`,
             temperature: 0.1,
+            maxOutputTokens: 4096,
           });
 
           for (const p of object.people.slice(0, maxContacts)) {

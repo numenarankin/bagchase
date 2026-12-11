@@ -21,6 +21,7 @@ import {
   Plus,
   ShieldAlert,
   Sparkles,
+  Trash2,
   Upload,
   UserCheck,
   Users,
@@ -30,11 +31,30 @@ import { TieLogo } from "@/components/brand/tie-logo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { signOutAction } from "@/app/auth/actions";
-import { parseLinkedInConnectionsCsv } from "@/components/onboarding/csv-parser";
+import { TIMEZONE_OPTIONS } from "@/lib/config/data";
+import {
+  parseLinkedInConnectionsCsv,
+  type ParsedLinkedInContact,
+} from "@/components/onboarding/csv-parser";
 import {
   buildDeterministicRubric,
   type ApplicationProfile,
@@ -86,6 +106,14 @@ function formatHourlyEstimate(annualUsd: number): string {
   if (!Number.isFinite(annualUsd) || annualUsd <= 0) return "$0/hr";
   const hourly = annualUsd / 2080;
   return `~$${hourly.toFixed(2)}/hr`;
+}
+
+function normalizeOptionalUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
 }
 
 function subscribeNoop() {
@@ -143,9 +171,10 @@ export function OnboardingWizard({
   const [w2FullTimeOnly, setW2FullTimeOnly] = React.useState(
     initialState.dreamJob.employmentTypes.includes("w2_full_time")
   );
-  const [compFloorUsd, setCompFloorUsd] = React.useState<number>(
-    initialState.dreamJob.compFloorUsd
+  const [compFloorInput, setCompFloorInput] = React.useState<string>(
+    String(initialState.dreamJob.compFloorUsd)
   );
+  const compFloorUsd = Math.max(0, Number.parseInt(compFloorInput, 10) || 0);
   const [rubric, setRubric] = React.useState<DreamJobRubric>(
     initialState.dreamJob.rubric
   );
@@ -168,11 +197,13 @@ export function OnboardingWizard({
     initialState.resume?.name || "Master EA Resume"
   );
   const [resumeFile, setResumeFile] = React.useState<File | null>(null);
+  const [resumeDragOver, setResumeDragOver] = React.useState(false);
   const [resumePasteText, setResumePasteText] = React.useState("");
   const [savedResume, setSavedResume] =
     React.useState<OnboardingResumeSummary | null>(initialState.resume);
   const [suggestedAffiliations, setSuggestedAffiliations] =
     React.useState<CandidateAffiliations | null>(null);
+  const resumeInputRef = React.useRef<HTMLInputElement | null>(null);
 
   // ── Step 3 State: Background & Affiliations ───────────────────────────────
   const [affiliations, setAffiliations] = React.useState<CandidateAffiliations>(
@@ -207,7 +238,13 @@ export function OnboardingWizard({
     timezoneOverride ??
     (initialState.profile.timezone === "America/Chicago" && detectedTimezone
       ? detectedTimezone
-      : initialState.profile.timezone);
+      : initialState.profile.timezone || "America/Chicago");
+  const timezoneOptions = React.useMemo(() => {
+    if (!timezone || TIMEZONE_OPTIONS.includes(timezone)) {
+      return TIMEZONE_OPTIONS;
+    }
+    return [timezone, ...TIMEZONE_OPTIONS];
+  }, [timezone]);
   const [appProfile, setAppProfile] = React.useState<ApplicationProfile>(
     initialState.profile.applicationProfile
   );
@@ -215,9 +252,12 @@ export function OnboardingWizard({
   // ── Step 5 State: LinkedIn Connections.csv ────────────────────────────────
   const [showCsvGuide, setShowCsvGuide] = React.useState(true);
   const [csvFile, setCsvFile] = React.useState<File | null>(null);
+  const [csvDragOver, setCsvDragOver] = React.useState(false);
+  const csvInputRef = React.useRef<HTMLInputElement | null>(null);
   const [csvPreview, setCsvPreview] = React.useState<{
     count: number;
     companies: number;
+    sampleContacts: ParsedLinkedInContact[];
   } | null>(null);
   const [csvImported, setCsvImported] = React.useState<{
     importedCount: number;
@@ -236,13 +276,20 @@ export function OnboardingWizard({
   const [dailySendLimit, setDailySendLimit] = React.useState<number>(
     initialState.gmail.dailySendLimit
   );
+  const [gmailError, setGmailError] = React.useState<string | null>(
+    gmailCallbackStatus === "error"
+      ? gmailCallbackReason ||
+          "Gmail connection was not completed. You can retry or skip for now."
+      : null
+  );
   const gmailConnected =
     initialState.gmail.status === "connected" ||
     gmailCallbackStatus === "connected";
 
-  function goToStep(nextStep: number) {
+  function goToStep(nextStep: number, preserveNotice?: string | null) {
     setError(null);
-    setNotice(null);
+    setGmailError(null);
+    setNotice(preserveNotice ?? null);
     const clamped = Math.min(Math.max(nextStep, 1), 6);
     setStep(clamped);
     if (typeof window !== "undefined") {
@@ -283,6 +330,13 @@ export function OnboardingWizard({
     setError(null);
     setNotice(null);
 
+    if (dreamJobPrompt.trim().length < 10) {
+      setError(
+        "Please describe your dream role in at least a sentence (10+ characters)."
+      );
+      return;
+    }
+
     const employmentTypes = w2FullTimeOnly
       ? ["w2_full_time"]
       : ["w2_full_time", "w2_part_time", "contract_1099"];
@@ -311,7 +365,7 @@ export function OnboardingWizard({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           step: "dream_job",
-          dreamJobPrompt,
+          dreamJobPrompt: dreamJobPrompt.trim(),
           workModes,
           requiresHealthcare,
           employmentTypes,
@@ -320,9 +374,15 @@ export function OnboardingWizard({
           ...(opts.useOverride ? { rubricOverride: rubric } : {}),
         }),
       });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as {
+        rubric?: DreamJobRubric;
+        aiUsed?: boolean;
+        aiWarning?: string | null;
+        embedded?: boolean;
+        error?: string;
+      };
       if (!res.ok) {
-        setError(data.error || "Failed to save Dream Job criteria.");
+        setError(data.error || `Failed to save Dream Job criteria (HTTP ${res.status}).`);
         return;
       }
       if (data.rubric) setRubric(data.rubric);
@@ -331,16 +391,17 @@ export function OnboardingWizard({
         embedded: Boolean(data.embedded),
       });
       if (opts.advance) {
-        goToStep(2);
+        goToStep(2, data.aiWarning ?? null);
       } else {
         setNotice(
-          data.aiUsed
-            ? "Dream Job rubric distilled with OpenRouter and embedded into pgvector."
-            : "Dream Job rubric generated using deterministic EA rules and saved."
+          data.aiWarning ||
+            (data.aiUsed
+              ? "Dream Job rubric distilled with OpenRouter and embedded into pgvector."
+              : "Dream Job rubric generated using deterministic EA rules and saved.")
         );
       }
     } catch {
-      setError("Network error while saving Dream Job criteria.");
+      setError("Network error while saving Dream Job criteria. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -356,12 +417,20 @@ export function OnboardingWizard({
         goToStep(3);
         return;
       }
-      setError("Choose a .pdf, .docx, .md, or .txt resume file, or switch to Paste text.");
+      setError(
+        "Choose a .pdf, .docx, .md, or .txt resume file, or switch to Paste text."
+      );
       return;
     }
 
     if (resumeTab === "paste" && resumePasteText.trim().length < 40) {
-      setError("Paste at least a short resume (40+ characters) or skip for now.");
+      if (savedResume && !resumePasteText.trim()) {
+        goToStep(3);
+        return;
+      }
+      setError(
+        "Paste at least a short resume (40+ characters) or skip for now."
+      );
       return;
     }
 
@@ -371,10 +440,30 @@ export function OnboardingWizard({
         name: resumeName || "Master EA Resume",
         version: "v1.0",
         headline: "Executive Assistant",
-        experienceCount: 3,
-        skillCount: 8,
+        experienceCount: 2,
+        skillCount: 6,
         sourceFileName: resumeFile?.name ?? "pasted-resume.txt",
         hasRawText: true,
+        experience: [
+          {
+            company: "Northstar Ventures",
+            role: "Senior Executive Assistant",
+            years: "2022–Present",
+          },
+          {
+            company: "Southern Methodist University",
+            role: "Executive Coordinator",
+            years: "2019–2022",
+          },
+        ],
+        skills: [
+          "Executive Calendaring",
+          "Board Prep",
+          "Travel Logistics",
+          "Google Workspace",
+          "Notion",
+          "Slack",
+        ],
       });
       goToStep(3);
       return;
@@ -401,19 +490,72 @@ export function OnboardingWizard({
         });
       }
 
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as {
+        variant?: OnboardingResumeSummary;
+        suggestedAffiliations?: CandidateAffiliations;
+        candidateName?: string | null;
+        aiWarning?: string | null;
+        error?: string;
+      };
       if (!res.ok) {
-        setError(data.error || "Failed to parse and save resume.");
+        setError(
+          data.error || `Failed to parse and save resume (HTTP ${res.status}).`
+        );
         return;
       }
 
-      if (data.variant) setSavedResume(data.variant);
-      if (data.suggestedAffiliations) {
-        setSuggestedAffiliations(data.suggestedAffiliations);
+      if (data.variant) {
+        setSavedResume(data.variant);
+        if (!headline.trim() && data.variant.headline) {
+          setHeadline(data.variant.headline);
+        }
       }
-      goToStep(3);
+      if (!fullName.trim() && data.candidateName) {
+        setFullName(data.candidateName);
+      }
+
+      let step3Notice: string | null = data.aiWarning ?? null;
+      if (data.suggestedAffiliations) {
+        const sug = data.suggestedAffiliations;
+        const hasSug =
+          sug.schools.length > 0 ||
+          sug.pastEmployers.length > 0 ||
+          sug.cities.length > 0 ||
+          sug.communities.length > 0;
+        const isCurrentEmpty =
+          affiliations.schools.length === 0 &&
+          affiliations.pastEmployers.length === 0 &&
+          affiliations.cities.length === 0 &&
+          affiliations.communities.length === 0;
+
+        if (hasSug && isCurrentEmpty) {
+          setAffiliations(sug);
+          setSuggestedAffiliations(null);
+          const parts: string[] = [];
+          if (sug.pastEmployers.length > 0) {
+            parts.push(
+              `${sug.pastEmployers.length} past employer${sug.pastEmployers.length === 1 ? "" : "s"}`
+            );
+          }
+          if (sug.schools.length > 0) {
+            parts.push(
+              `${sug.schools.length} school${sug.schools.length === 1 ? "" : "s"}`
+            );
+          }
+          step3Notice =
+            parts.length > 0
+              ? `Pre-filled ${parts.join(" and ")} from your resume. Review, add, or remove rows below.`
+              : "Pre-filled background details from your resume. Review below.";
+        } else if (hasSug) {
+          setSuggestedAffiliations(sug);
+        }
+      }
+
+      setResumeFile(null);
+      if (resumeInputRef.current) resumeInputRef.current.value = "";
+      goToStep(3, step3Notice);
     } catch {
-      setError("Network error while uploading resume.");
+      setError("Network error while uploading resume. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -464,7 +606,9 @@ export function OnboardingWizard({
     if (!trimmed) return;
     setAffiliations((prev) => ({
       ...prev,
-      [field]: prev[field].includes(trimmed)
+      [field]: prev[field].some(
+        (existing) => existing.toLowerCase() === trimmed.toLowerCase()
+      )
         ? prev[field]
         : [...prev[field], trimmed],
     }));
@@ -507,6 +651,60 @@ export function OnboardingWizard({
 
   async function handleSaveAffiliations() {
     setError(null);
+
+    // Auto-commit any typed (unsaved) inline draft row so user input is never lost
+    const mergedAffiliations: CandidateAffiliations = {
+      schools: [...affiliations.schools],
+      pastEmployers: [...affiliations.pastEmployers],
+      cities: [...affiliations.cities],
+      communities: [...affiliations.communities],
+    };
+
+    if (schoolName.trim()) {
+      mergedAffiliations.schools.push({
+        name: schoolName.trim(),
+        aliases: schoolAliases
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        years: schoolYears.trim(),
+      });
+      setSchoolName("");
+      setSchoolAliases("");
+      setSchoolYears("");
+    }
+    if (employerName.trim()) {
+      mergedAffiliations.pastEmployers.push({
+        name: employerName.trim(),
+        aliases: [],
+        role: employerRole.trim(),
+        years: employerYears.trim(),
+      });
+      setEmployerName("");
+      setEmployerRole("");
+      setEmployerYears("");
+    }
+    if (
+      cityInput.trim() &&
+      !mergedAffiliations.cities.some(
+        (c) => c.toLowerCase() === cityInput.trim().toLowerCase()
+      )
+    ) {
+      mergedAffiliations.cities.push(cityInput.trim());
+      setCityInput("");
+    }
+    if (
+      communityInput.trim() &&
+      !mergedAffiliations.communities.some(
+        (c) => c.toLowerCase() === communityInput.trim().toLowerCase()
+      )
+    ) {
+      mergedAffiliations.communities.push(communityInput.trim());
+      setCommunityInput("");
+    }
+
+    setAffiliations(mergedAffiliations);
+
     if (!canPersist) {
       goToStep(4);
       return;
@@ -519,17 +717,19 @@ export function OnboardingWizard({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           step: "affiliations",
-          affiliations,
+          affiliations: mergedAffiliations,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        setError(data.error || "Failed to save affiliations.");
+        setError(
+          data.error || `Failed to save affiliations (HTTP ${res.status}).`
+        );
         return;
       }
       goToStep(4);
     } catch {
-      setError("Network error while saving affiliations.");
+      setError("Network error while saving affiliations. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -547,6 +747,13 @@ export function OnboardingWizard({
       return;
     }
 
+    const normalizedProfile: ApplicationProfile = {
+      ...appProfile,
+      linkedinUrl: normalizeOptionalUrl(appProfile.linkedinUrl),
+      portfolioUrl: normalizeOptionalUrl(appProfile.portfolioUrl),
+    };
+    setAppProfile(normalizedProfile);
+
     if (!canPersist) {
       goToStep(5);
       return;
@@ -554,7 +761,7 @@ export function OnboardingWizard({
 
     setBusy(true);
     try {
-      const location = [appProfile.city, appProfile.state]
+      const location = [normalizedProfile.city, normalizedProfile.state]
         .filter(Boolean)
         .join(", ");
       const res = await fetch("/api/onboarding", {
@@ -567,17 +774,20 @@ export function OnboardingWizard({
           headline: headline.trim(),
           location,
           timezone,
-          applicationProfile: appProfile,
+          applicationProfile: normalizedProfile,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        setError(data.error || "Failed to save application profile.");
+        setError(
+          data.error ||
+            `Failed to save application profile (HTTP ${res.status}).`
+        );
         return;
       }
       goToStep(5);
     } catch {
-      setError("Network error while saving application profile.");
+      setError("Network error while saving application profile. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -588,6 +798,7 @@ export function OnboardingWizard({
     setCsvFile(file);
     setCsvPreview(null);
     setError(null);
+    setNotice(null);
     if (!file) return;
 
     try {
@@ -595,16 +806,20 @@ export function OnboardingWizard({
       const parsed = parseLinkedInConnectionsCsv(text);
       if (parsed.contacts.length === 0) {
         setError(
-          "No contacts detected in that file. Make sure you selected LinkedIn's Connections.csv export."
+          "No contacts detected in that file. Make sure you selected LinkedIn's Connections.csv export with First Name and Last Name columns."
         );
+        setCsvFile(null);
+        if (csvInputRef.current) csvInputRef.current.value = "";
         return;
       }
       setCsvPreview({
         count: parsed.contacts.length,
         companies: parsed.uniqueCompanies,
+        sampleContacts: parsed.contacts.slice(0, 5),
       });
     } catch {
       setError("Could not read the selected CSV file.");
+      setCsvFile(null);
     }
   }
 
@@ -623,6 +838,9 @@ export function OnboardingWizard({
         uniqueCompanies: csvPreview?.companies ?? 0,
         lastImportedAt: new Date().toISOString(),
       });
+      setCsvFile(null);
+      setCsvPreview(null);
+      if (csvInputRef.current) csvInputRef.current.value = "";
       goToStep(6);
       return;
     }
@@ -633,9 +851,18 @@ export function OnboardingWizard({
       fd.append("step", "connections");
       fd.append("file", csvFile);
       const res = await fetch("/api/onboarding", { method: "POST", body: fd });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as {
+        importedCount?: number;
+        updatedCount?: number;
+        totalProcessed?: number;
+        uniqueCompanies?: number;
+        lastImportedAt?: string;
+        error?: string;
+      };
       if (!res.ok) {
-        setError(data.error || "Failed to import Connections.csv.");
+        setError(
+          data.error || `Failed to import Connections.csv (HTTP ${res.status}).`
+        );
         return;
       }
       setCsvImported({
@@ -649,8 +876,9 @@ export function OnboardingWizard({
       );
       setCsvFile(null);
       setCsvPreview(null);
+      if (csvInputRef.current) csvInputRef.current.value = "";
     } catch {
-      setError("Network error while importing Connections.csv.");
+      setError("Network error while importing Connections.csv. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -659,11 +887,21 @@ export function OnboardingWizard({
   // ── Step 6 Handlers ───────────────────────────────────────────────────────
   async function handleConnectGmail() {
     setError(null);
+    setGmailError(null);
     setNotice(null);
+
+    if (!initialState.composioConfigured) {
+      const msg =
+        "Composio Gmail is not configured yet. Add COMPOSIO_API_KEY and COMPOSIO_GMAIL_AUTH_CONFIG_ID in .env.local, or click Skip & Enter BagChase to connect later in Settings.";
+      setError(msg);
+      setGmailError(msg);
+      return;
+    }
+
     setBusy(true);
     try {
       if (canPersist) {
-        await fetch("/api/onboarding", {
+        const prefRes = await fetch("/api/onboarding", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -672,6 +910,17 @@ export function OnboardingWizard({
             dailySendLimit,
           }),
         });
+        if (!prefRes.ok) {
+          const prefData = (await prefRes.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          const msg =
+            prefData.error ||
+            `Could not save Gmail preferences before connecting (HTTP ${prefRes.status}).`;
+          setError(msg);
+          setGmailError(msg);
+          return;
+        }
       }
 
       const res = await fetch("/api/integrations/gmail/connect", {
@@ -693,12 +942,16 @@ export function OnboardingWizard({
         window.location.assign(targetUrl);
         return;
       }
-      setError(
+      const errMsg =
         data.error ||
-          "Composio Gmail connect route is not configured yet. Add COMPOSIO_API_KEY in .env.local or skip for now and connect later in Settings."
-      );
+        `Unable to start Composio Gmail connection (HTTP ${res.status}). Verify COMPOSIO_API_KEY and COMPOSIO_GMAIL_AUTH_CONFIG_ID, or skip and connect later in Settings.`;
+      setError(errMsg);
+      setGmailError(errMsg);
     } catch {
-      setError("Could not reach /api/integrations/gmail/connect.");
+      const errMsg =
+        "Could not reach /api/integrations/gmail/connect. Check your network connection or skip for now and connect later in Settings.";
+      setError(errMsg);
+      setGmailError(errMsg);
     } finally {
       setBusy(false);
     }
@@ -706,6 +959,7 @@ export function OnboardingWizard({
 
   async function handleCompleteOnboarding() {
     setError(null);
+    setGmailError(null);
     if (!canPersist) {
       router.push("/");
       return;
@@ -713,7 +967,7 @@ export function OnboardingWizard({
 
     setBusy(true);
     try {
-      await fetch("/api/onboarding", {
+      const prefRes = await fetch("/api/onboarding", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -722,21 +976,36 @@ export function OnboardingWizard({
           dailySendLimit,
         }),
       });
+      if (!prefRes.ok) {
+        const prefData = (await prefRes.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        setError(
+          prefData.error ||
+            `Could not save Gmail preferences (HTTP ${prefRes.status}).`
+        );
+        return;
+      }
 
       const res = await fetch("/api/onboarding", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ step: "complete" }),
       });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as {
+        redirectTo?: string;
+        error?: string;
+      };
       if (!res.ok) {
-        setError(data.error || "Could not finalize onboarding.");
+        setError(
+          data.error || `Could not finalize onboarding (HTTP ${res.status}).`
+        );
         return;
       }
       router.push(data.redirectTo || "/");
       router.refresh();
     } catch {
-      setError("Network error while completing onboarding.");
+      setError("Network error while completing onboarding. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -972,10 +1241,9 @@ export function OnboardingWizard({
                     min={0}
                     max={1000000}
                     step={5000}
-                    value={compFloorUsd}
-                    onChange={(e) =>
-                      setCompFloorUsd(Math.max(0, Number(e.target.value) || 0))
-                    }
+                    value={compFloorInput}
+                    onChange={(e) => setCompFloorInput(e.target.value)}
+                    onBlur={() => setCompFloorInput(String(compFloorUsd))}
                     className="pl-7 font-mono"
                   />
                 </div>
@@ -1073,34 +1341,65 @@ export function OnboardingWizard({
                 <div className="grid gap-4 sm:grid-cols-2">
                   {(
                     [
-                      ["mustHaves", "Must-Haves", "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border-emerald-500/30"],
-                      ["idealTraits", "Ideal Traits", "bg-sky-500/15 text-sky-600 dark:text-sky-300 border-sky-500/30"],
-                      ["redFlags", "Red Flags", "bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30"],
-                      ["searchQueries", "Search Queries", "bg-violet-500/15 text-violet-600 dark:text-violet-300 border-violet-500/30"],
+                      ["mustHaves", "Must-Haves", "bg-emerald-500"],
+                      ["idealTraits", "Ideal Traits", "bg-sky-500"],
+                      ["redFlags", "Red Flags", "bg-rose-500"],
+                      ["searchQueries", "Search Queries", "bg-violet-500"],
                     ] as const
-                  ).map(([key, label, pillStyle]) => (
-                    <div key={key} className="space-y-2">
-                      <span className="block font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
-                        {label}
-                      </span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {rubric[key].map((chip) => (
-                          <span
-                            key={chip}
-                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${pillStyle}`}
-                          >
-                            {chip}
-                            <button
-                              type="button"
-                              onClick={() => removeRubricChip(key, chip)}
-                              aria-label={`Remove ${chip}`}
-                              className="opacity-70 hover:opacity-100"
-                            >
-                              <X className="size-3" />
-                            </button>
+                  ).map(([key, label, dotColor]) => (
+                    <div
+                      key={key}
+                      className="flex flex-col justify-between gap-3 rounded-lg border border-border/70 bg-card/80 p-3.5"
+                    >
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`size-1.5 rounded-full ${dotColor}`}
+                            />
+                            <span className="font-mono text-[10px] font-medium tracking-widest text-muted-foreground uppercase">
+                              {label}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[10px] text-muted-foreground">
+                            {rubric[key].length}
                           </span>
-                        ))}
+                        </div>
+
+                        {rubric[key].length === 0 ? (
+                          <p className="rounded-md border border-dashed border-border/60 px-2.5 py-2 text-xs text-muted-foreground">
+                            No {label.toLowerCase()} yet.
+                          </p>
+                        ) : (
+                          <ul className="divide-y divide-border/50 rounded-md border border-border/60 bg-background/70">
+                            {rubric[key].map((item) => (
+                              <li
+                                key={item}
+                                className="flex items-start justify-between gap-2 px-2.5 py-1.5 text-xs leading-snug"
+                              >
+                                <span
+                                  className={
+                                    key === "searchQueries"
+                                      ? "font-mono text-[11px] text-foreground"
+                                      : "text-foreground"
+                                  }
+                                >
+                                  {item}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => removeRubricChip(key, item)}
+                                  aria-label={`Remove ${item}`}
+                                  className="mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive"
+                                >
+                                  <X className="size-3" />
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
                       </div>
+
                       <div className="flex gap-1.5">
                         <Input
                           value={newChipValue[key]}
@@ -1117,12 +1416,14 @@ export function OnboardingWizard({
                             }
                           }}
                           placeholder={`Add ${label.toLowerCase()}...`}
-                          className="h-7 text-xs"
+                          className="h-8 text-xs"
                         />
                         <Button
                           type="button"
                           variant="outline"
                           size="icon-sm"
+                          disabled={!newChipValue[key].trim()}
+                          aria-label={`Add ${label}`}
                           onClick={() => addRubricChip(key)}
                         >
                           <Plus className="size-3.5" />
@@ -1181,23 +1482,71 @@ export function OnboardingWizard({
             </div>
 
             {savedResume && (
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3.5 text-xs">
-                <div className="flex items-center gap-2.5">
-                  <CheckCircle2 className="size-4 shrink-0 text-emerald-500" />
-                  <div>
-                    <p className="font-medium text-foreground">
-                      {savedResume.name} ({savedResume.version})
-                    </p>
-                    <p className="text-muted-foreground">
-                      {savedResume.headline || "Executive Assistant"} ·{" "}
-                      {savedResume.experienceCount} roles ·{" "}
-                      {savedResume.skillCount} skills extracted
-                    </p>
+              <div className="space-y-3 rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] p-4">
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2.5">
+                    <CheckCircle2 className="size-4 shrink-0 text-emerald-500" />
+                    <div>
+                      <p className="font-medium text-foreground">
+                        {savedResume.name} ({savedResume.version})
+                      </p>
+                      <p className="text-muted-foreground">
+                        {savedResume.headline || "Executive Assistant"} ·{" "}
+                        {savedResume.experienceCount} role
+                        {savedResume.experienceCount === 1 ? "" : "s"} ·{" "}
+                        {savedResume.skillCount} skill
+                        {savedResume.skillCount === 1 ? "" : "s"} extracted
+                      </p>
+                    </div>
                   </div>
+                  <Badge variant="secondary" className="font-mono text-[10px]">
+                    Default
+                  </Badge>
                 </div>
-                <Badge variant="secondary" className="font-mono text-[10px]">
-                  Default
-                </Badge>
+
+                {savedResume.experience && savedResume.experience.length > 0 && (
+                  <div className="overflow-hidden rounded-md border border-border/70 bg-background">
+                    <Table>
+                      <TableHeader>
+                        <TableRow className="bg-muted/40 hover:bg-muted/40">
+                          <TableHead className="h-8 px-3 font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                            Company
+                          </TableHead>
+                          <TableHead className="h-8 px-3 font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                            Role
+                          </TableHead>
+                          <TableHead className="h-8 px-3 text-right font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                            Period
+                          </TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {savedResume.experience.map((exp, idx) => (
+                          <TableRow key={`${exp.company}-${exp.role}-${idx}`}>
+                            <TableCell className="px-3 py-2 text-xs font-medium whitespace-normal text-foreground">
+                              {exp.company || "—"}
+                            </TableCell>
+                            <TableCell className="px-3 py-2 text-xs whitespace-normal text-muted-foreground">
+                              {exp.role || "—"}
+                            </TableCell>
+                            <TableCell className="px-3 py-2 text-right font-mono text-[11px] text-muted-foreground">
+                              {exp.years || "—"}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
+
+                {savedResume.skills && savedResume.skills.length > 0 && (
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    <span className="font-mono text-[10px] tracking-wider uppercase text-foreground/80">
+                      Key skills:{" "}
+                    </span>
+                    {savedResume.skills.join(" · ")}
+                  </p>
+                )}
               </div>
             )}
 
@@ -1226,19 +1575,41 @@ export function OnboardingWizard({
               </TabsList>
 
               <TabsContent value="upload" className="pt-3">
-                <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-muted/20 px-6 py-10 text-center transition-colors hover:border-primary/60 hover:bg-muted/40">
+                <label
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setResumeDragOver(true);
+                  }}
+                  onDragLeave={() => setResumeDragOver(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setResumeDragOver(false);
+                    const dropped = e.dataTransfer.files?.[0] ?? null;
+                    if (dropped) {
+                      setResumeFile(dropped);
+                      setError(null);
+                    }
+                  }}
+                  className={[
+                    "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-6 py-10 text-center transition-colors",
+                    resumeDragOver
+                      ? "border-primary bg-primary/5"
+                      : "border-border bg-muted/20 hover:border-primary/60 hover:bg-muted/40",
+                  ].join(" ")}
+                >
                   <Upload className="size-6 text-muted-foreground" />
                   <div className="space-y-1">
                     <p className="text-sm font-medium">
                       {resumeFile
                         ? resumeFile.name
-                        : "Click to select your resume"}
+                        : "Drop your resume here or click to browse"}
                     </p>
                     <p className="text-xs text-muted-foreground">
                       Supports .pdf, .docx, .md, or .txt (up to 10 MB)
                     </p>
                   </div>
                   <input
+                    ref={resumeInputRef}
                     type="file"
                     accept=".pdf,.docx,.md,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown"
                     className="hidden"
@@ -1248,6 +1619,26 @@ export function OnboardingWizard({
                     }}
                   />
                 </label>
+                {resumeFile && (
+                  <div className="mt-2 flex items-center justify-between rounded-md border border-border/70 bg-muted/30 px-3 py-1.5 text-xs">
+                    <span className="truncate font-mono text-[11px] text-foreground">
+                      {resumeFile.name} ({Math.max(1, Math.round(resumeFile.size / 1024))} KB)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResumeFile(null);
+                        if (resumeInputRef.current) {
+                          resumeInputRef.current.value = "";
+                        }
+                      }}
+                      aria-label="Clear selected resume file"
+                      className="text-muted-foreground hover:text-destructive"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  </div>
+                )}
               </TabsContent>
 
               <TabsContent value="paste" className="pt-3">
@@ -1354,149 +1745,289 @@ export function OnboardingWizard({
               </div>
             )}
 
-            {/* Schools */}
+            {/* Past Employers Table */}
             <div className="space-y-3 rounded-lg border border-border/70 p-4">
-              <div className="flex items-center gap-2">
-                <GraduationCap className="size-4 text-primary" />
-                <h2 className="text-sm font-medium">Schools &amp; Alumni</h2>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Building2 className="size-4 text-primary" />
+                  <h2 className="text-sm font-medium">Past Employers</h2>
+                </div>
+                <span className="font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
+                  {affiliations.pastEmployers.length}{" "}
+                  {affiliations.pastEmployers.length === 1 ? "role" : "roles"}
+                </span>
               </div>
 
-              {affiliations.schools.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {affiliations.schools.map((school, idx) => (
-                    <span
-                      key={`${school.name}-${idx}`}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2.5 py-1 text-xs"
-                    >
-                      <span className="font-medium">{school.name}</span>
-                      {school.aliases.length > 0 && (
-                        <span className="text-muted-foreground">
-                          ({school.aliases.join(", ")})
-                        </span>
-                      )}
-                      {school.years && (
-                        <span className="font-mono text-[10px] text-muted-foreground">
-                          {school.years}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setAffiliations((prev) => ({
-                            ...prev,
-                            schools: prev.schools.filter((_, i) => i !== idx),
-                          }))
-                        }
-                        aria-label={`Remove ${school.name}`}
-                      >
-                        <X className="size-3 text-muted-foreground hover:text-foreground" />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
+              <div className="overflow-hidden rounded-md border border-border/70 bg-background">
+                <Table>
+                  <TableHeader>
+                    <TableRow className="bg-muted/40 hover:bg-muted/40">
+                      <TableHead className="h-9 px-3 font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                        Company / Organization
+                      </TableHead>
+                      <TableHead className="h-9 px-3 font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                        Role / Title
+                      </TableHead>
+                      <TableHead className="h-9 w-32 px-3 font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                        Years
+                      </TableHead>
+                      <TableHead className="h-9 w-20 px-3 text-right font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                        Action
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {affiliations.pastEmployers.length === 0 ? (
+                      <TableRow className="hover:bg-transparent">
+                        <TableCell
+                          colSpan={4}
+                          className="px-3 py-4 text-center text-xs text-muted-foreground"
+                        >
+                          No past employers added yet. Add your recent jobs below to unlock colleague &amp; alumni warm paths.
+                        </TableCell>
+                      </TableRow>
+                    ) : (
+                      affiliations.pastEmployers.map((emp, idx) => (
+                        <TableRow key={`${emp.name}-${emp.role ?? ""}-${idx}`}>
+                          <TableCell className="px-3 py-2.5 text-xs font-medium whitespace-normal text-foreground">
+                            {emp.name}
+                          </TableCell>
+                          <TableCell className="px-3 py-2.5 text-xs whitespace-normal text-muted-foreground">
+                            {emp.role || "—"}
+                          </TableCell>
+                          <TableCell className="px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
+                            {emp.years || "—"}
+                          </TableCell>
+                          <TableCell className="px-3 py-2 text-right">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              onClick={() =>
+                                setAffiliations((prev) => ({
+                                  ...prev,
+                                  pastEmployers: prev.pastEmployers.filter(
+                                    (_, i) => i !== idx
+                                  ),
+                                }))
+                              }
+                              aria-label={`Remove ${emp.name}`}
+                              className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))
+                    )}
 
-              <div className="grid gap-2 sm:grid-cols-12">
-                <Input
-                  className="sm:col-span-5"
-                  placeholder="Southern Methodist University"
-                  value={schoolName}
-                  onChange={(e) => setSchoolName(e.target.value)}
-                />
-                <Input
-                  className="sm:col-span-4"
-                  placeholder="Aliases: SMU, SMU Cox"
-                  value={schoolAliases}
-                  onChange={(e) => setSchoolAliases(e.target.value)}
-                />
-                <Input
-                  className="sm:col-span-2"
-                  placeholder="2016-2020"
-                  value={schoolYears}
-                  onChange={(e) => setSchoolYears(e.target.value)}
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="sm:col-span-1"
-                  onClick={addSchool}
-                >
-                  <Plus className="size-4" />
-                </Button>
+                    {/* Inline Add Row */}
+                    <TableRow className="bg-muted/20 hover:bg-muted/20">
+                      <TableCell className="p-2">
+                        <Input
+                          className="h-8 text-xs"
+                          placeholder="Company or org (e.g. SMU, Bain)"
+                          aria-label="Past employer company or organization"
+                          value={employerName}
+                          onChange={(e) => setEmployerName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              addEmployer();
+                            }
+                          }}
+                        />
+                      </TableCell>
+                      <TableCell className="p-2">
+                        <Input
+                          className="h-8 text-xs"
+                          placeholder="Role / Title (e.g. Executive Assistant)"
+                          aria-label="Past employer role or title"
+                          value={employerRole}
+                          onChange={(e) => setEmployerRole(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              addEmployer();
+                            }
+                          }}
+                        />
+                      </TableCell>
+                      <TableCell className="p-2">
+                        <Input
+                          className="h-8 font-mono text-xs"
+                          placeholder="2021–2025"
+                          aria-label="Past employer years"
+                          value={employerYears}
+                          onChange={(e) => setEmployerYears(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              addEmployer();
+                            }
+                          }}
+                        />
+                      </TableCell>
+                      <TableCell className="p-2 text-right">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={!employerName.trim()}
+                          onClick={addEmployer}
+                          className="h-8 px-2.5 text-xs"
+                        >
+                          <Plus className="size-3.5" />
+                          Add
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  </TableBody>
+                </Table>
               </div>
             </div>
 
-            {/* Past Employers */}
+            {/* Schools & Alumni Table */}
             <div className="space-y-3 rounded-lg border border-border/70 p-4">
-              <div className="flex items-center gap-2">
-                <Building2 className="size-4 text-primary" />
-                <h2 className="text-sm font-medium">Past Employers</h2>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <GraduationCap className="size-4 text-primary" />
+                  <h2 className="text-sm font-medium">Schools &amp; Alumni</h2>
+                </div>
+                <span className="font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
+                  {affiliations.schools.length}{" "}
+                  {affiliations.schools.length === 1 ? "school" : "schools"}
+                </span>
               </div>
 
-              {affiliations.pastEmployers.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {affiliations.pastEmployers.map((emp, idx) => (
-                    <span
-                      key={`${emp.name}-${idx}`}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2.5 py-1 text-xs"
-                    >
-                      <span className="font-medium">{emp.name}</span>
-                      {emp.role && (
-                        <span className="text-muted-foreground">
-                          · {emp.role}
-                        </span>
-                      )}
-                      {emp.years && (
-                        <span className="font-mono text-[10px] text-muted-foreground">
-                          {emp.years}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setAffiliations((prev) => ({
-                            ...prev,
-                            pastEmployers: prev.pastEmployers.filter(
-                              (_, i) => i !== idx
-                            ),
-                          }))
-                        }
-                        aria-label={`Remove ${emp.name}`}
-                      >
-                        <X className="size-3 text-muted-foreground hover:text-foreground" />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
+              <div className="overflow-hidden rounded-md border border-border/70 bg-background">
+                <Table>
+                  <TableHeader>
+                    <TableRow className="bg-muted/40 hover:bg-muted/40">
+                      <TableHead className="h-9 px-3 font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                        School
+                      </TableHead>
+                      <TableHead className="h-9 px-3 font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                        Aliases
+                      </TableHead>
+                      <TableHead className="h-9 w-32 px-3 font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                        Years
+                      </TableHead>
+                      <TableHead className="h-9 w-20 px-3 text-right font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                        Action
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {affiliations.schools.length === 0 ? (
+                      <TableRow className="hover:bg-transparent">
+                        <TableCell
+                          colSpan={4}
+                          className="px-3 py-4 text-center text-xs text-muted-foreground"
+                        >
+                          No schools added yet. Add your university and common aliases (e.g. SMU, SMU Cox) below.
+                        </TableCell>
+                      </TableRow>
+                    ) : (
+                      affiliations.schools.map((school, idx) => (
+                        <TableRow key={`${school.name}-${idx}`}>
+                          <TableCell className="px-3 py-2.5 text-xs font-medium whitespace-normal text-foreground">
+                            {school.name}
+                          </TableCell>
+                          <TableCell className="px-3 py-2.5 text-xs whitespace-normal text-muted-foreground">
+                            {school.aliases.length > 0
+                              ? school.aliases.join(", ")
+                              : "—"}
+                          </TableCell>
+                          <TableCell className="px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
+                            {school.years || "—"}
+                          </TableCell>
+                          <TableCell className="px-3 py-2 text-right">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              onClick={() =>
+                                setAffiliations((prev) => ({
+                                  ...prev,
+                                  schools: prev.schools.filter(
+                                    (_, i) => i !== idx
+                                  ),
+                                }))
+                              }
+                              aria-label={`Remove ${school.name}`}
+                              className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))
+                    )}
 
-              <div className="grid gap-2 sm:grid-cols-12">
-                <Input
-                  className="sm:col-span-5"
-                  placeholder="Company or Organization (e.g. SMU, Bain)"
-                  value={employerName}
-                  onChange={(e) => setEmployerName(e.target.value)}
-                />
-                <Input
-                  className="sm:col-span-4"
-                  placeholder="Role (e.g. Executive Assistant)"
-                  value={employerRole}
-                  onChange={(e) => setEmployerRole(e.target.value)}
-                />
-                <Input
-                  className="sm:col-span-2"
-                  placeholder="2021-2025"
-                  value={employerYears}
-                  onChange={(e) => setEmployerYears(e.target.value)}
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="sm:col-span-1"
-                  onClick={addEmployer}
-                >
-                  <Plus className="size-4" />
-                </Button>
+                    {/* Inline Add Row */}
+                    <TableRow className="bg-muted/20 hover:bg-muted/20">
+                      <TableCell className="p-2">
+                        <Input
+                          className="h-8 text-xs"
+                          placeholder="Southern Methodist University"
+                          aria-label="School name"
+                          value={schoolName}
+                          onChange={(e) => setSchoolName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              addSchool();
+                            }
+                          }}
+                        />
+                      </TableCell>
+                      <TableCell className="p-2">
+                        <Input
+                          className="h-8 text-xs"
+                          placeholder="SMU, SMU Cox"
+                          aria-label="School aliases"
+                          value={schoolAliases}
+                          onChange={(e) => setSchoolAliases(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              addSchool();
+                            }
+                          }}
+                        />
+                      </TableCell>
+                      <TableCell className="p-2">
+                        <Input
+                          className="h-8 font-mono text-xs"
+                          placeholder="2016–2020"
+                          aria-label="School years"
+                          value={schoolYears}
+                          onChange={(e) => setSchoolYears(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              addSchool();
+                            }
+                          }}
+                        />
+                      </TableCell>
+                      <TableCell className="p-2 text-right">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={!schoolName.trim()}
+                          onClick={addSchool}
+                          className="h-8 px-2.5 text-xs"
+                        >
+                          <Plus className="size-3.5" />
+                          Add
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  </TableBody>
+                </Table>
               </div>
             </div>
 
@@ -1506,24 +2037,27 @@ export function OnboardingWizard({
                 <span className="block font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
                   Cities &amp; Regions
                 </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {affiliations.cities.map((c) => (
-                    <Badge key={c} variant="secondary" className="gap-1">
-                      {c}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setAffiliations((prev) => ({
-                            ...prev,
-                            cities: prev.cities.filter((item) => item !== c),
-                          }))
-                        }
-                      >
-                        <X className="size-3" />
-                      </button>
-                    </Badge>
-                  ))}
-                </div>
+                {affiliations.cities.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {affiliations.cities.map((c) => (
+                      <Badge key={c} variant="secondary" className="gap-1">
+                        {c}
+                        <button
+                          type="button"
+                          aria-label={`Remove ${c}`}
+                          onClick={() =>
+                            setAffiliations((prev) => ({
+                              ...prev,
+                              cities: prev.cities.filter((item) => item !== c),
+                            }))
+                          }
+                        >
+                          <X className="size-3" />
+                        </button>
+                      </Badge>
+                    ))}
+                  </div>
+                )}
                 <div className="flex gap-2">
                   <Input
                     placeholder="Dallas, TX"
@@ -1539,6 +2073,7 @@ export function OnboardingWizard({
                   <Button
                     type="button"
                     variant="outline"
+                    disabled={!cityInput.trim()}
                     onClick={() => addSimpleTag("cities", cityInput)}
                   >
                     Add
@@ -1550,26 +2085,29 @@ export function OnboardingWizard({
                 <span className="block font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
                   Communities &amp; Organizations
                 </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {affiliations.communities.map((c) => (
-                    <Badge key={c} variant="secondary" className="gap-1">
-                      {c}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setAffiliations((prev) => ({
-                            ...prev,
-                            communities: prev.communities.filter(
-                              (item) => item !== c
-                            ),
-                          }))
-                        }
-                      >
-                        <X className="size-3" />
-                      </button>
-                    </Badge>
-                  ))}
-                </div>
+                {affiliations.communities.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {affiliations.communities.map((c) => (
+                      <Badge key={c} variant="secondary" className="gap-1">
+                        {c}
+                        <button
+                          type="button"
+                          aria-label={`Remove ${c}`}
+                          onClick={() =>
+                            setAffiliations((prev) => ({
+                              ...prev,
+                              communities: prev.communities.filter(
+                                (item) => item !== c
+                              ),
+                            }))
+                          }
+                        >
+                          <X className="size-3" />
+                        </button>
+                      </Badge>
+                    ))}
+                  </div>
+                )}
                 <div className="flex gap-2">
                   <Input
                     placeholder="EA Network, Junior League..."
@@ -1585,6 +2123,7 @@ export function OnboardingWizard({
                   <Button
                     type="button"
                     variant="outline"
+                    disabled={!communityInput.trim()}
                     onClick={() => addSimpleTag("communities", communityInput)}
                   >
                     Add
@@ -1750,11 +2289,23 @@ export function OnboardingWizard({
                 <label className="block font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
                   Timezone
                 </label>
-                <Input
+                <Select
                   value={timezone}
-                  onChange={(e) => setTimezoneOverride(e.target.value)}
-                  placeholder="America/Chicago"
-                />
+                  onValueChange={(val) => {
+                    if (val) setTimezoneOverride(val);
+                  }}
+                >
+                  <SelectTrigger aria-label="Timezone" className="w-full font-mono text-xs">
+                    <SelectValue>{timezone}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {timezoneOptions.map((tz) => (
+                      <SelectItem key={tz} value={tz}>
+                        {tz}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
 
               <div className="space-y-1.5">
@@ -1940,11 +2491,31 @@ export function OnboardingWizard({
               )}
             </div>
 
-            <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-muted/20 px-6 py-10 text-center transition-colors hover:border-primary/60 hover:bg-muted/40">
+            <label
+              onDragOver={(e) => {
+                e.preventDefault();
+                setCsvDragOver(true);
+              }}
+              onDragLeave={() => setCsvDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setCsvDragOver(false);
+                const dropped = e.dataTransfer.files?.[0] ?? null;
+                if (dropped) {
+                  void handleCsvFileSelected(dropped);
+                }
+              }}
+              className={[
+                "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-6 py-10 text-center transition-colors",
+                csvDragOver
+                  ? "border-primary bg-primary/5"
+                  : "border-border bg-muted/20 hover:border-primary/60 hover:bg-muted/40",
+              ].join(" ")}
+            >
               <Upload className="size-6 text-muted-foreground" />
               <div className="space-y-1">
                 <p className="text-sm font-medium">
-                  {csvFile ? csvFile.name : "Drop Connections.csv here"}
+                  {csvFile ? csvFile.name : "Drop Connections.csv here or click to browse"}
                 </p>
                 <p className="text-xs text-muted-foreground">
                   {csvPreview
@@ -1953,6 +2524,7 @@ export function OnboardingWizard({
                 </p>
               </div>
               <input
+                ref={csvInputRef}
                 type="file"
                 accept=".csv,text/csv"
                 className="hidden"
@@ -1961,6 +2533,72 @@ export function OnboardingWizard({
                 }
               />
             </label>
+
+            {csvPreview && csvPreview.sampleContacts.length > 0 && (
+              <div className="space-y-2.5 rounded-lg border border-border/70 bg-muted/10 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-foreground">
+                      Detected Contacts Preview
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Showing first {csvPreview.sampleContacts.length} of{" "}
+                      {csvPreview.count.toLocaleString("en-US")} contacts across{" "}
+                      {csvPreview.companies.toLocaleString("en-US")} companies
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setCsvFile(null);
+                      setCsvPreview(null);
+                      if (csvInputRef.current) csvInputRef.current.value = "";
+                    }}
+                    className="h-7 text-xs text-muted-foreground hover:text-destructive"
+                  >
+                    <X className="size-3.5" />
+                    Clear file
+                  </Button>
+                </div>
+
+                <div className="overflow-hidden rounded-md border border-border/70 bg-background">
+                  <Table>
+                    <TableHeader>
+                      <TableRow className="bg-muted/40 hover:bg-muted/40">
+                        <TableHead className="h-8 px-3 font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                          Name
+                        </TableHead>
+                        <TableHead className="h-8 px-3 font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                          Company
+                        </TableHead>
+                        <TableHead className="h-8 px-3 font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+                          Title
+                        </TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {csvPreview.sampleContacts.map((contact, idx) => (
+                        <TableRow
+                          key={`${contact.name}-${contact.company}-${idx}`}
+                        >
+                          <TableCell className="px-3 py-2 text-xs font-medium whitespace-normal text-foreground">
+                            {contact.name}
+                          </TableCell>
+                          <TableCell className="px-3 py-2 text-xs whitespace-normal text-muted-foreground">
+                            {contact.company || "—"}
+                          </TableCell>
+                          <TableCell className="px-3 py-2 text-xs whitespace-normal text-muted-foreground">
+                            {contact.title || "—"}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               <Button
@@ -2138,6 +2776,19 @@ export function OnboardingWizard({
               </div>
             </div>
 
+            {gmailError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-lg border border-destructive/40 bg-destructive/10 p-3.5 text-xs text-destructive"
+              >
+                <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                <div className="space-y-1">
+                  <p className="font-medium">Gmail connection failed</p>
+                  <p className="leading-relaxed opacity-90">{gmailError}</p>
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
               <Button
                 type="button"
@@ -2153,10 +2804,14 @@ export function OnboardingWizard({
                     type="button"
                     variant="outline"
                     size="lg"
-                    disabled={busy || !initialState.composioConfigured}
+                    disabled={busy}
                     onClick={handleConnectGmail}
                   >
-                    <Mail className="size-4" />
+                    {busy ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <Mail className="size-4" />
+                    )}
                     Connect Gmail
                   </Button>
                 )}

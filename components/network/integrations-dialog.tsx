@@ -47,7 +47,7 @@ interface IntegrationsDialogProps {
   integrations: NetworkIntegrationHealth;
   onUpdated: (next: NetworkIntegrationHealth) => void;
   onCsvImported: (summary: CsvImportSummary) => void;
-  onMineGmailNow: () => Promise<void>;
+  onMineGmailNow: () => Promise<{ ok: boolean; message: string }>;
   isMiningGmail: boolean;
 }
 
@@ -86,6 +86,10 @@ export function IntegrationsDialog({
   const [hunterByokInput, setHunterByokInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [gmailFeedback, setGmailFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen) {
@@ -99,9 +103,16 @@ export function IntegrationsDialog({
       setExaByokInput("");
       setHunterByokInput("");
       setError(null);
+      setGmailFeedback(null);
     }
     onOpenChange(nextOpen);
   };
+
+  async function handleMineGmailClick() {
+    setGmailFeedback(null);
+    const result = await onMineGmailNow();
+    setGmailFeedback(result);
+  }
 
   async function handleSave() {
     setSaving(true);
@@ -122,12 +133,15 @@ export function IntegrationsDialog({
             : {}),
         }),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         integrations?: NetworkIntegrationHealth;
         error?: string;
       };
       if (!res.ok) {
-        setError(json.error ?? "Failed to save network integrations.");
+        setError(
+          json.error ??
+            `Failed to save network integrations (HTTP ${res.status}).`
+        );
         return;
       }
       if (json.integrations) {
@@ -268,7 +282,7 @@ export function IntegrationsDialog({
                 variant="outline"
                 size="xs"
                 disabled={isMiningGmail}
-                onClick={() => void onMineGmailNow()}
+                onClick={() => void handleMineGmailClick()}
                 className="h-7 cursor-pointer gap-1.5 px-2.5 text-xs"
               >
                 <RefreshCw02
@@ -280,6 +294,19 @@ export function IntegrationsDialog({
                 {isMiningGmail ? "Mining…" : "Mine Gmail Now"}
               </Button>
             </div>
+
+            {gmailFeedback && (
+              <p
+                role={gmailFeedback.ok ? "status" : "alert"}
+                className={
+                  gmailFeedback.ok
+                    ? "rounded border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300"
+                    : "rounded border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
+                }
+              >
+                {gmailFeedback.message}
+              </p>
+            )}
           </div>
 
           {/* Card 3: Exa Research & 4-Tier Affinity Discovery */}

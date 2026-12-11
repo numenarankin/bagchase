@@ -227,6 +227,7 @@ export async function extractVoiceDnaFromText(
       feature: "cover_letter_voice_dna",
       userId,
       zdr: true,
+      maxOutputTokens: 4096,
       schema: voiceDnaAiSchema,
       schemaName: "WritingSampleVoiceDna",
       system:
@@ -328,6 +329,7 @@ export async function uploadAndParseCoverLetterDocument(params: {
         feature: "cover_letter_template_parse",
         userId,
         zdr: true,
+        maxOutputTokens: 4096,
         schema: templateExtractAiSchema,
         schemaName: "TemplateMetadata",
         system:
@@ -385,6 +387,7 @@ export async function maybeLearnVoiceRuleFromEdit(params: {
       feature: "cover_letter_style_diff",
       userId,
       zdr: true,
+      maxOutputTokens: 4096,
       schema: styleDiffRuleAiSchema,
       schemaName: "VoiceStyleDiffRule",
       system:
@@ -777,9 +780,12 @@ export async function loadCoverLettersWorkspaceData(): Promise<CoverLettersWorks
     drafts: (draftsRes.data ?? []).map((row) =>
       mapCoverLetterRow(row as Record<string, unknown>, timeZone)
     ),
-    templates: (templatesRes.data ?? []).map((row) =>
-      mapTemplateRow(row as Record<string, unknown>, timeZone)
-    ),
+    templates:
+      (templatesRes.data ?? []).length > 0
+        ? (templatesRes.data ?? []).map((row) =>
+            mapTemplateRow(row as Record<string, unknown>, timeZone)
+          )
+        : INITIAL_TEMPLATES,
     samples: (samplesRes.data ?? []).map((row) =>
       mapWritingSampleRow(row as Record<string, unknown>, timeZone)
     ),

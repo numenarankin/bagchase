@@ -191,6 +191,7 @@ export function OutboundReviewQueue({
   gmail,
   timezone,
   quickAttachments,
+  initialOutboundId,
   initialOpportunityId,
   initialContactId,
   onItemSent,
@@ -202,15 +203,20 @@ export function OutboundReviewQueue({
   gmail: GmailHealthView;
   timezone: string;
   quickAttachments: QuickAttachmentOption[];
+  initialOutboundId?: string | null;
   initialOpportunityId?: string | null;
   initialContactId?: string | null;
   onItemSent: (id: string, sentToday?: number) => void;
   onItemSkipped: (id: string) => void;
   onItemUpdated: (item: OutboundQueueItem) => void;
-  onRefreshQueue: () => Promise<void>;
+  onRefreshQueue: () => Promise<boolean>;
 }) {
   const initialIndex = useMemo(() => {
     if (items.length === 0) return 0;
+    if (initialOutboundId) {
+      const exactIdx = items.findIndex((it) => it.id === initialOutboundId);
+      if (exactIdx >= 0) return exactIdx;
+    }
     if (initialOpportunityId || initialContactId) {
       const idx = items.findIndex(
         (it) =>
@@ -222,20 +228,36 @@ export function OutboundReviewQueue({
       if (idx >= 0) return idx;
     }
     return 0;
-  }, [items, initialOpportunityId, initialContactId]);
+  }, [items, initialOutboundId, initialOpportunityId, initialContactId]);
 
-  const targetParamKey = `${initialOpportunityId ?? ""}|${initialContactId ?? ""}`;
+  const targetParamKey = `${initialOutboundId ?? ""}|${initialOpportunityId ?? ""}|${initialContactId ?? ""}`;
   const [idxState, setIdxState] = useState<{
     paramKey: string;
     idx: number;
   }>(() => ({ paramKey: targetParamKey, idx: initialIndex }));
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
 
   const activeRawIdx =
     idxState.paramKey === targetParamKey ? idxState.idx : initialIndex;
   const safeIdx =
     items.length === 0 ? 0 : Math.min(Math.max(0, activeRawIdx), items.length - 1);
   const currentItem = items[safeIdx] ?? null;
+
+  async function handleRefreshClick() {
+    setRefreshing(true);
+    setRefreshError(null);
+    try {
+      const ok = await onRefreshQueue();
+      if (!ok) {
+        setRefreshError("Could not refresh outbound queue. Please try again.");
+      }
+    } catch {
+      setRefreshError("Network error refreshing outbound queue.");
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   if (!currentItem) {
     return (
@@ -247,45 +269,47 @@ export function OutboundReviewQueue({
           <button
             type="button"
             disabled={refreshing}
-            onClick={async () => {
-              setRefreshing(true);
-              try {
-                await onRefreshQueue();
-              } finally {
-                setRefreshing(false);
-              }
-            }}
-            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-sm border border-border/70 px-2.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:bg-muted hover:text-foreground"
+            onClick={() => void handleRefreshClick()}
+            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-sm border border-border/70 px-2.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
           >
             <RefreshCwIcon className={cn("size-3", refreshing && "animate-spin")} />
             Refresh
           </button>
         </div>
 
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+        {refreshError ? (
+          <div
+            role="alert"
+            className="border-b border-destructive/30 bg-destructive/10 px-5 py-2 text-xs text-destructive"
+          >
+            {refreshError}
+          </div>
+        ) : null}
+
+        <div className="flex flex-1 flex-col items-center justify-center gap-3.5 px-6 text-center">
           <div className="flex size-10 items-center justify-center rounded-sm border border-border/70 bg-muted/40 text-primary">
             <CheckCircle2Icon className="size-5" />
           </div>
-          <div className="space-y-1">
+          <div className="space-y-1.5">
             <h2 className="font-heading text-base font-semibold text-foreground">
               Outbound queue is clear
             </h2>
             <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
-              When you promote high-fit roles or enroll contacts from Pipeline or Network,
-              BagChase pre-researches company hooks, verifies emails with Hunter.io, and
-              stages ready-to-send Touch 1–3 drafts + LinkedIn DMs right here.
+              Promote high-fit roles from Jobs or draft warm outreach from Network —
+              BagChase researches Exa company hooks, verifies emails with Hunter.io,
+              and stages Touch 1–3 drafts + LinkedIn DMs here for 1-click send.
             </p>
           </div>
-          <div className="mt-2 flex items-center gap-2">
+          <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
             <Link
-              href="/pipeline"
-              className="inline-flex h-8 items-center rounded-sm bg-primary px-3 font-mono text-[11px] font-medium uppercase tracking-wider text-primary-foreground hover:opacity-90"
+              href="/jobs"
+              className="inline-flex h-8 items-center rounded-sm bg-primary px-3.5 font-mono text-[11px] font-medium uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90"
             >
-              Open Pipeline
+              Discover Jobs
             </Link>
             <Link
               href="/network"
-              className="inline-flex h-8 items-center rounded-sm border border-border/70 px-3 font-mono text-[11px] uppercase tracking-wider text-foreground hover:bg-muted"
+              className="inline-flex h-8 items-center rounded-sm border border-border/70 px-3.5 font-mono text-[11px] uppercase tracking-wider text-foreground transition-colors hover:bg-muted"
             >
               Browse Network
             </Link>
@@ -354,26 +378,29 @@ export function OutboundReviewQueue({
           <button
             type="button"
             disabled={refreshing}
-            onClick={async () => {
-              setRefreshing(true);
-              try {
-                await onRefreshQueue();
-              } finally {
-                setRefreshing(false);
-              }
-            }}
+            onClick={() => void handleRefreshClick()}
             title="Refresh outbound queue"
-            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
           >
             <RefreshCwIcon className={cn("size-3.5", refreshing && "animate-spin")} />
           </button>
         </div>
       </div>
 
+      {refreshError ? (
+        <div
+          role="alert"
+          className="border-b border-destructive/30 bg-destructive/10 px-5 py-2 text-xs text-destructive"
+        >
+          {refreshError}
+        </div>
+      ) : null}
+
       {/* Split-Pane Review Workspace */}
       <OutboundReviewSplitItem
         key={currentItem.id}
         item={currentItem}
+        gmail={gmail}
         timezone={timezone}
         quickAttachments={quickAttachments}
         onSent={(sentToday) => onItemSent(currentItem.id, sentToday)}
@@ -386,6 +413,7 @@ export function OutboundReviewQueue({
 
 function OutboundReviewSplitItem({
   item,
+  gmail,
   timezone,
   quickAttachments,
   onSent,
@@ -393,6 +421,7 @@ function OutboundReviewSplitItem({
   onUpdated,
 }: {
   item: OutboundQueueItem;
+  gmail: GmailHealthView;
   timezone: string;
   quickAttachments: QuickAttachmentOption[];
   onSent: (sentToday?: number) => void;
@@ -434,6 +463,7 @@ function OutboundReviewSplitItem({
 
   const [regenOpen, setRegenOpen] = useState(false);
   const [regenHint, setRegenHint] = useState("");
+  const [regenVersion, setRegenVersion] = useState(0);
   const [regenerating, setRegenerating] = useState(false);
   const [sending, setSending] = useState(false);
   const [skipping, setSkipping] = useState(false);
@@ -457,6 +487,19 @@ function OutboundReviewSplitItem({
     item.contact.emailVerificationStatus,
     item.contact.hunterConfidence
   );
+  const storedRecipientEmail = (
+    item.bridgeContact?.email ??
+    item.contact.email ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  const isCurrentEmailBlocked =
+    hunterMeta.blocked &&
+    (!toEmail.trim() ||
+      toEmail.trim().toLowerCase() === storedRecipientEmail);
+  const canSendNowViaGmail =
+    gmail.status === "connected" && gmail.permissionScope === "full-send";
   const tierMeta = tierBadgeMeta(item.contact.connectionTier);
   const remoteMeta = item.opportunity
     ? formatRemoteBadge(item.opportunity.remoteVerification)
@@ -549,9 +592,12 @@ function OutboundReviewSplitItem({
         ...item,
         originalAiSubject: data.subject ?? item.originalAiSubject,
         originalAiBody: data.body ?? item.originalAiBody,
+        finalSubject: null,
+        finalBody: null,
         followupDrafts: data.followupDrafts ?? item.followupDrafts,
         companionLinkedinDm: data.companionLinkedinDm ?? item.companionLinkedinDm,
       });
+      setRegenVersion((v) => v + 1);
       setRegenHint("");
       setRegenOpen(false);
       setStatusMsg("Draft regenerated with your voice rules.");
@@ -566,14 +612,22 @@ function OutboundReviewSplitItem({
     sendMode: "now" | "staggered" | "scheduled",
     scheduledAt?: string
   ) {
-    if (hunterMeta.blocked) {
+    if (isCurrentEmailBlocked) {
       setErrorMsg(
-        "Send blocked because Hunter.io marked this email invalid/bounced. Use LinkedIn DM or verify an alternate email."
+        "Send blocked because Hunter.io marked this email invalid/bounced. Enter a verified alternate email, use the LinkedIn DM drafter, or Skip."
       );
       return;
     }
     if (!toEmail.trim() || !subject.trim() || !body.trim()) {
       setErrorMsg("Recipient, subject, and body are required.");
+      return;
+    }
+    if (sendMode === "now" && !canSendNowViaGmail) {
+      setErrorMsg(
+        gmail.status !== "connected"
+          ? "Connect Gmail in the top banner first to send immediately, or choose Queue / Schedule."
+          : "Upgrade Gmail to Full Send in the top banner to send immediately, or choose Queue / Schedule."
+      );
       return;
     }
 
@@ -640,9 +694,9 @@ function OutboundReviewSplitItem({
   }
 
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-border/60 overflow-y-auto lg:grid-cols-12 lg:divide-x lg:divide-y-0 lg:overflow-hidden">
+    <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-border/60 overflow-y-auto lg:grid-cols-[minmax(0,45%)_minmax(0,55%)] lg:divide-x lg:divide-y-0 lg:overflow-hidden">
       {/* LEFT PANE: Account & Contact Dossier */}
-      <div className="quiet-scrollbar flex min-h-0 flex-col gap-5 p-5 lg:col-span-5 lg:overflow-y-auto">
+      <div className="quiet-scrollbar flex min-h-0 flex-col gap-5 p-5 lg:overflow-y-auto">
         {/* Opportunity Header + Dual-Axis Scores + EA Verification Badges */}
         {item.opportunity ? (
           <div className="space-y-3 border-b border-border/50 pb-4">
@@ -864,6 +918,7 @@ function OutboundReviewSplitItem({
 
         {/* Companion LinkedIn Message Drafter (Edit-to-Learn) */}
         <LinkedInDmDrafter
+          key={`${item.id}-${regenVersion}`}
           contactId={item.contact.id}
           contactName={item.contact.name}
           contactTitle={item.contact.title}
@@ -885,11 +940,30 @@ function OutboundReviewSplitItem({
       </div>
 
       {/* RIGHT PANE: Pre-Drafted Editable Email & 1-Click Send */}
-      <div className="flex min-h-0 flex-col bg-background lg:col-span-7">
-        <div className="quiet-scrollbar flex-1 overflow-y-auto px-5 py-5 md:px-8">
+      <div className="flex min-h-0 flex-col bg-background">
+        <div className="quiet-scrollbar flex-1 overflow-y-auto px-5 py-5 md:px-7">
           <div className="mx-auto max-w-2xl space-y-4">
+            {/* Gmail Disconnected / Scope Notice */}
+            {!canSendNowViaGmail ? (
+              <div className="flex items-start gap-2.5 rounded-sm border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200">
+                <AlertTriangleIcon className="mt-0.5 size-4 shrink-0" />
+                <div className="space-y-0.5">
+                  <p className="font-medium">
+                    {gmail.status !== "connected"
+                      ? "Gmail is not connected yet."
+                      : `Gmail is connected in ${gmail.permissionScope} mode.`}
+                  </p>
+                  <p className="opacity-90">
+                    Connect Gmail with Full Send in the banner above to send now — or
+                    use <strong>Queue / Schedule</strong> or the LinkedIn DM drafter on
+                    the left.
+                  </p>
+                </div>
+              </div>
+            ) : null}
+
             {/* Hunter Invalid / Bounced Guardrail Alert */}
-            {hunterMeta.blocked ? (
+            {isCurrentEmailBlocked ? (
               <div className="flex items-start gap-2.5 rounded-sm border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
                 <AlertTriangleIcon className="mt-0.5 size-4 shrink-0" />
                 <div className="space-y-1">
@@ -899,8 +973,8 @@ function OutboundReviewSplitItem({
                   </p>
                   <p className="text-foreground/80">
                     To protect your personal Gmail sender reputation, automated sends are
-                    disabled. Enter a verified alternate email below, use the Companion
-                    LinkedIn DM on the left, or Skip.
+                    disabled for this address. Enter a verified alternate email below, use
+                    the Companion LinkedIn DM on the left, or Skip.
                   </p>
                 </div>
               </div>
@@ -1158,7 +1232,7 @@ function OutboundReviewSplitItem({
         </div>
 
         {/* Sticky Action Footer */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-background px-5 py-3 md:px-8">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-background px-5 py-3 md:px-7">
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -1166,8 +1240,12 @@ function OutboundReviewSplitItem({
               onClick={() => void handleSkip()}
               className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-sm border border-border/70 px-3 font-mono text-[10.5px] uppercase tracking-wider text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
             >
-              <SkipForwardIcon className="size-3.5" />
-              Skip / Next
+              {skipping ? (
+                <Loader2Icon className="size-3.5 animate-spin" />
+              ) : (
+                <SkipForwardIcon className="size-3.5" />
+              )}
+              {skipping ? "Skipping…" : "Skip / Next"}
             </button>
 
             <button
@@ -1176,15 +1254,24 @@ function OutboundReviewSplitItem({
               onClick={() => setRegenOpen((v) => !v)}
               className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-sm px-2.5 font-mono text-[10.5px] uppercase tracking-wider text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
             >
-              <SparklesIcon className="size-3.5" />
-              Regenerate
+              {regenerating ? (
+                <Loader2Icon className="size-3.5 animate-spin" />
+              ) : (
+                <SparklesIcon className="size-3.5" />
+              )}
+              {regenerating ? "Rewriting…" : "Regenerate"}
             </button>
           </div>
 
           <div className="flex items-center gap-2">
             <DropdownMenu>
               <DropdownMenuTrigger
-                disabled={sending || hunterMeta.blocked || !toEmail.trim() || !body.trim()}
+                disabled={
+                  sending ||
+                  isCurrentEmailBlocked ||
+                  !toEmail.trim() ||
+                  !body.trim()
+                }
                 className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-sm border border-border/70 px-2.5 font-mono text-[10.5px] uppercase tracking-wider text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <ClockIcon className="size-3.5" />
@@ -1217,7 +1304,18 @@ function OutboundReviewSplitItem({
 
             <button
               type="button"
-              disabled={sending || hunterMeta.blocked || !toEmail.trim() || !body.trim()}
+              disabled={
+                sending ||
+                isCurrentEmailBlocked ||
+                !canSendNowViaGmail ||
+                !toEmail.trim() ||
+                !body.trim()
+              }
+              title={
+                !canSendNowViaGmail
+                  ? "Connect Gmail with Full Send first, or use Queue / Schedule"
+                  : undefined
+              }
               onClick={() => void handleSend("now")}
               className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-sm bg-primary px-3.5 font-mono text-[11px] font-medium uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -1226,7 +1324,11 @@ function OutboundReviewSplitItem({
               ) : (
                 <SendIcon className="size-3.5" />
               )}
-              {enrollFollowUps ? "Send & Start Sequence" : "Send & Next"}
+              {sending
+                ? "Sending…"
+                : enrollFollowUps
+                  ? "Send & Start Sequence"
+                  : "Send & Next"}
             </button>
           </div>
         </div>

@@ -24,9 +24,9 @@ interface MemoryRulesPanelProps {
     category: MemoryRuleCategory;
     sentiment: "positive" | "negative";
     summary: string;
-  }) => Promise<void> | void;
+  }) => Promise<boolean | void> | boolean | void;
   onToggle: (id: string, active: boolean) => Promise<void> | void;
-  onEdit: (id: string, summary: string) => Promise<void> | void;
+  onEdit: (id: string, summary: string) => Promise<boolean | void> | boolean | void;
   onDelete: (id: string) => Promise<void> | void;
   onPromoteToDealbreaker?: (id: string) => Promise<void> | void;
 }
@@ -57,12 +57,14 @@ export function MemoryRulesPanel({
     if (!cleaned || submitting) return;
     setSubmitting(true);
     try {
-      await onAdd({
+      const ok = await onAdd({
         category,
         sentiment: newSentiment,
         summary: cleaned,
       });
-      setNewSummary("");
+      if (ok !== false) {
+        setNewSummary("");
+      }
     } finally {
       setSubmitting(false);
     }
@@ -74,8 +76,10 @@ export function MemoryRulesPanel({
       setEditingId(null);
       return;
     }
-    await onEdit(id, cleaned);
-    setEditingId(null);
+    const ok = await onEdit(id, cleaned);
+    if (ok !== false) {
+      setEditingId(null);
+    }
   }
 
   function formatOrigin(rule: MemoryRuleItem): string {

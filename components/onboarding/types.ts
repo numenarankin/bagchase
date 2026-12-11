@@ -47,6 +47,12 @@ export interface ApplicationProfile {
   eeoPreference: string;
 }
 
+export interface OnboardingResumeExperienceItem {
+  company: string;
+  role: string;
+  years: string;
+}
+
 export interface OnboardingResumeSummary {
   id: string;
   name: string;
@@ -56,6 +62,8 @@ export interface OnboardingResumeSummary {
   skillCount: number;
   sourceFileName: string | null;
   hasRawText: boolean;
+  experience?: OnboardingResumeExperienceItem[];
+  skills?: string[];
 }
 
 export interface OnboardingGmailState {
@@ -246,6 +254,152 @@ export const DEFAULT_RUBRIC: DreamJobRubric = {
   redFlags: [],
   searchQueries: [],
 };
+
+/**
+ * Safely normalizes `profiles.affiliations` JSONB (which defaults to `{}` on
+ * fresh Supabase accounts) into a guaranteed `CandidateAffiliations` object.
+ */
+export function normalizeCandidateAffiliations(
+  raw: unknown
+): CandidateAffiliations {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_AFFILIATIONS };
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const schools: SchoolAffiliation[] = Array.isArray(obj.schools)
+    ? obj.schools
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+        .map((item) => ({
+          name: typeof item.name === "string" ? item.name.trim() : "",
+          aliases: Array.isArray(item.aliases)
+            ? item.aliases
+                .filter((a): a is string => typeof a === "string")
+                .map((a) => a.trim())
+                .filter(Boolean)
+            : [],
+          degree: typeof item.degree === "string" ? item.degree.trim() : "",
+          years: typeof item.years === "string" ? item.years.trim() : "",
+        }))
+        .filter((s) => s.name.length > 0)
+    : [];
+
+  const pastEmployers: PastEmployerAffiliation[] = Array.isArray(obj.pastEmployers)
+    ? obj.pastEmployers
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+        .map((item) => ({
+          name: typeof item.name === "string" ? item.name.trim() : "",
+          aliases: Array.isArray(item.aliases)
+            ? item.aliases
+                .filter((a): a is string => typeof a === "string")
+                .map((a) => a.trim())
+                .filter(Boolean)
+            : [],
+          role: typeof item.role === "string" ? item.role.trim() : "",
+          years: typeof item.years === "string" ? item.years.trim() : "",
+        }))
+        .filter((e) => e.name.length > 0)
+    : [];
+
+  const cities = Array.isArray(obj.cities)
+    ? obj.cities
+        .filter((c): c is string => typeof c === "string")
+        .map((c) => c.trim())
+        .filter(Boolean)
+    : [];
+
+  const communities = Array.isArray(obj.communities)
+    ? obj.communities
+        .filter((c): c is string => typeof c === "string")
+        .map((c) => c.trim())
+        .filter(Boolean)
+    : [];
+
+  return { schools, pastEmployers, cities, communities };
+}
+
+/**
+ * Safely normalizes `profiles.application_profile` JSONB so controlled inputs
+ * never receive `null` or `undefined` on fresh/partial accounts.
+ */
+export function normalizeOnboardingApplicationProfile(
+  raw: unknown
+): ApplicationProfile {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_APPLICATION_PROFILE };
+  }
+  const obj = raw as Record<string, unknown>;
+  return {
+    phone: typeof obj.phone === "string" ? obj.phone : DEFAULT_APPLICATION_PROFILE.phone,
+    city: typeof obj.city === "string" ? obj.city : DEFAULT_APPLICATION_PROFILE.city,
+    state: typeof obj.state === "string" ? obj.state : DEFAULT_APPLICATION_PROFILE.state,
+    zip: typeof obj.zip === "string" ? obj.zip : DEFAULT_APPLICATION_PROFILE.zip,
+    linkedinUrl:
+      typeof obj.linkedinUrl === "string"
+        ? obj.linkedinUrl
+        : DEFAULT_APPLICATION_PROFILE.linkedinUrl,
+    portfolioUrl:
+      typeof obj.portfolioUrl === "string"
+        ? obj.portfolioUrl
+        : DEFAULT_APPLICATION_PROFILE.portfolioUrl,
+    workAuthorizedUs:
+      typeof obj.workAuthorizedUs === "boolean"
+        ? obj.workAuthorizedUs
+        : DEFAULT_APPLICATION_PROFILE.workAuthorizedUs,
+    requiresSponsorship:
+      typeof obj.requiresSponsorship === "boolean"
+        ? obj.requiresSponsorship
+        : DEFAULT_APPLICATION_PROFILE.requiresSponsorship,
+    noticePeriod:
+      typeof obj.noticePeriod === "string"
+        ? obj.noticePeriod
+        : DEFAULT_APPLICATION_PROFILE.noticePeriod,
+    earliestStartDate:
+      typeof obj.earliestStartDate === "string"
+        ? obj.earliestStartDate
+        : DEFAULT_APPLICATION_PROFILE.earliestStartDate,
+    pronouns:
+      typeof obj.pronouns === "string"
+        ? obj.pronouns
+        : DEFAULT_APPLICATION_PROFILE.pronouns,
+    eeoPreference:
+      typeof obj.eeoPreference === "string"
+        ? obj.eeoPreference
+        : DEFAULT_APPLICATION_PROFILE.eeoPreference,
+  };
+}
+
+/**
+ * Safely extracts compact experience rows from `resume_variants.experience` JSONB.
+ */
+export function extractResumeExperienceRows(
+  raw: unknown
+): OnboardingResumeExperienceItem[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((item) => ({
+      company:
+        typeof item.company === "string"
+          ? item.company.trim()
+          : typeof item.organization === "string"
+            ? item.organization.trim()
+            : "",
+      role:
+        typeof item.role === "string"
+          ? item.role.trim()
+          : typeof item.title === "string"
+            ? item.title.trim()
+            : "",
+      years:
+        typeof item.years === "string"
+          ? item.years.trim()
+          : typeof item.period === "string"
+            ? item.period.trim()
+            : "",
+    }))
+    .filter((row) => row.company.length > 0 || row.role.length > 0);
+}
 
 /**
  * Deterministic fallback rubric builder when OpenRouter API key is not configured

@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { cronAuthErrorResponse, verifyCronRequest } from "@/lib/cron/auth";
-import { runDiscoveryForUser } from "@/lib/jobs/discover-runner";
+import {
+  runDiscoveryForUser,
+  scorePendingDiscoveredJobsForUser,
+} from "@/lib/jobs/discover-runner";
 import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
 
 export const maxDuration = 300;
@@ -115,8 +118,18 @@ export async function GET(request: Request) {
         supabase: admin,
         userId,
         triggerKind: "cron",
-        maxJobsToScore: 20,
+        maxJobsToScore: 250,
+        immediateAiLimit: 30,
       });
+
+      if (outcome.pendingAiCount > 0) {
+        await scorePendingDiscoveredJobsForUser({
+          supabase: admin,
+          userId,
+          maxJobs: 220,
+          timeBudgetMs: 120_000,
+        });
+      }
 
       results.push({
         userId,

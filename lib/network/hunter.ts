@@ -1,6 +1,7 @@
 import "server-only";
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { executeComposioSessionTool } from "@/lib/composio/session";
 import { getEnv, isComposioConfigured } from "@/lib/env";
 import { normalizeDomain } from "@/lib/network/data";
 import type { EmailVerificationStatus } from "@/lib/network/types";
@@ -10,7 +11,7 @@ import { recordExternalApiUsage } from "@/lib/usage/ledger";
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const HUNTER_BASE_URL = "https://api.hunter.io/v2";
-const COMPOSIO_BASE_URL = "https://backend.composio.dev/api/v3";
+const COMPOSIO_V31_BASE_URL = "https://backend.composio.dev/api/v3.1";
 
 export interface HunterResolveResult {
   email: string | null;
@@ -291,74 +292,81 @@ async function callDirectHunterVerifier(
 }
 
 /**
- * Discovers or validates a Composio Hunter tool slug at runtime if needed,
- * then executes via Composio v3 REST API (`POST /api/v3/tools/execute/{slug}`).
+ * Executes a Hunter tool via Composio's v3.1 Tool Router Session API
+ * (required for Composio Instant Toolkits as well as connected accounts).
  */
 async function executeComposioHunterTool(
   composioApiKey: string,
   preferredSlug: "HUNTER_EMAIL_FINDER" | "HUNTER_EMAIL_VERIFIER",
   args: Record<string, unknown>,
   userId: string
-): Promise<Record<string, unknown> | null> {
-  const runSlug = async (slug: string) => {
-    const res = await fetch(`${COMPOSIO_BASE_URL}/tools/execute/${slug}`, {
-      method: "POST",
-      headers: {
-        "x-api-key": composioApiKey,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        connected_account_id: "instant_account",
-        user_id: userId,
-        arguments: args,
-      }),
-      cache: "no-store",
-    });
+): Promise<{
+  payload: Record<string, unknown> | null;
+  errorMessage?: string;
+  needsConnectionOrInstant?: boolean;
+}> {
+  const exec = await executeComposioSessionTool({
+    composioApiKey,
+    userId,
+    toolkitSlug: "hunter",
+    toolSlug: preferredSlug,
+    arguments: args,
+    estimatedCostUsd: 0.01,
+  });
 
-    await recordExternalApiUsage({
-      userId,
-      provider: "composio",
-      endpoint: `/v3/tools/execute/${slug}`,
-      requestUnits: 1,
-      estimatedCostUsd: 0.01,
-      metadata: { toolkit: "hunter", status: res.status },
-    });
-
-    if (!res.ok) return null;
-    const payload = (await res.json()) as Record<string, unknown>;
-    return payload;
-  };
-
-  const directTry = await runSlug(preferredSlug);
-  if (directTry) return directTry;
-
-  // Runtime slug discovery fallback per Composio skill guidelines (never invent slugs)
-  try {
-    const listRes = await fetch(
-      `${COMPOSIO_BASE_URL}/tools?toolkit_slug=hunter&limit=50`,
-      {
-        headers: { "x-api-key": composioApiKey },
-        cache: "no-store",
-      }
-    );
-    if (!listRes.ok) return null;
-    const listJson = (await listRes.json()) as {
-      items?: Array<{ slug?: string }>;
-    };
-    const keyword =
-      preferredSlug === "HUNTER_EMAIL_FINDER" ? "finder" : "verif";
-    const discovered = listJson.items?.find((item) =>
-      String(item.slug ?? "").toLowerCase().includes(keyword)
-    )?.slug;
-
-    if (discovered && discovered !== preferredSlug) {
-      return await runSlug(discovered);
-    }
-  } catch {
-    // Non-fatal fallback
+  if (exec.ok && exec.data) {
+    return { payload: exec.data };
   }
 
-  return null;
+  // If the error is NOT a missing connection/Instant toggle, try runtime slug discovery
+  if (!exec.needsConnectionOrInstant) {
+    try {
+      const listRes = await fetch(
+        `${COMPOSIO_V31_BASE_URL}/tools?toolkit_slug=hunter&limit=50`,
+        {
+          headers: { "x-api-key": composioApiKey },
+          cache: "no-store",
+        }
+      );
+      if (listRes.ok) {
+        const listJson = (await listRes.json()) as {
+          items?: Array<{ slug?: string }>;
+        };
+        const keyword =
+          preferredSlug === "HUNTER_EMAIL_FINDER" ? "finder" : "verif";
+        const discovered = listJson.items?.find((item) =>
+          String(item.slug ?? "").toLowerCase().includes(keyword)
+        )?.slug;
+
+        if (discovered && discovered !== preferredSlug) {
+          const retry = await executeComposioSessionTool({
+            composioApiKey,
+            userId,
+            toolkitSlug: "hunter",
+            toolSlug: discovered,
+            arguments: args,
+            estimatedCostUsd: 0.01,
+          });
+          if (retry.ok && retry.data) {
+            return { payload: retry.data };
+          }
+          return {
+            payload: null,
+            errorMessage: retry.errorMessage,
+            needsConnectionOrInstant: retry.needsConnectionOrInstant,
+          };
+        }
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  return {
+    payload: null,
+    errorMessage: exec.errorMessage,
+    needsConnectionOrInstant: exec.needsConnectionOrInstant,
+  };
 }
 
 function extractComposioData(
@@ -483,6 +491,8 @@ export async function findAndVerifyContactEmail(
   let providerUsed: HunterResolveResult["providerUsed"] =
     creds.mode === "composio" ? "composio_hunter" : "hunter_direct";
 
+  let composioErrorNote: string | null = null;
+
   // 4a. Direct Hunter.io flow
   if (creds.hunterApiKey) {
     if (!currentEmail && domain && firstName && lastName) {
@@ -511,7 +521,7 @@ export async function findAndVerifyContactEmail(
       }
     }
   } else if (creds.composioApiKey) {
-    // 4b. Composio Hunter toolkit fallback
+    // 4b. Composio Hunter toolkit via v3.1 Tool Router Session (supports Instant Toolkits)
     providerUsed = "composio_hunter";
     if (!currentEmail && domain && firstName && lastName) {
       const rawFinder = await executeComposioHunterTool(
@@ -524,7 +534,10 @@ export async function findAndVerifyContactEmail(
         },
         userId
       );
-      const data = extractComposioData(rawFinder);
+      if (rawFinder.errorMessage) {
+        composioErrorNote = rawFinder.errorMessage;
+      }
+      const data = extractComposioData(rawFinder.payload);
       if (data && typeof data.email === "string" && data.email.includes("@")) {
         currentEmail = data.email.trim().toLowerCase();
         if (typeof data.score === "number") {
@@ -540,7 +553,10 @@ export async function findAndVerifyContactEmail(
         { email: currentEmail },
         userId
       );
-      const data = extractComposioData(rawVerify);
+      if (rawVerify.errorMessage) {
+        composioErrorNote = rawVerify.errorMessage;
+      }
+      const data = extractComposioData(rawVerify.payload);
       if (data) {
         verifiedStatus = mapHunterStatus(
           String(data.status ?? data.result ?? "")
@@ -575,8 +591,11 @@ export async function findAndVerifyContactEmail(
     note: currentEmail
       ? verifiedStatus === "invalid"
         ? "Email marked invalid by Hunter — outbound sending is blocked."
-        : `Verified via ${providerUsed === "composio_hunter" ? "Hunter (Composio)" : "Hunter.io"}.`
-      : "No matching work email found for this contact and domain.",
+        : composioErrorNote
+          ? composioErrorNote
+          : `Verified via ${providerUsed === "composio_hunter" ? "Hunter (Composio)" : "Hunter.io"}.`
+      : composioErrorNote ??
+        "No matching work email found for this contact and domain.",
   };
 }
 
