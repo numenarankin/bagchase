@@ -2,9 +2,11 @@
 
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { getEnv, isSupabaseConfigured } from "@/lib/env";
+import { isSupabaseConfigured } from "@/lib/env";
 import { INVITE_ONLY_ACTION_ERROR, isEmailWhitelisted } from "@/lib/auth/whitelist";
 import { tryCreateServerSupabaseClient } from "@/lib/supabase/server";
+
+const AUTH_SITE_URL = "https://bagchase.vercel.app";
 
 export interface AuthActionResult {
   ok: boolean;
@@ -167,7 +169,6 @@ export async function signUpWithPasswordAction(input: {
     return { ok: false, error: "Authentication service is unavailable." };
   }
 
-  const { appUrl } = getEnv();
   const { data, error } = await supabase.auth.signUp({
     email: parsed.data.email,
     password: parsed.data.password,
@@ -175,7 +176,7 @@ export async function signUpWithPasswordAction(input: {
       data: {
         full_name: parsed.data.fullName,
       },
-      emailRedirectTo: `${appUrl.replace(/\/$/, "")}/auth/callback?next=/onboarding`,
+      emailRedirectTo: `${AUTH_SITE_URL}/auth/callback?next=/onboarding`,
     },
   });
 
@@ -230,12 +231,11 @@ export async function sendMagicLinkAction(input: {
     return { ok: false, error: "Authentication service is unavailable." };
   }
 
-  const { appUrl } = getEnv();
   const safeNext = sanitizeNextPath(parsed.data.next);
   const { error } = await supabase.auth.signInWithOtp({
     email: parsed.data.email,
     options: {
-      emailRedirectTo: `${appUrl.replace(/\/$/, "")}/auth/callback?next=${encodeURIComponent(safeNext)}`,
+      emailRedirectTo: `${AUTH_SITE_URL}/auth/callback?next=${encodeURIComponent(safeNext)}`,
     },
   });
 
@@ -268,12 +268,11 @@ export async function signInWithGoogleAction(
     return { ok: false, error: "Authentication service is unavailable." };
   }
 
-  const { appUrl } = getEnv();
   const safeNext = sanitizeNextPath(next);
   const { data, error } = await supabase.auth.signInWithOAuth({
     provider: "google",
     options: {
-      redirectTo: `${appUrl.replace(/\/$/, "")}/auth/callback?next=${encodeURIComponent(safeNext)}`,
+      redirectTo: `${AUTH_SITE_URL}/auth/callback?next=${encodeURIComponent(safeNext)}`,
       scopes: "openid email profile",
     },
   });
@@ -318,9 +317,8 @@ export async function resetPasswordAction(input: {
     return { ok: false, error: "Authentication service is unavailable." };
   }
 
-  const { appUrl } = getEnv();
   await supabase.auth.resetPasswordForEmail(parsed.data.email, {
-    redirectTo: `${appUrl.replace(/\/$/, "")}/auth/callback?next=/settings`,
+    redirectTo: `${AUTH_SITE_URL}/auth/callback?next=/settings`,
   });
 
   return {

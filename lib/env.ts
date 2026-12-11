@@ -88,7 +88,7 @@ function readCommaSeparatedEmailsEnv(key: CanonicalEnvKey): string[] {
 
 export function getEnv() {
   return {
-    appUrl: readEnv("NEXT_PUBLIC_APP_URL") ?? "http://localhost:3000",
+    appUrl: readEnv("NEXT_PUBLIC_APP_URL") ?? "https://bagchase.vercel.app",
     allowedSignupEmails: readCommaSeparatedEmailsEnv("ALLOWED_SIGNUP_EMAILS"),
 
     supabaseUrl: readEnv("NEXT_PUBLIC_SUPABASE_URL"),
