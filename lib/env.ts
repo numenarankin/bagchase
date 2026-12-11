@@ -19,7 +19,6 @@ export class EnvNotConfiguredError extends Error {
 }
 
 export const CANONICAL_ENV_KEYS = [
-  "NEXT_PUBLIC_APP_URL",
   "ALLOWED_SIGNUP_EMAILS",
   "NEXT_PUBLIC_SUPABASE_URL",
   "NEXT_PUBLIC_SUPABASE_ANON_KEY",
@@ -86,9 +85,11 @@ function readCommaSeparatedEmailsEnv(key: CanonicalEnvKey): string[] {
   return Array.from(unique);
 }
 
+export const APP_URL = "https://bagchase.vercel.app" as const;
+
 export function getEnv() {
   return {
-    appUrl: readEnv("NEXT_PUBLIC_APP_URL") ?? "https://bagchase.vercel.app",
+    appUrl: APP_URL,
     allowedSignupEmails: readCommaSeparatedEmailsEnv("ALLOWED_SIGNUP_EMAILS"),
 
     supabaseUrl: readEnv("NEXT_PUBLIC_SUPABASE_URL"),
