@@ -112,7 +112,7 @@ export async function POST(request: Request) {
       userId: user.id,
       triggerKind: "manual",
       maxJobsToScore: parsed.data.maxJobs ?? 250,
-      immediateAiLimit: 30,
+      immediateAiLimit: 10,
       requestedChannels: parsed.data.channels,
     });
 

@@ -747,7 +747,7 @@ export function JobsWorkspace({
       const res = await fetch("/api/jobs/scan", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ maxJobs: 10 }),
+        body: JSON.stringify({ maxJobs: 250 }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -1503,16 +1503,16 @@ export function JobsWorkspace({
           <Button
             type="button"
             size="sm"
-            variant="secondary"
+            variant="default"
             disabled={scanning}
             onClick={handleRunScan}
-            className="h-7 gap-1.5 px-2.5 text-xs"
+            className="h-7 gap-1.5 px-3 text-xs font-medium"
           >
             <RefreshCw01
               className={cn("size-3", scanning && "animate-spin")}
-              strokeWidth={1.7}
+              strokeWidth={1.8}
             />
-            <span>{scanning ? "Scanning..." : "Run Scan"}</span>
+            <span>{scanning ? "Searching..." : "Search Jobs"}</span>
           </Button>
 
           {/* Add URL / Paste JD Dialog */}
