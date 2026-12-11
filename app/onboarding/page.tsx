@@ -1,5 +1,6 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
+import { redirect } from "next/navigation";
 import {
   isComposioConfigured,
   isOpenRouterConfigured,
@@ -134,13 +135,7 @@ async function OnboardingLoader({ searchParams }: OnboardingPageProps) {
   } = await supabase.auth.getUser();
 
   if (!user) {
-    return (
-      <OnboardingWizard
-        initialState={fallback}
-        gmailCallbackStatus={gmailCallbackStatus}
-        gmailCallbackReason={gmailCallbackReason}
-      />
-    );
+    redirect("/auth?next=/onboarding");
   }
 
   const [profileRes, configRes, resumeRes, integrationsRes, contactsCountRes] =
