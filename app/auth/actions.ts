@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { isSupabaseConfigured } from "@/lib/env";
 import { INVITE_ONLY_ACTION_ERROR, isEmailWhitelisted } from "@/lib/auth/whitelist";
+import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
 import { tryCreateServerSupabaseClient } from "@/lib/supabase/server";
 
 const AUTH_SITE_URL = "https://bagchase.vercel.app";
@@ -167,6 +168,48 @@ export async function signUpWithPasswordAction(input: {
   const supabase = await tryCreateServerSupabaseClient();
   if (!supabase) {
     return { ok: false, error: "Authentication service is unavailable." };
+  }
+
+  // Whitelisted invite-only users are auto-confirmed via service_role so
+  // signup logs straight into /onboarding without relying on Supabase SMTP templates.
+  const admin = tryCreateAdminSupabaseClient();
+  if (admin) {
+    const { error: createError } = await admin.auth.admin.createUser({
+      email: parsed.data.email,
+      password: parsed.data.password,
+      email_confirm: true,
+      user_metadata: {
+        full_name: parsed.data.fullName,
+      },
+    });
+
+    if (createError) {
+      const msg = createError.message.toLowerCase();
+      if (msg.includes("already") || msg.includes("exists") || msg.includes("registered")) {
+        return {
+          ok: false,
+          error: "An account with this email already exists. Please sign in instead.",
+        };
+      }
+      return {
+        ok: false,
+        error: createError.message || "Could not create your account. Please try again.",
+      };
+    }
+
+    const { error: signInError } = await supabase.auth.signInWithPassword({
+      email: parsed.data.email,
+      password: parsed.data.password,
+    });
+
+    if (signInError) {
+      return {
+        ok: false,
+        error: "Account created, but automatic sign-in failed. Please sign in with your password.",
+      };
+    }
+
+    redirect("/onboarding");
   }
 
   const { data, error } = await supabase.auth.signUp({
