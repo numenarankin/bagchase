@@ -9,17 +9,33 @@ import {
   ChevronDownIcon,
   CopyIcon,
   DownloadIcon,
+  HistoryIcon,
+  Loader2Icon,
   PlusIcon,
   PrinterIcon,
-  RefreshCwIcon,
+  SparklesIcon,
+  SquareIcon,
+  Trash2Icon,
   UploadIcon,
+  Wand2Icon,
   XIcon,
 } from "lucide-react";
+import { BrowserPromptGenerator } from "@/components/applications/browser-prompt-generator";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
+  SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -30,18 +46,8 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import {
-  bagchaseHref,
-  CANONICAL_OPPORTUNITIES,
-  CANONICAL_RESUME_VARIANTS,
-} from "@/lib/bagchase/canonical";
-import {
-  INITIAL_SAVED_DRAFTS,
-  INITIAL_TEMPLATES,
-  INITIAL_WRITING_SAMPLES,
-  STYLE_PROFILES,
-  TARGET_JOBS,
-} from "@/lib/cover-letters/data";
+import { Textarea } from "@/components/ui/textarea";
+import { EMPHASIS_OPTIONS, STYLE_PROFILES } from "@/lib/cover-letters/data";
 import {
   analyzeVoiceAndDraft,
   countWords,
@@ -50,7 +56,11 @@ import {
 } from "@/lib/cover-letters/engine";
 import type {
   CoverLetterTemplate,
+  CoverLetterVersion,
+  CoverLettersWorkspaceData,
   DraftStatus,
+  GroundingMeta,
+  LearnedVoiceRule,
   SampleSourceType,
   SavedDraft,
   StyleIntensity,
@@ -61,253 +71,32 @@ import type {
 } from "@/lib/cover-letters/types";
 import { cn } from "@/lib/utils";
 
-type CoverLettersTab = "letters" | "templates" | "voice";
+type CoverLettersTab = "letters" | "templates" | "voice" | "browser-prompts";
 
-const DEFAULT_EMPHASIS_IDS = ["metrics", "product-hook", "systems-depth"];
 const CUSTOM_JOB_ID = "__custom__";
+const DEFAULT_EMPHASIS_IDS = [
+  "quantified-impact",
+  "company-hook",
+  "exec-partnership",
+];
 
-const OPP_TO_JOB_ID: Record<string, string> = {
-  "opp-stripe": "stripe-staff-product",
-  "opp-anthropic": "anthropic-product-eng",
-  "opp-linear": "linear-senior-fe",
-  "opp-vercel": "vercel-staff-dx",
-  "opp-figma": "figma-staff-design-sys",
-};
-
-let nextLetterSeq = 1;
-
-function formatTodayLabel(): string {
-  return new Date().toLocaleDateString("en-US", {
-    month: "short",
-    day: "2-digit",
-    year: "numeric",
-  });
+let previewLocalIdSeq = 0;
+function nextPreviewLocalId(prefix: string): string {
+  previewLocalIdSeq += 1;
+  return `${prefix}-${previewLocalIdSeq}`;
 }
 
-function nextDraftStatus(status: DraftStatus): DraftStatus {
-  if (status === "Polishing") return "Ready";
-  if (status === "Ready") return "Sent";
-  return "Polishing";
-}
-
-function deriveTitleFromFileName(fileName: string): string {
-  return fileName
-    .replace(/\.(pdf|docx|md|markdown|txt)$/i, "")
-    .replace(/[-_]+/g, " ")
-    .replace(/\b\w/g, (char) => char.toUpperCase());
-}
-
-function buildCustomTargetJob(
-  company: string,
-  role: string,
-  hiringManager: string
-): TargetJob {
-  const cleanCompany = company.trim() || "Target Company";
-  const cleanRole = role.trim() || "Staff Software Engineer";
-  const cleanManager = hiringManager.trim() || "Hiring Team";
-
-  return {
-    id: CUSTOM_JOB_ID,
-    company: cleanCompany,
-    role: cleanRole,
-    team: "Engineering",
-    location: "Remote / Hybrid",
-    remoteStatus: "Hybrid",
-    hiringManager: cleanManager,
-    matchScore: 90,
-    resumeVariant: CANONICAL_RESUME_VARIANTS[0].name,
-    keySignals: [
-      "End-to-end systems ownership",
-      "High-craft product execution",
-      "Measured reliability & latency",
-    ],
-    productObservation: `${cleanCompany}'s focus on tight execution and clear user workflows is rare—especially when scaling complex engineering surfaces without losing speed.`,
-    proofAngle:
-      "Most recently I architected revenue-critical product and platform workflows that cut p95 latency by 60%+ while lifting customer adoption across thousands of accounts.",
-    technicalDepth:
-      "I pair pragmatic distributed systems design with crisp TypeScript/React craft, owning reliability, telemetry, and developer ergonomics end-to-end.",
-  };
-}
-
-function resolveInboxHref(
-  jobId: string,
-  company: string,
-  role: string
-): string {
-  const normJob = jobId.toLowerCase();
-  const normCompany = company.trim().toLowerCase();
-  const opp = CANONICAL_OPPORTUNITIES.find(
-    (o) =>
-      o.coverLetterJobId?.toLowerCase() === normJob ||
-      o.id.toLowerCase() === normJob ||
-      (normCompany.length > 0 && o.company.toLowerCase() === normCompany)
-  );
-  if (opp) {
-    return bagchaseHref.inbox({ opportunity: opp.id });
-  }
-  return bagchaseHref.inbox({ role: `${company} — ${role}` });
-}
-
-interface InitialStudioState {
-  studioOpen: boolean;
-  activeDraftId: string | null;
-  selectedJobId: string;
-  customCompany: string;
-  customRole: string;
-  customHiringManager: string;
-  selectedTemplateId: string;
-  selectedProfileId: StyleProfileId;
-  intensity: StyleIntensity;
-  draftTitle: string;
-  draftContent: string;
-}
-
-function resolveInitialStudioState(
+function resolveInitialTab(
   searchParams: ReadonlyURLSearchParams
-): InitialStudioState {
-  const defaultState: InitialStudioState = {
-    studioOpen: false,
-    activeDraftId: null,
-    selectedJobId: TARGET_JOBS[0].id,
-    customCompany: "",
-    customRole: "",
-    customHiringManager: "",
-    selectedTemplateId: INITIAL_TEMPLATES[0].id,
-    selectedProfileId: "crisp-operator",
-    intensity: "balanced",
-    draftTitle: "",
-    draftContent: "",
-  };
-
-  const draftParam = searchParams.get("draft")?.trim();
-  if (draftParam) {
-    const foundDraft = INITIAL_SAVED_DRAFTS.find(
-      (d) => d.id.toLowerCase() === draftParam.toLowerCase()
-    );
-    if (foundDraft) {
-      const hasKnownJob = TARGET_JOBS.some((j) => j.id === foundDraft.jobId);
-      return {
-        studioOpen: true,
-        activeDraftId: foundDraft.id,
-        selectedJobId: hasKnownJob ? foundDraft.jobId : CUSTOM_JOB_ID,
-        customCompany: hasKnownJob ? "" : foundDraft.company,
-        customRole: hasKnownJob ? "" : foundDraft.role,
-        customHiringManager: "",
-        selectedTemplateId: INITIAL_TEMPLATES.some(
-          (t) => t.id === foundDraft.templateId
-        )
-          ? foundDraft.templateId
-          : INITIAL_TEMPLATES[0].id,
-        selectedProfileId: foundDraft.styleProfileId,
-        intensity: foundDraft.intensity,
-        draftTitle: foundDraft.title,
-        draftContent: foundDraft.content,
-      };
-    }
+): CoverLettersTab {
+  const tab = searchParams.get("tab");
+  if (tab === "browser-prompts" || tab === "browser-prompt") {
+    return "browser-prompts";
   }
-
-  const jobParam = searchParams.get("job")?.trim();
-  if (jobParam) {
-    const norm = jobParam.toLowerCase();
-    const mappedId = OPP_TO_JOB_ID[norm];
-    const opp = CANONICAL_OPPORTUNITIES.find(
-      (o) =>
-        o.id.toLowerCase() === norm ||
-        o.coverLetterJobId?.toLowerCase() === norm ||
-        o.resumeRoleId?.toLowerCase() === norm ||
-        o.company.toLowerCase() === norm
-    );
-
-    const matchedJob =
-      TARGET_JOBS.find((j) => j.id.toLowerCase() === norm) ??
-      (mappedId ? TARGET_JOBS.find((j) => j.id === mappedId) : undefined) ??
-      (opp?.coverLetterJobId
-        ? TARGET_JOBS.find((j) => j.id === opp.coverLetterJobId)
-        : undefined) ??
-      TARGET_JOBS.find(
-        (j) =>
-          j.company.toLowerCase() === norm ||
-          (opp ? j.company.toLowerCase() === opp.company.toLowerCase() : false)
-      );
-
-    const activeSamples = INITIAL_WRITING_SAMPLES.filter((s) => s.active);
-    const tpl = INITIAL_TEMPLATES[0];
-    const profile = STYLE_PROFILES[0];
-
-    if (matchedJob) {
-      const generated = generateCoverLetter({
-        job: matchedJob,
-        template: tpl,
-        profile,
-        intensity: "balanced",
-        emphasisIds: DEFAULT_EMPHASIS_IDS,
-        customPoints: "",
-        activeSamples,
-      });
-      return {
-        ...defaultState,
-        studioOpen: true,
-        selectedJobId: matchedJob.id,
-        draftTitle: `${matchedJob.company} — ${matchedJob.role}`,
-        draftContent: generated,
-      };
-    }
-
-    if (opp) {
-      const customJob = buildCustomTargetJob(
-        opp.company,
-        opp.role,
-        opp.primaryContact
-      );
-      const generated = generateCoverLetter({
-        job: customJob,
-        template: tpl,
-        profile,
-        intensity: "balanced",
-        emphasisIds: DEFAULT_EMPHASIS_IDS,
-        customPoints: "",
-        activeSamples,
-      });
-      return {
-        ...defaultState,
-        studioOpen: true,
-        selectedJobId: CUSTOM_JOB_ID,
-        customCompany: opp.company,
-        customRole: opp.role,
-        customHiringManager: opp.primaryContact,
-        draftTitle: `${opp.company} — ${opp.role}`,
-        draftContent: generated,
-      };
-    }
+  if (tab === "letters" || tab === "templates" || tab === "voice") {
+    return tab;
   }
-
-  return defaultState;
-}
-
-function StatBox({
-  label,
-  value,
-  accent = false,
-}: {
-  label: string;
-  value: string;
-  accent?: boolean;
-}) {
-  return (
-    <div className="flex flex-col gap-1.5 rounded-[0.15rem] border border-border/70 px-4 py-3.5">
-      <span className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
-        {label}
-      </span>
-      <span
-        className={cn(
-          "text-xl font-medium tracking-tight tabular-nums",
-          accent ? "text-primary" : "text-foreground"
-        )}
-      >
-        {value}
-      </span>
-    </div>
-  );
+  return "letters";
 }
 
 function TabButton({
@@ -347,1415 +136,2044 @@ function TabButton({
   );
 }
 
-export function CoverLettersWorkspace() {
-  const searchParams = useSearchParams();
-  return (
-    <CoverLettersWorkspaceInner
-      key={searchParams.toString()}
-      searchParams={searchParams}
-    />
-  );
+interface CoverLettersWorkspaceProps {
+  initialData: CoverLettersWorkspaceData;
 }
 
-function CoverLettersWorkspaceInner({
-  searchParams,
-}: {
-  searchParams: ReadonlyURLSearchParams;
-}) {
-  const initialStudio = React.useMemo(
-    () => resolveInitialStudioState(searchParams),
-    [searchParams]
+export function CoverLettersWorkspace({
+  initialData,
+}: CoverLettersWorkspaceProps) {
+  const searchParams = useSearchParams();
+  const { configured, authenticated } = initialData;
+  const canPersist = configured && authenticated;
+
+  const searchParamsKey = searchParams.toString();
+  const urlTab = resolveInitialTab(searchParams);
+  const [tabState, setTabState] = React.useState<{
+    paramKey: string;
+    tab: CoverLettersTab;
+  }>(() => ({ paramKey: searchParamsKey, tab: urlTab }));
+  const activeTab: CoverLettersTab =
+    tabState.paramKey === searchParamsKey ? tabState.tab : urlTab;
+  const setActiveTab = React.useCallback(
+    (next: CoverLettersTab) => {
+      setTabState({ paramKey: searchParamsKey, tab: next });
+    },
+    [searchParamsKey]
   );
 
-  const [activeTab, setActiveTab] = React.useState<CoverLettersTab>("letters");
-
-  // Full libraries
-  const [savedDrafts, setSavedDrafts] =
-    React.useState<SavedDraft[]>(INITIAL_SAVED_DRAFTS);
-  const [templates, setTemplates] =
-    React.useState<CoverLetterTemplate[]>(INITIAL_TEMPLATES);
+  // Domain state
+  const [drafts, setDrafts] = React.useState<SavedDraft[]>(initialData.drafts);
+  const [templates, setTemplates] = React.useState<CoverLetterTemplate[]>(
+    initialData.templates
+  );
   const [samples, setSamples] = React.useState<WritingSample[]>(
-    INITIAL_WRITING_SAMPLES
+    initialData.samples
   );
-  const [avoidedCliches, setAvoidedCliches] = React.useState<string[]>(
-    STYLE_PROFILES[0].avoidedCliches
+  const [voiceRules, setVoiceRules] = React.useState<LearnedVoiceRule[]>(
+    initialData.voiceRules
   );
+  const [avoidPhrases, setAvoidPhrases] = React.useState<string[]>(
+    initialData.avoidPhrases
+  );
+  const [newAvoidPhrase, setNewAvoidPhrase] = React.useState("");
+  const targetJobs = initialData.targetJobs;
 
-  // Studio view state (initialized cleanly from URL params if present)
-  const [studioOpen, setStudioOpen] = React.useState(initialStudio.studioOpen);
+  // Studio state
+  const initialOppParam =
+    searchParams.get("opportunity") || searchParams.get("job");
+  const initialDraftParam = searchParams.get("draft");
+
+  const matchedInitialDraft = React.useMemo(() => {
+    if (initialDraftParam) {
+      return drafts.find((d) => d.id === initialDraftParam) ?? null;
+    }
+    if (initialOppParam) {
+      return (
+        drafts.find(
+          (d) =>
+            d.opportunityId === initialOppParam ||
+            d.discoveredJobId === initialOppParam ||
+            d.jobId === initialOppParam
+        ) ?? null
+      );
+    }
+    return null;
+  }, [initialDraftParam, initialOppParam, drafts]);
+
+  const [studioOpen, setStudioOpen] = React.useState<boolean>(() =>
+    Boolean(
+      (initialOppParam || initialDraftParam) &&
+        resolveInitialTab(searchParams) === "letters"
+    )
+  );
   const [activeDraftId, setActiveDraftId] = React.useState<string | null>(
-    initialStudio.activeDraftId
+    matchedInitialDraft?.id ?? null
   );
-  const [selectedJobId, setSelectedJobId] = React.useState<string>(
-    initialStudio.selectedJobId
-  );
+  const [selectedJobId, setSelectedJobId] = React.useState<string>(() => {
+    if (matchedInitialDraft) return matchedInitialDraft.jobId;
+    if (initialOppParam) {
+      const m = targetJobs.find(
+        (j) =>
+          j.id === initialOppParam ||
+          j.opportunityId === initialOppParam ||
+          j.discoveredJobId === initialOppParam
+      );
+      if (m) return m.id;
+    }
+    return targetJobs[0]?.id ?? CUSTOM_JOB_ID;
+  });
   const [customCompany, setCustomCompany] = React.useState(
-    initialStudio.customCompany
+    matchedInitialDraft?.company ?? ""
   );
-  const [customRole, setCustomRole] = React.useState(initialStudio.customRole);
-  const [customHiringManager, setCustomHiringManager] = React.useState(
-    initialStudio.customHiringManager
+  const [customRole, setCustomRole] = React.useState(
+    matchedInitialDraft?.role ?? ""
+  );
+  const [hiringManager, setHiringManager] = React.useState(
+    matchedInitialDraft?.hiringManager ?? "Hiring Team"
+  );
+  const [selectedResumeId, setSelectedResumeId] = React.useState<string>(
+    matchedInitialDraft?.resumeVariantId ??
+      initialData.resumeOptions.find((r) => r.isDefault)?.id ??
+      initialData.resumeOptions[0]?.id ??
+      ""
   );
   const [selectedTemplateId, setSelectedTemplateId] = React.useState<string>(
-    initialStudio.selectedTemplateId
+    matchedInitialDraft?.templateId || templates[0]?.id || ""
   );
   const [selectedProfileId, setSelectedProfileId] =
-    React.useState<StyleProfileId>(initialStudio.selectedProfileId);
+    React.useState<StyleProfileId>(
+      matchedInitialDraft?.styleProfileId ?? "crisp-operator"
+    );
   const [intensity, setIntensity] = React.useState<StyleIntensity>(
-    initialStudio.intensity
+    matchedInitialDraft?.intensity ?? initialData.defaultIntensity
   );
-  const [customPoints, setCustomPoints] = React.useState("");
-  const [draftTitle, setDraftTitle] = React.useState(initialStudio.draftTitle);
+  const [emphasisIds, setEmphasisIds] = React.useState<string[]>(
+    matchedInitialDraft?.emphasisIds?.length
+      ? matchedInitialDraft.emphasisIds
+      : DEFAULT_EMPHASIS_IDS
+  );
+  const [customPoints, setCustomPoints] = React.useState(
+    matchedInitialDraft?.customPoints ?? ""
+  );
   const [draftContent, setDraftContent] = React.useState(
-    initialStudio.draftContent
+    matchedInitialDraft?.content ?? ""
   );
-  const [lastGeneratedContent, setLastGeneratedContent] = React.useState(
-    initialStudio.draftContent
-  );
-  const [copiedId, setCopiedId] = React.useState<string | null>(null);
-  const [justSaved, setJustSaved] = React.useState(false);
-
-  // Templates tab state
-  const [expandedTemplateId, setExpandedTemplateId] = React.useState<
+  const [originalAiContent, setOriginalAiContent] = React.useState<
     string | null
-  >(null);
-  const [addingTemplate, setAddingTemplate] = React.useState(false);
-  const [draftTplName, setDraftTplName] = React.useState("");
-  const [draftTplKind, setDraftTplKind] =
-    React.useState<TemplateKind>("template");
-  const [draftTplBody, setDraftTplBody] = React.useState("");
-  const tplFileInputRef = React.useRef<HTMLInputElement | null>(null);
+  >(matchedInitialDraft?.originalAiContent ?? null);
+  const [draftStatus, setDraftStatus] = React.useState<DraftStatus>(
+    matchedInitialDraft?.status ?? "Polishing"
+  );
+  const [groundingMeta, setGroundingMeta] = React.useState<GroundingMeta | null>(
+    matchedInitialDraft?.groundingMeta ?? null
+  );
 
-  // Voice tab state
-  const [expandedSampleId, setExpandedSampleId] = React.useState<string | null>(
+  // Streaming & action states
+  const [streaming, setStreaming] = React.useState(false);
+  const abortControllerRef = React.useRef<AbortController | null>(null);
+  const [polishing, setPolishing] = React.useState(false);
+  const [savingDraft, setSavingDraft] = React.useState(false);
+  const [versionsOpen, setVersionsOpen] = React.useState(false);
+  const [versions, setVersions] = React.useState<CoverLetterVersion[]>([]);
+  const [loadingVersions, setLoadingVersions] = React.useState(false);
+
+  // Template creation/upload state
+  const [addingTemplate, setAddingTemplate] = React.useState(false);
+  const [tplName, setTplName] = React.useState("");
+  const [tplKind, setTplKind] = React.useState<TemplateKind>("template");
+  const [tplDesc, setTplDesc] = React.useState("");
+  const [tplBody, setTplBody] = React.useState("");
+  const [tplStoragePath, setTplStoragePath] = React.useState<string | null>(
     null
   );
+  const [tplFileName, setTplFileName] = React.useState<string | null>(null);
+  const [uploadingTemplate, setUploadingTemplate] = React.useState(false);
+  const [savingTemplate, setSavingTemplate] = React.useState(false);
+  const tplFileRef = React.useRef<HTMLInputElement | null>(null);
+
+  // Writing sample creation/upload state
   const [addingSample, setAddingSample] = React.useState(false);
-  const [draftSampleTitle, setDraftSampleTitle] = React.useState("");
-  const [draftSampleType, setDraftSampleType] =
+  const [sampleTitle, setSampleTitle] = React.useState("");
+  const [sampleType, setSampleType] =
     React.useState<SampleSourceType>("Cover Letter");
-  const [draftSampleText, setDraftSampleText] = React.useState("");
-  const [draftCliche, setDraftCliche] = React.useState("");
-  const sampleFileInputRef = React.useRef<HTMLInputElement | null>(null);
-
-  const isCustomJob = selectedJobId === CUSTOM_JOB_ID;
-  const selectedJob = React.useMemo(
-    () =>
-      isCustomJob
-        ? buildCustomTargetJob(customCompany, customRole, customHiringManager)
-        : (TARGET_JOBS.find((j) => j.id === selectedJobId) ?? TARGET_JOBS[0]),
-    [isCustomJob, customCompany, customRole, customHiringManager, selectedJobId]
+  const [sampleText, setSampleText] = React.useState("");
+  const [sampleStoragePath, setSampleStoragePath] = React.useState<
+    string | null
+  >(null);
+  const [sampleFileName, setSampleFileName] = React.useState<string | null>(
+    null
   );
+  const [uploadingSample, setUploadingSample] = React.useState(false);
+  const [savingSample, setSavingSample] = React.useState(false);
+  const sampleFileRef = React.useRef<HTMLInputElement | null>(null);
 
-  const selectedTemplate =
-    templates.find((t) => t.id === selectedTemplateId) ?? templates[0];
-  const selectedProfile =
-    STYLE_PROFILES.find((p) => p.id === selectedProfileId) ?? STYLE_PROFILES[0];
+  // Feedback
+  const [copiedId, setCopiedId] = React.useState<string | null>(null);
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
 
-  const activeSamples = React.useMemo(
-    () => samples.filter((s) => s.active),
-    [samples]
-  );
+  const activeTargetJob: TargetJob = React.useMemo(() => {
+    if (selectedJobId !== CUSTOM_JOB_ID) {
+      const found = targetJobs.find((j) => j.id === selectedJobId);
+      if (found) return found;
+    }
+    return {
+      id: CUSTOM_JOB_ID,
+      company: customCompany.trim() || "Target Company",
+      role: customRole.trim() || "Executive Assistant",
+      team: "Executive Office",
+      location: "US Remote",
+      remoteStatus: "Remote",
+      hiringManager: hiringManager.trim() || "Hiring Team",
+      matchScore: 88,
+      resumeVariant:
+        initialData.resumeOptions.find((r) => r.id === selectedResumeId)
+          ?.name ?? "Default Resume",
+      resumeVariantId: selectedResumeId || null,
+      keySignals: [],
+      productObservation: "",
+      proofAngle: "",
+      technicalDepth: "",
+    };
+  }, [
+    selectedJobId,
+    targetJobs,
+    customCompany,
+    customRole,
+    hiringManager,
+    selectedResumeId,
+    initialData.resumeOptions,
+  ]);
 
-  const voiceAnalysis = React.useMemo(
+  const activeProfilePreset =
+    STYLE_PROFILES.find(
+      (p) =>
+        p.id === selectedProfileId ||
+        (selectedProfileId === "technical-memo" && p.id === "executive-brief")
+    ) ?? STYLE_PROFILES[0];
+
+  const activeTemplate =
+    templates.find((t) => t.id === selectedTemplateId) ?? templates[0] ?? null;
+
+  const liveTelemetry = React.useMemo(
     () =>
       analyzeVoiceAndDraft(
         samples,
-        selectedProfile,
+        activeProfilePreset,
         intensity,
         draftContent,
-        avoidedCliches
+        avoidPhrases
       ),
-    [samples, selectedProfile, intensity, draftContent, avoidedCliches]
+    [samples, activeProfilePreset, intensity, draftContent, avoidPhrases]
   );
 
-  const avgVoiceMatch = React.useMemo(() => {
-    if (savedDrafts.length === 0) return 0;
-    return Math.round(
-      savedDrafts.reduce((sum, d) => sum + d.voiceMatchPct, 0) /
-        savedDrafts.length
-    );
-  }, [savedDrafts]);
-
-  const isDirty = draftContent !== lastGeneratedContent;
-
-  function resolveJobForSynthesis(
-    jobIdOverride?: string,
-    companyOverride?: string,
-    roleOverride?: string,
-    managerOverride?: string
-  ): TargetJob {
-    const id = jobIdOverride ?? selectedJobId;
-    if (id === CUSTOM_JOB_ID) {
-      return buildCustomTargetJob(
-        companyOverride ?? customCompany,
-        roleOverride ?? customRole,
-        managerOverride ?? customHiringManager
-      );
-    }
-    return TARGET_JOBS.find((j) => j.id === id) ?? TARGET_JOBS[0];
-  }
-
-  function synthesize(overrides?: {
-    jobId?: string;
-    customCompany?: string;
-    customRole?: string;
-    customHiringManager?: string;
-    templateId?: string;
-    profileId?: StyleProfileId;
-    intensity?: StyleIntensity;
-    points?: string;
-    force?: boolean;
-  }) {
-    if (isDirty && !overrides?.force) {
-      return;
-    }
-
-    const job = resolveJobForSynthesis(
-      overrides?.jobId,
-      overrides?.customCompany,
-      overrides?.customRole,
-      overrides?.customHiringManager
-    );
-    const tpl =
-      templates.find(
-        (t) => t.id === (overrides?.templateId ?? selectedTemplateId)
-      ) ?? templates[0];
-    const profile =
-      STYLE_PROFILES.find(
-        (p) => p.id === (overrides?.profileId ?? selectedProfileId)
-      ) ?? STYLE_PROFILES[0];
-    const nextIntensity = overrides?.intensity ?? intensity;
-    const nextPoints = overrides?.points ?? customPoints;
-
-    const generated = generateCoverLetter({
-      job,
-      template: tpl,
-      profile,
-      intensity: nextIntensity,
-      emphasisIds: DEFAULT_EMPHASIS_IDS,
-      customPoints: nextPoints,
-      activeSamples,
-    });
-    setDraftTitle(`${job.company} — ${job.role}`);
-    setDraftContent(generated);
-    setLastGeneratedContent(generated);
-  }
-
-  function openNewLetter(templateIdOverride?: string) {
-    const tplId = templateIdOverride ?? templates[0].id;
-    setActiveDraftId(null);
-    setSelectedJobId(TARGET_JOBS[0].id);
-    setCustomCompany("");
-    setCustomRole("");
-    setCustomHiringManager("");
-    setSelectedTemplateId(tplId);
-    setCustomPoints("");
-    synthesize({
-      jobId: TARGET_JOBS[0].id,
-      templateId: tplId,
-      points: "",
-      force: true,
-    });
-    setStudioOpen(true);
-  }
-
-  function openExistingDraft(draft: SavedDraft) {
-    const hasKnownJob = TARGET_JOBS.some((j) => j.id === draft.jobId);
+  function openDraftInStudio(draft: SavedDraft) {
     setActiveDraftId(draft.id);
-    setSelectedJobId(hasKnownJob ? draft.jobId : CUSTOM_JOB_ID);
-    setCustomCompany(hasKnownJob ? "" : draft.company);
-    setCustomRole(hasKnownJob ? "" : draft.role);
-    setCustomHiringManager("");
-    if (templates.some((t) => t.id === draft.templateId)) {
-      setSelectedTemplateId(draft.templateId);
-    }
+    setSelectedJobId(draft.jobId || CUSTOM_JOB_ID);
+    setCustomCompany(draft.company);
+    setCustomRole(draft.role);
+    setHiringManager(draft.hiringManager || "Hiring Team");
+    if (draft.resumeVariantId) setSelectedResumeId(draft.resumeVariantId);
+    if (draft.templateId) setSelectedTemplateId(draft.templateId);
     setSelectedProfileId(draft.styleProfileId);
     setIntensity(draft.intensity);
-    setDraftTitle(draft.title);
+    if (draft.emphasisIds?.length) setEmphasisIds(draft.emphasisIds);
+    setCustomPoints(draft.customPoints ?? "");
     setDraftContent(draft.content);
-    setLastGeneratedContent(draft.content);
-    setCustomPoints("");
+    setOriginalAiContent(draft.originalAiContent ?? null);
+    setDraftStatus(draft.status);
+    setGroundingMeta(draft.groundingMeta ?? null);
+    setVersionsOpen(false);
+    setVersions([]);
     setStudioOpen(true);
+    setActiveTab("letters");
   }
 
-  function handleSaveDraft() {
-    const words = countWords(draftContent);
-    const today = formatTodayLabel();
+  function startNewDraft() {
+    setActiveDraftId(null);
+    setDraftContent("");
+    setOriginalAiContent(null);
+    setDraftStatus("Polishing");
+    setGroundingMeta(null);
+    setVersionsOpen(false);
+    setVersions([]);
+    setStudioOpen(true);
+    setActiveTab("letters");
+  }
 
-    if (activeDraftId) {
-      setSavedDrafts((prev) =>
-        prev.map((d) =>
-          d.id === activeDraftId
-            ? {
-                ...d,
-                title:
-                  draftTitle.trim() ||
-                  `${selectedJob.company} — ${selectedJob.role}`,
-                jobId: selectedJob.id,
-                company: selectedJob.company,
-                role: selectedJob.role,
-                templateId: selectedTemplate.id,
-                templateName: selectedTemplate.name,
-                styleProfileId: selectedProfile.id,
-                intensity,
-                content: draftContent,
-                voiceMatchPct: voiceAnalysis.voiceMatchPct,
-                wordCount: words,
-                savedAt: today,
-              }
-            : d
-        )
-      );
-    } else {
-      const seq = nextLetterSeq++;
-      const created: SavedDraft = {
-        id: `draft-custom-${seq}`,
-        title:
-          draftTitle.trim() || `${selectedJob.company} — ${selectedJob.role}`,
-        jobId: selectedJob.id,
-        company: selectedJob.company,
-        role: selectedJob.role,
-        templateId: selectedTemplate.id,
-        templateName: selectedTemplate.name,
-        styleProfileId: selectedProfile.id,
+  async function handleStreamGenerate() {
+    setError(null);
+    setNotice(null);
+
+    if (!canPersist || !initialData.openRouterConfigured) {
+      // Deterministic offline fallback when env keys aren't configured yet
+      const fallback = generateCoverLetter({
+        job: activeTargetJob,
+        template:
+          activeTemplate ?? {
+            id: "fallback",
+            name: "Executive Partner Brief",
+            kind: "template",
+            description: "",
+            structure: [],
+            tags: [],
+            wordTarget: "180–220 words",
+            useCount: 0,
+            updatedAt: "Now",
+            body: "",
+          },
+        profile: activeProfilePreset,
         intensity,
-        content: draftContent,
-        voiceMatchPct: voiceAnalysis.voiceMatchPct,
-        wordCount: words,
-        savedAt: today,
-        status: "Ready",
-      };
-      setSavedDrafts((prev) => [created, ...prev]);
-      setActiveDraftId(created.id);
-    }
-
-    setLastGeneratedContent(draftContent);
-    setJustSaved(true);
-    window.setTimeout(() => setJustSaved(false), 1600);
-  }
-
-  function handleCopyText(id: string, text: string) {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(text);
-    }
-    setCopiedId(id);
-    window.setTimeout(() => setCopiedId(null), 1600);
-  }
-
-  function handleDownloadMd() {
-    const slug = (draftTitle || "cover-letter")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/(^-|-$)/g, "");
-    const blob = new Blob([`# ${draftTitle}\n\n${draftContent}\n`], {
-      type: "text/markdown;charset=utf-8",
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${slug}.md`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-  }
-
-  function handleUploadForForm(
-    event: React.ChangeEvent<HTMLInputElement>,
-    target: "template" | "sample"
-  ) {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    const derived = deriveTitleFromFileName(file.name);
-    const isRichDoc = /\.(pdf|docx)$/i.test(file.name);
-
-    if (target === "template") {
-      if (!draftTplName.trim()) setDraftTplName(derived);
-    } else {
-      if (!draftSampleTitle.trim()) setDraftSampleTitle(derived);
-    }
-
-    if (isRichDoc) {
-      const placeholder =
-        target === "template"
-          ? `Hi {{hiring_manager}},\n\n[Imported template structure from ${file.name}]\n\n{{product_observation}}\n\n{{proof_angle}}\n\nBest,\nAlex Rivera`
-          : `Imported writing sample from ${file.name}. Review or paste your favorite opening paragraph and metric-anchored proof points here so voice mirroring captures your exact cadence.`;
-      if (target === "template") {
-        setDraftTplBody(placeholder);
-      } else {
-        setDraftSampleText(placeholder);
-      }
-      event.target.value = "";
+        emphasisIds,
+        customPoints,
+        activeSamples: samples.filter((s) => s.active),
+        candidateName: initialData.candidateName || "Your Name",
+      });
+      setDraftContent(fallback);
+      setOriginalAiContent(fallback);
+      setNotice(
+        "Generated offline preview draft. Add OPENROUTER_API_KEY + Supabase keys in .env.local for live streaming AI grounded in Exa & Voice DNA."
+      );
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = typeof reader.result === "string" ? reader.result.trim() : "";
-      if (!text) return;
-      if (target === "template") {
-        setDraftTplBody(text);
-      } else {
-        setDraftSampleText(text);
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setStreaming(true);
+    setDraftContent("");
+
+    try {
+      const res = await fetch("/api/cover-letters/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          opportunityId: activeTargetJob.opportunityId ?? null,
+          discoveredJobId: activeTargetJob.discoveredJobId ?? null,
+          resumeVariantId: selectedResumeId || null,
+          templateId:
+            activeTemplate && !activeTemplate.id.startsWith("tpl-")
+              ? activeTemplate.id
+              : null,
+          templateBody: activeTemplate?.body,
+          company: activeTargetJob.company,
+          role: activeTargetJob.role,
+          hiringManager: hiringManager.trim() || activeTargetJob.hiringManager,
+          jobDescription: activeTargetJob.description,
+          styleProfileId: activeProfilePreset.id,
+          intensity,
+          emphasisIds,
+          customPoints,
+          avoidPhrases,
+        }),
+      });
+
+      if (!res.ok || !res.body) {
+        const errJson = (await res.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        throw new Error(errJson.error || "Failed to stream cover letter");
       }
-    };
-    reader.readAsText(file);
-    event.target.value = "";
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let accumulated = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split("\n\n");
+        buffer = events.pop() ?? "";
+
+        for (const evt of events) {
+          const line = evt.trim();
+          if (!line.startsWith("data:")) continue;
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr) continue;
+          try {
+            const msg = JSON.parse(jsonStr) as {
+              type: "meta" | "delta" | "done" | "error";
+              text?: string;
+              fullText?: string;
+              groundingMeta?: GroundingMeta;
+              error?: string;
+            };
+            if (msg.type === "meta" && msg.groundingMeta) {
+              setGroundingMeta(msg.groundingMeta);
+            } else if (msg.type === "delta" && msg.text) {
+              accumulated += msg.text;
+              setDraftContent(accumulated);
+            } else if (msg.type === "done") {
+              const finalText = msg.fullText || accumulated;
+              setDraftContent(finalText);
+              setOriginalAiContent(finalText);
+              if (msg.groundingMeta) setGroundingMeta(msg.groundingMeta);
+            } else if (msg.type === "error") {
+              throw new Error(msg.error || "Streaming error");
+            }
+          } catch (parseErr) {
+            if (parseErr instanceof Error && parseErr.message !== "Unexpected end of JSON input") {
+              throw parseErr;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") {
+        setError(
+          err instanceof Error ? err.message : "Failed to generate cover letter"
+        );
+      }
+    } finally {
+      setStreaming(false);
+      abortControllerRef.current = null;
+    }
   }
 
-  function handleAddTemplate(e: React.FormEvent) {
+  async function handlePolishCliches() {
+    if (!draftContent.trim()) return;
+    setError(null);
+    if (!canPersist) {
+      setDraftContent(scrubClichesFromText(draftContent, avoidPhrases));
+      setNotice("Scrubbed clichés locally.");
+      return;
+    }
+    setPolishing(true);
+    try {
+      const res = await fetch("/api/cover-letters/polish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: draftContent,
+          avoidPhrases,
+          styleProfileId: activeProfilePreset.id,
+        }),
+      });
+      const json = (await res.json()) as {
+        content?: string;
+        aiUsed?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !json.content) {
+        throw new Error(json.error || "Failed to polish draft");
+      }
+      setDraftContent(json.content);
+      setNotice(
+        json.aiUsed
+          ? "Polished with AI to remove clichés while keeping all facts intact."
+          : "Scrubbed listed clichés."
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Polish failed");
+    } finally {
+      setPolishing(false);
+    }
+  }
+
+  async function handleSaveDraft(nextStatusOverride?: DraftStatus) {
+    if (!draftContent.trim()) {
+      setError("Generate or write cover letter prose before saving.");
+      return;
+    }
+    setError(null);
+    setNotice(null);
+
+    const statusToSave = nextStatusOverride ?? draftStatus;
+    const title = `${activeTargetJob.company} — ${activeTargetJob.role}`;
+
+    if (!canPersist) {
+      const localDraft: SavedDraft = {
+        id: activeDraftId ?? nextPreviewLocalId("preview-cl"),
+        title,
+        jobId: activeTargetJob.id,
+        company: activeTargetJob.company,
+        role: activeTargetJob.role,
+        hiringManager,
+        templateId: activeTemplate?.id ?? "",
+        templateName: activeTemplate?.name ?? "",
+        styleProfileId: activeProfilePreset.id,
+        intensity,
+        content: draftContent,
+        voiceMatchPct: liveTelemetry.voiceMatchPct,
+        wordCount: countWords(draftContent),
+        savedAt: "Just now",
+        status: statusToSave,
+      };
+      setDrafts((prev) => [
+        localDraft,
+        ...prev.filter((d) => d.id !== localDraft.id),
+      ]);
+      setActiveDraftId(localDraft.id);
+      setDraftStatus(statusToSave);
+      setNotice("Draft saved locally (preview mode).");
+      return;
+    }
+
+    setSavingDraft(true);
+    try {
+      const payload = {
+        opportunityId: activeTargetJob.opportunityId ?? null,
+        discoveredJobId: activeTargetJob.discoveredJobId ?? null,
+        resumeVariantId: selectedResumeId || null,
+        templateId:
+          activeTemplate && !activeTemplate.id.startsWith("tpl-")
+            ? activeTemplate.id
+            : null,
+        templateName: activeTemplate?.name ?? "",
+        title,
+        company: activeTargetJob.company,
+        role: activeTargetJob.role,
+        hiringManager: hiringManager.trim() || "Hiring Team",
+        styleProfileId: activeProfilePreset.id,
+        intensity,
+        emphasisIds,
+        customPoints,
+        originalAiContent,
+        content: draftContent,
+        voiceMatchPct: liveTelemetry.voiceMatchPct,
+        status: statusToSave,
+        groundingMeta: groundingMeta ?? {},
+        learnFromEdit: true,
+      };
+
+      const url = activeDraftId
+        ? `/api/cover-letters/${activeDraftId}`
+        : "/api/cover-letters";
+      const method = activeDraftId ? "PATCH" : "POST";
+
+      const res = await fetch(url, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as {
+        draft?: SavedDraft;
+        learnedVoiceRule?: string | null;
+        error?: string;
+      };
+      if (!res.ok || !json.draft) {
+        throw new Error(json.error || "Failed to save cover letter");
+      }
+
+      setDrafts((prev) => [
+        json.draft!,
+        ...prev.filter((d) => d.id !== json.draft!.id),
+      ]);
+      setActiveDraftId(json.draft.id);
+      setDraftStatus(json.draft.status);
+      setNotice(
+        json.learnedVoiceRule
+          ? `Saved! Learned new voice rule from your edits: "${json.learnedVoiceRule}"`
+          : `Saved cover letter (${json.draft.status}).`
+      );
+      if (versionsOpen) void loadVersions(json.draft.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save draft");
+    } finally {
+      setSavingDraft(false);
+    }
+  }
+
+  async function loadVersions(letterId: string) {
+    if (!canPersist) return;
+    setLoadingVersions(true);
+    try {
+      const res = await fetch(`/api/cover-letters/${letterId}/versions`);
+      const json = (await res.json()) as { versions?: CoverLetterVersion[] };
+      if (res.ok && json.versions) setVersions(json.versions);
+    } finally {
+      setLoadingVersions(false);
+    }
+  }
+
+  async function handleRestoreVersion(letterId: string, versionId: string) {
+    if (!canPersist) return;
+    const res = await fetch(`/api/cover-letters/${letterId}/versions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ versionId }),
+    });
+    const json = (await res.json()) as { draft?: SavedDraft; error?: string };
+    if (res.ok && json.draft) {
+      setDraftContent(json.draft.content);
+      setDrafts((prev) =>
+        prev.map((d) => (d.id === json.draft!.id ? json.draft! : d))
+      );
+      setNotice("Version restored.");
+      void loadVersions(letterId);
+    }
+  }
+
+  async function handleDeleteDraft(id: string) {
+    setDrafts((prev) => prev.filter((d) => d.id !== id));
+    if (activeDraftId === id) {
+      setActiveDraftId(null);
+      setStudioOpen(false);
+    }
+    if (!canPersist) return;
+    await fetch(`/api/cover-letters/${id}`, { method: "DELETE" });
+  }
+
+  // Template upload & CRUD
+  async function handleUploadTemplateFile(
+    e: React.ChangeEvent<HTMLInputElement>
+  ) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    if (!canPersist) {
+      if (/\.(md|markdown|txt)$/i.test(file.name)) {
+        const text = await file.text();
+        setTplBody(text);
+        if (!tplName) setTplName(file.name.replace(/\.[^.]+$/, ""));
+      } else {
+        setError("Configure Supabase & sign in for server PDF/DOCX extraction.");
+      }
+      return;
+    }
+
+    setUploadingTemplate(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("target", "template");
+      const res = await fetch("/api/cover-letters/parse-upload", {
+        method: "POST",
+        body: fd,
+      });
+      const json = (await res.json()) as {
+        title?: string;
+        fullText?: string;
+        description?: string;
+        storagePath?: string | null;
+        fileName?: string;
+        error?: string;
+      };
+      if (!res.ok || !json.fullText) {
+        throw new Error(json.error || "Failed to parse uploaded template");
+      }
+      setTplName(json.title || file.name);
+      setTplDesc(json.description || "");
+      setTplBody(json.fullText);
+      setTplStoragePath(json.storagePath ?? null);
+      setTplFileName(json.fileName ?? file.name);
+      setNotice(`Extracted template from ${file.name}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Upload failed");
+    } finally {
+      setUploadingTemplate(false);
+    }
+  }
+
+  async function handleSaveTemplate(e: React.FormEvent) {
     e.preventDefault();
-    const name = draftTplName.trim();
-    const body = draftTplBody.trim();
-    if (!name || !body) return;
-    const seq = nextLetterSeq++;
-    const created: CoverLetterTemplate = {
-      id: `custom-tpl-${seq}`,
-      name,
-      kind: draftTplKind,
-      description: body.slice(0, 90),
-      structure: ["Hook", "Proof", "Close"],
-      tags: [],
-      wordTarget: `${countWords(body)}w`,
-      useCount: 0,
-      updatedAt: formatTodayLabel(),
-      body,
-    };
-    setTemplates((prev) => [created, ...prev]);
-    setDraftTplName("");
-    setDraftTplBody("");
-    setAddingTemplate(false);
+    if (!tplName.trim() || !tplBody.trim()) return;
+    if (!canPersist) {
+      const localTpl: CoverLetterTemplate = {
+        id: `preview-tpl-${Date.now()}`,
+        name: tplName.trim(),
+        kind: tplKind,
+        description: tplDesc.trim(),
+        structure: ["Opening", "Proof", "Close"],
+        tags: [],
+        wordTarget: "180–230 words",
+        useCount: 0,
+        updatedAt: "Just now",
+        body: tplBody.trim(),
+      };
+      setTemplates((prev) => [localTpl, ...prev]);
+      setAddingTemplate(false);
+      setTplName("");
+      setTplDesc("");
+      setTplBody("");
+      return;
+    }
+
+    setSavingTemplate(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/cover-letters/templates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: tplName.trim(),
+          kind: tplKind,
+          description: tplDesc.trim(),
+          body: tplBody.trim(),
+          sourceStoragePath: tplStoragePath,
+          sourceFileName: tplFileName,
+        }),
+      });
+      const json = (await res.json()) as {
+        template?: CoverLetterTemplate;
+        error?: string;
+      };
+      if (!res.ok || !json.template) {
+        throw new Error(json.error || "Failed to save template");
+      }
+      setTemplates((prev) => [json.template!, ...prev]);
+      setAddingTemplate(false);
+      setTplName("");
+      setTplDesc("");
+      setTplBody("");
+      setTplStoragePath(null);
+      setTplFileName(null);
+      setNotice("Template saved.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save template");
+    } finally {
+      setSavingTemplate(false);
+    }
   }
 
-  function handleAddSample(e: React.FormEvent) {
+  async function handleDeleteTemplate(id: string) {
+    setTemplates((prev) => prev.filter((t) => t.id !== id));
+    if (!canPersist) return;
+    await fetch(`/api/cover-letters/templates/${id}`, { method: "DELETE" });
+  }
+
+  // Writing Sample upload & Voice DNA CRUD
+  async function handleUploadSampleFile(
+    e: React.ChangeEvent<HTMLInputElement>
+  ) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    if (!canPersist) {
+      if (/\.(md|markdown|txt)$/i.test(file.name)) {
+        const text = await file.text();
+        setSampleText(text);
+        if (!sampleTitle) setSampleTitle(file.name.replace(/\.[^.]+$/, ""));
+      } else {
+        setError("Configure Supabase & sign in for server PDF/DOCX extraction.");
+      }
+      return;
+    }
+
+    setUploadingSample(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("target", "sample");
+      const res = await fetch("/api/cover-letters/parse-upload", {
+        method: "POST",
+        body: fd,
+      });
+      const json = (await res.json()) as {
+        title?: string;
+        fullText?: string;
+        storagePath?: string | null;
+        fileName?: string;
+        error?: string;
+      };
+      if (!res.ok || !json.fullText) {
+        throw new Error(json.error || "Failed to parse writing sample");
+      }
+      setSampleTitle(json.title || file.name);
+      setSampleText(json.fullText);
+      setSampleStoragePath(json.storagePath ?? null);
+      setSampleFileName(json.fileName ?? file.name);
+      setNotice(`Extracted text from ${file.name}. Save to run Voice DNA extraction.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Upload failed");
+    } finally {
+      setUploadingSample(false);
+    }
+  }
+
+  async function handleSaveSample(e: React.FormEvent) {
     e.preventDefault();
-    const title = draftSampleTitle.trim();
-    const fullText = draftSampleText.trim();
-    if (!title || !fullText) return;
-    const seq = nextLetterSeq++;
-    const words = countWords(fullText);
-    const sentences = Math.max(
-      1,
-      fullText.split(/[.!?]+/).filter((s) => s.trim().length > 0).length
-    );
-    const created: WritingSample = {
-      id: `sample-custom-${seq}`,
-      title,
-      sourceType: draftSampleType,
-      active: true,
-      addedAt: "Just now",
-      excerpt: fullText.slice(0, 120),
-      fullText,
-      avgSentenceWords: Math.round(words / sentences),
-      directnessScore: 86,
-      wordCount: words,
-      detectedPatterns: ["Direct opening"],
-    };
-    setSamples((prev) => [created, ...prev]);
-    setDraftSampleTitle("");
-    setDraftSampleText("");
-    setAddingSample(false);
+    if (!sampleTitle.trim() || sampleText.trim().length < 25) {
+      setError("Provide a title and at least 25 characters of sample writing.");
+      return;
+    }
+    if (!canPersist) {
+      const localSample: WritingSample = {
+        id: `preview-sample-${Date.now()}`,
+        title: sampleTitle.trim(),
+        sourceType: sampleType,
+        active: true,
+        addedAt: "Just now",
+        excerpt: `${sampleText.slice(0, 140)}...`,
+        fullText: sampleText.trim(),
+        wordCount: countWords(sampleText),
+        avgSentenceWords: 15,
+        directnessScore: 86,
+        detectedPatterns: ["Authentic voice sample"],
+      };
+      setSamples((prev) => [localSample, ...prev]);
+      setAddingSample(false);
+      setSampleTitle("");
+      setSampleText("");
+      return;
+    }
+
+    setSavingSample(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/cover-letters/samples", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: sampleTitle.trim(),
+          sourceType: sampleType,
+          fullText: sampleText.trim(),
+          active: true,
+          sourceStoragePath: sampleStoragePath,
+          sourceFileName: sampleFileName,
+        }),
+      });
+      const json = (await res.json()) as {
+        sample?: WritingSample;
+        aiUsed?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !json.sample) {
+        throw new Error(json.error || "Failed to save writing sample");
+      }
+      setSamples((prev) => [json.sample!, ...prev]);
+      setAddingSample(false);
+      setSampleTitle("");
+      setSampleText("");
+      setSampleStoragePath(null);
+      setSampleFileName(null);
+      setNotice(
+        json.aiUsed
+          ? "Writing sample saved with AI Voice DNA extracted."
+          : "Writing sample saved."
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save sample");
+    } finally {
+      setSavingSample(false);
+    }
   }
 
-  function handleAddCliche(e: React.FormEvent) {
-    e.preventDefault();
-    const phrase = draftCliche.trim().toLowerCase();
-    if (!phrase) return;
-    setAvoidedCliches((prev) =>
-      prev.includes(phrase) ? prev : [...prev, phrase]
+  async function handleToggleSample(sample: WritingSample) {
+    const next = !sample.active;
+    setSamples((prev) =>
+      prev.map((s) => (s.id === sample.id ? { ...s, active: next } : s))
     );
-    setDraftCliche("");
+    if (!canPersist) return;
+    await fetch(`/api/cover-letters/samples/${sample.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ active: next }),
+    });
   }
 
-  // Full Draft Studio view (opened explicitly from a letter, "+ New letter", or URL param)
-  if (studioOpen) {
-    const studioInboxHref = resolveInboxHref(
-      selectedJob.id,
-      selectedJob.company,
-      selectedJob.role
-    );
-
-    return (
-      <div className="flex flex-1 flex-col gap-6 pb-10">
-        {/* Top navigation + quiet save/export actions */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 pb-3 pt-1 print:hidden">
-          <button
-            type="button"
-            onClick={() => setStudioOpen(false)}
-            className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground"
-          >
-            <ArrowLeftIcon className="size-3.5" />
-            All letters
-          </button>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <Link
-              href={studioInboxHref}
-              className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground transition-colors hover:text-primary"
-            >
-              Open in Inbox →
-            </Link>
-            <button
-              type="button"
-              onClick={() => handleCopyText("studio", draftContent)}
-              className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
-            >
-              {copiedId === "studio" ? (
-                <CheckIcon className="size-3 text-primary" />
-              ) : (
-                <CopyIcon className="size-3" />
-              )}
-              {copiedId === "studio" ? "Copied" : "Copy"}
-            </button>
-            <button
-              type="button"
-              onClick={handleDownloadMd}
-              className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
-            >
-              <DownloadIcon className="size-3" />
-              Export .md
-            </button>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
-            >
-              <PrinterIcon className="size-3" />
-              Print / PDF
-            </button>
-            <button
-              type="button"
-              onClick={handleSaveDraft}
-              className="h-7 cursor-pointer rounded-sm bg-primary px-3 font-mono text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90"
-            >
-              {justSaved ? "Saved" : "Save letter"}
-            </button>
-          </div>
-        </div>
-
-        {/* Minimal single-row generator controls */}
-        <div className="flex flex-col gap-3 rounded-[0.15rem] border border-border/70 px-4 py-3 print:hidden">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <Select
-                value={selectedJobId}
-                onValueChange={(v) => {
-                  if (!v) return;
-                  setSelectedJobId(v);
-                  if (!isDirty) {
-                    synthesize({ jobId: v });
-                  }
-                }}
-              >
-                <SelectTrigger size="sm" className="w-56 text-xs">
-                  <span className="truncate">
-                    {isCustomJob
-                      ? customCompany.trim() || customRole.trim()
-                        ? `${customCompany.trim() || "Custom"} · ${customRole.trim() || "Role"}`
-                        : "Custom role…"
-                      : `${selectedJob.company} · ${selectedJob.role}`}
-                  </span>
-                </SelectTrigger>
-                <SelectContent align="start">
-                  {TARGET_JOBS.map((job) => (
-                    <SelectItem key={job.id} value={job.id}>
-                      {job.company} · {job.role}
-                    </SelectItem>
-                  ))}
-                  <SelectItem value={CUSTOM_JOB_ID}>Custom role…</SelectItem>
-                </SelectContent>
-              </Select>
-
-              <Select
-                value={selectedTemplate.id}
-                onValueChange={(v) => {
-                  if (!v) return;
-                  setSelectedTemplateId(v);
-                  if (!isDirty) {
-                    synthesize({ templateId: v });
-                  }
-                }}
-              >
-                <SelectTrigger size="sm" className="w-48 text-xs">
-                  <span className="truncate">{selectedTemplate.name}</span>
-                </SelectTrigger>
-                <SelectContent align="start">
-                  {templates.map((tpl) => (
-                    <SelectItem key={tpl.id} value={tpl.id}>
-                      {tpl.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-
-              <Select
-                value={selectedProfile.id}
-                onValueChange={(v) => {
-                  if (!v) return;
-                  const nextId = v as StyleProfileId;
-                  setSelectedProfileId(nextId);
-                  if (!isDirty) {
-                    synthesize({ profileId: nextId });
-                  }
-                }}
-              >
-                <SelectTrigger size="sm" className="w-40 text-xs">
-                  <span className="truncate">{selectedProfile.name}</span>
-                </SelectTrigger>
-                <SelectContent align="start">
-                  {STYLE_PROFILES.map((p) => (
-                    <SelectItem key={p.id} value={p.id}>
-                      {p.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-
-              <div className="inline-flex items-center gap-2.5 pl-1">
-                {(["subtle", "balanced", "strict"] as const).map((lvl) => (
-                  <button
-                    key={lvl}
-                    type="button"
-                    onClick={() => {
-                      setIntensity(lvl);
-                      if (!isDirty) {
-                        synthesize({ intensity: lvl });
-                      }
-                    }}
-                    className={cn(
-                      "cursor-pointer font-mono text-[10px] uppercase tracking-wider transition-colors",
-                      intensity === lvl
-                        ? "font-medium text-primary"
-                        : "text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    {lvl}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-3">
-              {isDirty ? (
-                <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                  <span>Edited</span>
-                  <span className="opacity-40">·</span>
-                  <button
-                    type="button"
-                    onClick={() => setDraftContent(lastGeneratedContent)}
-                    className="cursor-pointer text-foreground/80 hover:text-primary hover:underline"
-                  >
-                    Reset
-                  </button>
-                </span>
-              ) : null}
-
-              <button
-                type="button"
-                onClick={() => synthesize({ force: true })}
-                className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] font-medium uppercase tracking-wider text-primary hover:underline"
-              >
-                <RefreshCwIcon className="size-3" />
-                Regenerate
-              </button>
-            </div>
-          </div>
-
-          {isCustomJob ? (
-            <div className="flex flex-wrap items-center gap-4 border-t border-border/50 pt-2.5">
-              <input
-                type="text"
-                value={customCompany}
-                onChange={(e) => setCustomCompany(e.target.value)}
-                placeholder="Company (e.g. Modal)"
-                aria-label="Custom company"
-                className="h-6 min-w-36 flex-1 border-b border-border/60 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
-              />
-              <input
-                type="text"
-                value={customRole}
-                onChange={(e) => setCustomRole(e.target.value)}
-                placeholder="Role title (e.g. Senior Full-Stack Engineer)"
-                aria-label="Custom role"
-                className="h-6 min-w-48 flex-1 border-b border-border/60 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
-              />
-              <input
-                type="text"
-                value={customHiringManager}
-                onChange={(e) => setCustomHiringManager(e.target.value)}
-                placeholder="Hiring manager (optional)"
-                aria-label="Custom hiring manager"
-                className="h-6 min-w-36 flex-1 border-b border-border/60 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
-              />
-            </div>
-          ) : null}
-        </div>
-
-        {/* Centered clean writing canvas */}
-        <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col">
-          <input
-            type="text"
-            value={draftTitle}
-            onChange={(e) => setDraftTitle(e.target.value)}
-            aria-label="Letter title"
-            placeholder="Untitled cover letter"
-            className="w-full bg-transparent font-heading text-lg font-medium tracking-tight text-foreground placeholder:text-muted-foreground/50 focus:outline-none"
-          />
-
-          <div className="mt-1 mb-5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted-foreground">
-            <span>To {selectedJob.hiringManager}</span>
-            <span className="opacity-40">·</span>
-            <span>{selectedJob.company}</span>
-            <span className="opacity-40">·</span>
-            <span className="text-primary">
-              {voiceAnalysis.voiceMatchPct}% voice match
-            </span>
-            <span className="opacity-40">·</span>
-            <span>{voiceAnalysis.wordCount} words</span>
-            {voiceAnalysis.detectedCliches.length > 0 ? (
-              <>
-                <span className="opacity-40">·</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setDraftContent(
-                      scrubClichesFromText(draftContent, avoidedCliches)
-                    )
-                  }
-                  className="cursor-pointer text-destructive hover:underline print:hidden"
-                >
-                  Scrub {voiceAnalysis.detectedCliches.length} cliché
-                  {voiceAnalysis.detectedCliches.length > 1 ? "s" : ""}
-                </button>
-              </>
-            ) : null}
-          </div>
-
-          <input
-            type="text"
-            value={customPoints}
-            onChange={(e) => setCustomPoints(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                synthesize({ points: customPoints, force: true });
-              }
-            }}
-            placeholder="Optional talking point to weave in (press Enter to regenerate)…"
-            className="mb-6 border-b border-border/60 bg-transparent pb-2 text-xs text-muted-foreground placeholder:text-muted-foreground/55 focus:border-primary/60 focus:text-foreground focus:outline-none print:hidden"
-          />
-
-          <textarea
-            value={draftContent}
-            onChange={(e) => setDraftContent(e.target.value)}
-            aria-label="Cover letter prose"
-            rows={15}
-            className="w-full flex-1 resize-none bg-transparent text-[14px] leading-[1.85] text-foreground/95 focus:outline-none"
-          />
-        </div>
-      </div>
-    );
+  async function handleDeleteSample(id: string) {
+    setSamples((prev) => prev.filter((s) => s.id !== id));
+    if (!canPersist) return;
+    await fetch(`/api/cover-letters/samples/${id}`, { method: "DELETE" });
   }
+
+  async function handleToggleVoiceRule(rule: LearnedVoiceRule) {
+    const next = !rule.active;
+    setVoiceRules((prev) =>
+      prev.map((r) => (r.id === rule.id ? { ...r, active: next } : r))
+    );
+    if (!canPersist) return;
+    await fetch("/api/cover-letters/voice", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ toggleRuleId: rule.id, toggleRuleActive: next }),
+    });
+  }
+
+  async function handleDeleteVoiceRule(ruleId: string) {
+    setVoiceRules((prev) => prev.filter((r) => r.id !== ruleId));
+    if (!canPersist) return;
+    await fetch("/api/cover-letters/voice", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deleteRuleId: ruleId }),
+    });
+  }
+
+  async function handleUpdateAvoidPhrases(nextList: string[]) {
+    setAvoidPhrases(nextList);
+    if (!canPersist) return;
+    await fetch("/api/cover-letters/voice", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ avoidPhrases: nextList }),
+    });
+  }
+
+  async function handleCopyText(id: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((c) => (c === id ? null : c)), 1800);
+    } catch {
+      setError("Could not copy to clipboard.");
+    }
+  }
+
+  const activeSamplesCount = samples.filter((s) => s.active).length;
+  const activeVoiceRulesCount = voiceRules.filter((r) => r.active).length;
 
   return (
-    <div className="flex flex-1 flex-col gap-6 pb-8">
+    <div className="mx-auto w-full max-w-6xl space-y-6 px-4 py-6 sm:px-6">
       {/* Header */}
-      <div className="pt-2">
-        <h1 className="font-heading text-xl font-semibold tracking-tight text-foreground">
-          Cover Letters
-        </h1>
-        <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-          Manage saved cover letters, reusable templates and past examples, and
-          the writing samples that guide prose style mirroring.
-        </p>
-      </div>
-
-      {/* Quiet KPI summary strip */}
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        <StatBox label="Saved letters" value={String(savedDrafts.length)} />
-        <StatBox
-          label="Avg voice match"
-          value={`${avgVoiceMatch}%`}
-          accent={avgVoiceMatch >= 90}
-        />
-        <StatBox
-          label="Templates & examples"
-          value={String(templates.length)}
-        />
-        <StatBox
-          label="Active samples"
-          value={`${activeSamples.length}/${samples.length}`}
-        />
-      </div>
-
-      {/* Tab Bar + Content */}
-      <div className="flex flex-col gap-3">
-        <div className="flex items-center justify-between border-b border-border/70">
-          <div role="tablist" className="flex items-center gap-6">
-            <TabButton
-              active={activeTab === "letters"}
-              count={savedDrafts.length}
-              onClick={() => setActiveTab("letters")}
-            >
-              Letters
-            </TabButton>
-            <TabButton
-              active={activeTab === "templates"}
-              count={templates.length}
-              onClick={() => setActiveTab("templates")}
-            >
-              Templates
-            </TabButton>
-            <TabButton
-              active={activeTab === "voice"}
-              count={activeSamples.length}
-              onClick={() => setActiveTab("voice")}
-            >
-              Voice
-            </TabButton>
-          </div>
-
-          {activeTab === "letters" ? (
-            <button
-              type="button"
-              onClick={() => openNewLetter()}
-              className="mb-1.5 inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] font-medium uppercase tracking-widest text-primary transition-opacity hover:opacity-80"
-            >
-              <PlusIcon className="size-3" />
-              New letter
-            </button>
-          ) : activeTab === "templates" ? (
-            <button
-              type="button"
-              onClick={() => setAddingTemplate(true)}
-              className="mb-1.5 inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <PlusIcon className="size-3" />
-              Add template
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setAddingSample(true)}
-              className="mb-1.5 inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <PlusIcon className="size-3" />
-              Add sample
-            </button>
-          )}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">
+            Cover Letters &amp; Browser Prompts
+          </h1>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            Stream Voice-DNA cover letters grounded in Exa hooks, or generate fact-locked AI browser prompts for any hiring portal.
+          </p>
         </div>
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setActiveTab("browser-prompts")}
+          >
+            <SparklesIcon className="mr-1.5 size-3.5" />
+            Paste-a-Job Prompt
+          </Button>
+          <Button size="sm" onClick={startNewDraft}>
+            <PlusIcon className="mr-1.5 size-3.5" />
+            New Cover Letter
+          </Button>
+        </div>
+      </div>
 
-        {/* LETTERS TAB */}
-        {activeTab === "letters" && (
-          <Table className="text-[13px]">
-            <TableHeader className="[&_tr]:border-border/60 [&_th]:h-10 [&_th]:px-0 [&_th]:font-mono [&_th]:text-[10px] [&_th]:font-medium [&_th]:uppercase [&_th]:tracking-widest [&_th]:text-muted-foreground/80">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Role</TableHead>
-                <TableHead className="w-44 pl-4">Template</TableHead>
-                <TableHead className="w-16 text-right">Words</TableHead>
-                <TableHead className="w-16 text-right">Voice</TableHead>
-                <TableHead className="w-20 text-right">Status</TableHead>
-                <TableHead className="w-24 text-right">Updated</TableHead>
-                <TableHead className="w-36 text-right" aria-label="Actions" />
-              </TableRow>
-            </TableHeader>
-            <TableBody className="[&_tr]:border-border/50">
-              {savedDrafts.length === 0 ? (
-                <TableRow className="hover:bg-transparent">
-                  <TableCell
-                    colSpan={7}
-                    className="h-24 text-center text-xs text-muted-foreground"
-                  >
-                    No saved cover letters yet.
-                  </TableCell>
-                </TableRow>
-              ) : (
-                savedDrafts.map((draft) => (
-                  <TableRow
-                    key={draft.id}
-                    className="group hover:bg-muted/25 [&>td]:py-4"
-                  >
-                    <TableCell className="px-0">
-                      <button
-                        type="button"
-                        onClick={() => openExistingDraft(draft)}
-                        className="cursor-pointer text-left font-medium text-foreground hover:text-primary"
-                      >
-                        {draft.company}{" "}
-                        <span className="font-normal text-muted-foreground">
-                          · {draft.role}
-                        </span>
-                      </button>
-                    </TableCell>
+      {!configured && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+          Preview mode — configure Supabase &amp; OpenRouter in <code className="font-mono">.env.local</code> for streaming generation, PDF/DOCX extraction, and persistent Browser Prompts.
+        </div>
+      )}
 
-                    <TableCell className="pl-4 pr-0 text-xs text-muted-foreground">
-                      {draft.templateName}
-                    </TableCell>
+      {configured && !authenticated && (
+        <div className="rounded-lg border border-border bg-muted/40 px-4 py-3 text-xs text-muted-foreground flex items-center justify-between gap-3">
+          <span>Sign in to save cover letters, writing samples, and browser prompts.</span>
+          <Link
+            href="/auth"
+            className="font-medium text-foreground underline underline-offset-2"
+          >
+            Sign in →
+          </Link>
+        </div>
+      )}
 
-                    <TableCell className="px-0 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                      {draft.wordCount}
-                    </TableCell>
+      {error && (
+        <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs font-medium text-destructive">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200">
+          {notice}
+        </div>
+      )}
 
-                    <TableCell className="px-0 text-right font-mono text-xs font-medium tabular-nums text-primary">
-                      {draft.voiceMatchPct}%
-                    </TableCell>
+      {/* 4 Tabs */}
+      <div
+        role="tablist"
+        className="flex flex-wrap items-center gap-6 border-b border-border"
+      >
+        <TabButton
+          active={activeTab === "letters"}
+          count={drafts.length}
+          onClick={() => setActiveTab("letters")}
+        >
+          Letters
+        </TabButton>
+        <TabButton
+          active={activeTab === "templates"}
+          count={templates.length}
+          onClick={() => setActiveTab("templates")}
+        >
+          Templates
+        </TabButton>
+        <TabButton
+          active={activeTab === "voice"}
+          count={activeSamplesCount + activeVoiceRulesCount}
+          onClick={() => setActiveTab("voice")}
+        >
+          Voice DNA
+        </TabButton>
+        <TabButton
+          active={activeTab === "browser-prompts"}
+          count={initialData.applicationPrompts.length}
+          onClick={() => setActiveTab("browser-prompts")}
+        >
+          Browser Prompts (Paste-a-Job)
+        </TabButton>
+      </div>
 
-                    <TableCell className="px-0 text-right">
-                      <button
-                        type="button"
-                        title="Click to cycle status"
-                        onClick={() =>
-                          setSavedDrafts((prev) =>
-                            prev.map((d) =>
-                              d.id === draft.id
-                                ? { ...d, status: nextDraftStatus(d.status) }
-                                : d
-                            )
-                          )
-                        }
-                        className={cn(
-                          "cursor-pointer font-mono text-[11px] transition-colors",
-                          draft.status === "Ready"
-                            ? "text-primary"
-                            : "text-muted-foreground hover:text-foreground"
-                        )}
-                      >
-                        {draft.status}
-                      </button>
-                    </TableCell>
-
-                    <TableCell className="px-0 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                      {draft.savedAt}
-                    </TableCell>
-
-                    <TableCell className="px-0 text-right">
-                      <span className="inline-flex items-center justify-end gap-2.5">
-                        <Link
-                          href={resolveInboxHref(
-                            draft.jobId,
-                            draft.company,
-                            draft.role
-                          )}
-                          className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground transition-colors hover:text-primary"
-                        >
-                          Open in Inbox →
-                        </Link>
-                        <button
-                          type="button"
-                          aria-label={`Copy ${draft.title}`}
-                          title="Copy letter"
-                          onClick={() => handleCopyText(draft.id, draft.content)}
-                          className="cursor-pointer text-muted-foreground/70 hover:text-foreground"
-                        >
-                          {copiedId === draft.id ? (
-                            <CheckIcon className="size-3.5 text-primary" />
-                          ) : (
-                            <CopyIcon className="size-3.5" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Delete ${draft.title}`}
-                          onClick={() =>
-                            setSavedDrafts((prev) =>
-                              prev.filter((d) => d.id !== draft.id)
-                            )
-                          }
-                          className="cursor-pointer text-muted-foreground/50 opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
-                        >
-                          <XIcon className="size-3.5" />
-                        </button>
-                      </span>
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
-        )}
-
-        {/* TEMPLATES & EXAMPLES TAB */}
-        {activeTab === "templates" && (
-          <Table className="text-[13px]">
-            <TableHeader className="[&_tr]:border-border/60 [&_th]:h-10 [&_th]:px-0 [&_th]:font-mono [&_th]:text-[10px] [&_th]:font-medium [&_th]:uppercase [&_th]:tracking-widest [&_th]:text-muted-foreground/80">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Template</TableHead>
-                <TableHead className="w-28 pl-4">Kind</TableHead>
-                <TableHead className="w-24 text-right">Length</TableHead>
-                <TableHead className="w-16 text-right">Uses</TableHead>
-                <TableHead className="w-28 text-right" aria-label="Actions" />
-              </TableRow>
-            </TableHeader>
-            <TableBody className="[&_tr]:border-border/50">
-              {addingTemplate ? (
-                <TableRow className="hover:bg-transparent">
-                  <TableCell colSpan={5} className="px-0 py-3">
-                    <form
-                      onSubmit={handleAddTemplate}
-                      className="flex flex-col gap-2.5"
-                    >
-                      <input
-                        ref={tplFileInputRef}
-                        type="file"
-                        accept=".pdf,.docx,.md,.txt"
-                        onChange={(e) => handleUploadForForm(e, "template")}
-                        className="hidden"
-                      />
-                      <div className="flex flex-wrap items-center gap-3">
-                        <input
-                          autoFocus
-                          type="text"
-                          value={draftTplName}
-                          onChange={(e) => setDraftTplName(e.target.value)}
-                          placeholder="Template or example name…"
-                          className="h-7 min-w-48 flex-1 bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none"
-                        />
-                        <Select
-                          value={draftTplKind}
-                          onValueChange={(v) => {
-                            if (v) setDraftTplKind(v as TemplateKind);
-                          }}
-                        >
-                          <SelectTrigger size="sm" className="w-32 text-xs">
-                            <span>
-                              {draftTplKind === "template"
-                                ? "Template"
-                                : "Past example"}
-                            </span>
-                          </SelectTrigger>
-                          <SelectContent align="end">
-                            <SelectItem value="template">Template</SelectItem>
-                            <SelectItem value="example">
-                              Past example
-                            </SelectItem>
-                          </SelectContent>
-                        </Select>
-                        <button
-                          type="button"
-                          onClick={() => tplFileInputRef.current?.click()}
-                          className="inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground"
-                        >
-                          <UploadIcon className="size-3" />
-                          Upload file
-                        </button>
-                        <button
-                          type="submit"
-                          disabled={
-                            !draftTplName.trim() || !draftTplBody.trim()
-                          }
-                          className="cursor-pointer font-mono text-[11px] font-medium uppercase tracking-wider text-primary hover:underline disabled:opacity-40"
-                        >
-                          Save
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setAddingTemplate(false)}
-                          className="cursor-pointer font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                      <textarea
-                        value={draftTplBody}
-                        onChange={(e) => setDraftTplBody(e.target.value)}
-                        rows={3}
-                        placeholder="Paste template structure or upload a .pdf, .docx, .md, or .txt file…"
-                        className="w-full resize-none rounded-sm border border-border/60 bg-transparent px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
-                      />
-                    </form>
-                  </TableCell>
-                </TableRow>
-              ) : null}
-
-              {templates.map((tpl) => {
-                const expanded = expandedTemplateId === tpl.id;
-                return (
-                  <React.Fragment key={tpl.id}>
-                    <TableRow className="group hover:bg-muted/25 [&>td]:py-4">
-                      <TableCell className="px-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedTemplateId(expanded ? null : tpl.id)
-                          }
-                          className="inline-flex cursor-pointer items-center gap-1.5 text-left font-medium text-foreground hover:text-primary"
-                        >
-                          <span>{tpl.name}</span>
-                          <ChevronDownIcon
-                            className={cn(
-                              "size-3 text-muted-foreground transition-transform",
-                              expanded && "rotate-180"
-                            )}
-                          />
-                        </button>
-                      </TableCell>
-
-                      <TableCell className="pl-4 pr-0 font-mono text-[11px] text-muted-foreground">
-                        {tpl.kind === "template" ? "Template" : "Example"}
-                      </TableCell>
-
-                      <TableCell className="px-0 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                        {tpl.wordTarget}
-                      </TableCell>
-
-                      <TableCell className="px-0 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                        {tpl.useCount}
-                      </TableCell>
-
-                      <TableCell className="px-0 text-right">
-                        <span className="inline-flex items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => openNewLetter(tpl.id)}
-                            className="cursor-pointer font-mono text-[10px] font-medium uppercase tracking-wider text-primary hover:underline"
-                          >
-                            Use
-                          </button>
-                          {templates.length > 1 ? (
-                            <button
-                              type="button"
-                              aria-label={`Delete ${tpl.name}`}
-                              onClick={() =>
-                                setTemplates((prev) =>
-                                  prev.filter((t) => t.id !== tpl.id)
-                                )
-                              }
-                              className="cursor-pointer text-muted-foreground/50 opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
-                            >
-                              <XIcon className="size-3.5" />
-                            </button>
-                          ) : null}
-                        </span>
-                      </TableCell>
-                    </TableRow>
-
-                    {expanded ? (
-                      <TableRow className="hover:bg-transparent">
-                        <TableCell colSpan={5} className="px-0 pt-0 pb-4">
-                          <pre className="whitespace-pre-wrap border-l-2 border-primary/40 pl-3.5 font-sans text-xs leading-relaxed text-muted-foreground">
-                            {tpl.body}
-                          </pre>
-                        </TableCell>
-                      </TableRow>
-                    ) : null}
-                  </React.Fragment>
-                );
-              })}
-            </TableBody>
-          </Table>
-        )}
-
-        {/* VOICE / STYLE MIRRORING TAB */}
-        {activeTab === "voice" && (
-          <div className="flex flex-col gap-6 pt-2">
-            {/* Default voice profile selector + compact Voice DNA summary */}
-            <div className="flex flex-col gap-2.5 rounded-[0.15rem] border border-border/70 px-4 py-3">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-3">
-                  <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-                    Default voice
-                  </span>
-                  {STYLE_PROFILES.map((profile) => {
-                    const active = profile.id === selectedProfile.id;
-                    return (
-                      <button
-                        key={profile.id}
-                        type="button"
-                        onClick={() => setSelectedProfileId(profile.id)}
-                        className={cn(
-                          "cursor-pointer font-mono text-xs transition-colors",
-                          active
-                            ? "font-medium text-primary"
-                            : "text-muted-foreground hover:text-foreground"
-                        )}
-                      >
-                        {profile.name}
-                      </button>
-                    );
-                  })}
-                </div>
-                <span className="font-mono text-[11px] text-muted-foreground">
-                  ~{selectedProfile.targetSentenceLength}w / sentence ·{" "}
-                  {selectedProfile.cadenceLabel}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-border/50 pt-2.5 font-mono text-[11px] text-muted-foreground">
-                <span className="text-[10px] uppercase tracking-widest text-muted-foreground/80">
-                  Voice DNA
-                </span>
-                <span className="opacity-35">·</span>
-                <span className="tabular-nums text-foreground">
-                  {voiceAnalysis.activeSampleCount}/
-                  {voiceAnalysis.totalSampleCount} samples
-                </span>
-                <span className="opacity-35">·</span>
-                <span className="tabular-nums">
-                  {voiceAnalysis.corpusWordCount}w corpus
-                </span>
-                <span className="opacity-35">·</span>
-                <span className="tabular-nums text-primary">
-                  {voiceAnalysis.toneDirectness}% directness
-                </span>
-                {voiceAnalysis.signaturePatterns.length > 0 ? (
+      {/* TAB 1: LETTERS (Saved Drafts List or Streaming Studio) */}
+      {activeTab === "letters" &&
+        (studioOpen ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => setStudioOpen(false)}
+              >
+                <ArrowLeftIcon className="mr-1.5 size-3.5" />
+                All letters
+              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                {activeDraftId && canPersist && (
                   <>
-                    <span className="opacity-35">·</span>
-                    <span className="truncate text-muted-foreground/90">
-                      {voiceAnalysis.signaturePatterns.slice(0, 3).join(" · ")}
-                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        const next = !versionsOpen;
+                        setVersionsOpen(next);
+                        if (next) void loadVersions(activeDraftId);
+                      }}
+                    >
+                      <HistoryIcon className="mr-1.5 size-3.5" />
+                      Versions
+                    </Button>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger
+                        render={
+                          <Button type="button" size="sm" variant="outline" />
+                        }
+                      >
+                        <DownloadIcon className="mr-1.5 size-3.5" />
+                        Export
+                        <ChevronDownIcon className="ml-1 size-3" />
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem
+                          render={
+                            <a
+                              href={`/api/cover-letters/${activeDraftId}/export?format=docx`}
+                            />
+                          }
+                        >
+                          Word (.docx)
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          render={
+                            <a
+                              href={`/api/cover-letters/${activeDraftId}/export?format=md`}
+                            />
+                          }
+                        >
+                          Markdown (.md)
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          render={
+                            <a
+                              href={`/api/cover-letters/${activeDraftId}/export?format=pdf&print=1`}
+                              target="_blank"
+                              rel="noreferrer"
+                            />
+                          }
+                        >
+                          <PrinterIcon className="mr-1.5 size-3.5" />
+                          Printable PDF
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
                   </>
-                ) : null}
+                )}
+
+                <Select
+                  value={draftStatus}
+                  onValueChange={(v) => {
+                    if (v) {
+                      setDraftStatus(v as DraftStatus);
+                      if (activeDraftId) {
+                        void handleSaveDraft(v as DraftStatus);
+                      }
+                    }
+                  }}
+                >
+                  <SelectTrigger className="h-8 w-28 text-xs">
+                    <SelectValue>{draftStatus}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="Polishing">Polishing</SelectItem>
+                    <SelectItem value="Ready">Ready</SelectItem>
+                    <SelectItem value="Sent">Sent</SelectItem>
+                  </SelectContent>
+                </Select>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={savingDraft || streaming}
+                  onClick={() => handleSaveDraft()}
+                >
+                  {savingDraft && (
+                    <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
+                  )}
+                  Save draft
+                </Button>
               </div>
             </div>
 
-            {/* Writing samples table */}
-            <Table className="text-[13px]">
-              <TableHeader className="[&_tr]:border-border/60 [&_th]:h-10 [&_th]:px-0 [&_th]:font-mono [&_th]:text-[10px] [&_th]:font-medium [&_th]:uppercase [&_th]:tracking-widest [&_th]:text-muted-foreground/80">
-                <TableRow className="hover:bg-transparent">
-                  <TableHead className="w-12" aria-label="Active" />
-                  <TableHead>Writing sample</TableHead>
-                  <TableHead className="w-32 pl-4">Source</TableHead>
-                  <TableHead className="w-24 text-right">Cadence</TableHead>
-                  <TableHead className="w-20 text-right">Words</TableHead>
-                  <TableHead className="w-8 text-right" aria-label="Remove" />
+            {versionsOpen && activeDraftId && (
+              <div className="rounded-xl border border-border bg-muted/20 p-3.5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Version History
+                  </span>
+                  {loadingVersions && (
+                    <Loader2Icon className="size-3.5 animate-spin" />
+                  )}
+                </div>
+                <div className="divide-y divide-border rounded-lg border border-border bg-card">
+                  {versions.map((ver) => (
+                    <div
+                      key={ver.id}
+                      className="flex items-center justify-between px-3 py-2 text-xs"
+                    >
+                      <span>
+                        <strong className="font-mono">v{ver.versionNumber}</strong>{" "}
+                        · {ver.sourceKind} · {ver.wordCount}w · {ver.createdAt}
+                      </span>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() =>
+                          handleRestoreVersion(activeDraftId, ver.id)
+                        }
+                      >
+                        Restore
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Studio Controls */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+              <div className="space-y-3 rounded-xl border border-border bg-card p-4">
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Target Opportunity / Job
+                  </span>
+                  <Select
+                    value={selectedJobId}
+                    onValueChange={(v) => {
+                      if (!v) return;
+                      setSelectedJobId(v);
+                      const found = targetJobs.find((j) => j.id === v);
+                      if (found) {
+                        setCustomCompany(found.company);
+                        setCustomRole(found.role);
+                        setHiringManager(found.hiringManager);
+                        if (found.resumeVariantId) {
+                          setSelectedResumeId(found.resumeVariantId);
+                        }
+                      }
+                    }}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue>
+                        {selectedJobId === CUSTOM_JOB_ID
+                          ? "Custom Role…"
+                          : `${activeTargetJob.company} — ${activeTargetJob.role}`}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {targetJobs.map((j) => (
+                        <SelectItem key={j.id} value={j.id}>
+                          {j.company} — {j.role}
+                        </SelectItem>
+                      ))}
+                      <SelectItem value={CUSTOM_JOB_ID}>
+                        Custom role / company…
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                {selectedJobId === CUSTOM_JOB_ID && (
+                  <div className="grid grid-cols-1 gap-2">
+                    <Input
+                      placeholder="Company"
+                      value={customCompany}
+                      onChange={(e) => setCustomCompany(e.target.value)}
+                    />
+                    <Input
+                      placeholder="Role title (e.g. Executive Assistant to CEO)"
+                      value={customRole}
+                      onChange={(e) => setCustomRole(e.target.value)}
+                    />
+                  </div>
+                )}
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Hiring Manager / Executive
+                  </span>
+                  <Input
+                    value={hiringManager}
+                    onChange={(e) => setHiringManager(e.target.value)}
+                    placeholder="Hiring Team"
+                  />
+                </label>
+
+                <div className="space-y-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Grounding Resume Variant
+                  </span>
+                  <Select
+                    value={selectedResumeId}
+                    onValueChange={(v) => v && setSelectedResumeId(v)}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue placeholder="Default Resume">
+                        {initialData.resumeOptions.find(
+                          (r) => r.id === selectedResumeId
+                        )?.name ?? "Default Resume"}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {initialData.resumeOptions.map((r) => (
+                        <SelectItem key={r.id} value={r.id}>
+                          {r.name} ({r.version})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Template Structure
+                  </span>
+                  <Select
+                    value={selectedTemplateId}
+                    onValueChange={(v) => v && setSelectedTemplateId(v)}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue>
+                        {activeTemplate?.name ?? "Select template"}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {templates.map((t) => (
+                        <SelectItem key={t.id} value={t.id}>
+                          {t.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Voice Style Preset
+                  </span>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {STYLE_PROFILES.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setSelectedProfileId(preset.id)}
+                        className={cn(
+                          "cursor-pointer rounded-lg border px-2.5 py-2 text-left transition-colors",
+                          activeProfilePreset.id === preset.id
+                            ? "border-primary bg-primary/5"
+                            : "border-border hover:bg-muted/40"
+                        )}
+                      >
+                        <p className="text-xs font-medium text-foreground">
+                          {preset.name}
+                        </p>
+                        <p className="text-[11px] text-muted-foreground">
+                          {preset.tagline}
+                        </p>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Voice Mirroring Intensity
+                  </span>
+                  <div className="grid grid-cols-3 gap-1 rounded-lg border border-border bg-muted/30 p-0.5 text-xs">
+                    {(["subtle", "balanced", "strict"] as const).map((lvl) => (
+                      <button
+                        key={lvl}
+                        type="button"
+                        onClick={() => setIntensity(lvl)}
+                        className={cn(
+                          "cursor-pointer rounded-md py-1 capitalize font-medium",
+                          intensity === lvl
+                            ? "bg-background text-foreground shadow-xs"
+                            : "text-muted-foreground"
+                        )}
+                      >
+                        {lvl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Emphasis
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {EMPHASIS_OPTIONS.map((opt) => {
+                      const active = emphasisIds.includes(opt.id);
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            setEmphasisIds((prev) =>
+                              active
+                                ? prev.filter((id) => id !== opt.id)
+                                : [...prev, opt.id]
+                            )
+                          }
+                          className={cn(
+                            "cursor-pointer rounded-full border px-2 py-0.5 text-[11px] transition-colors",
+                            active
+                              ? "border-primary bg-primary/10 text-foreground font-medium"
+                              : "border-border text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Specific Talking Points (optional)
+                  </span>
+                  <Textarea
+                    rows={2}
+                    value={customPoints}
+                    onChange={(e) => setCustomPoints(e.target.value)}
+                    placeholder="e.g. Mention SMU alumni overlap or quarterly board offsite experience…"
+                  />
+                </label>
+              </div>
+
+              {/* Right 2 Columns: Streaming Canvas & Live Voice Telemetry */}
+              <div className="lg:col-span-2 space-y-3">
+                {/* Grounding Pill Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant="secondary" className="text-[10px]">
+                      {activeSamplesCount} active samples
+                    </Badge>
+                    <Badge variant="secondary" className="text-[10px]">
+                      {activeVoiceRulesCount} learned voice rules
+                    </Badge>
+                    {(activeTargetJob.outreachHooks?.length ?? 0) > 0 && (
+                      <Badge
+                        variant="outline"
+                        className="text-[10px] border-emerald-500/40 text-emerald-700 dark:text-emerald-300"
+                      >
+                        Exa hooks ready ({activeTargetJob.outreachHooks?.length})
+                      </Badge>
+                    )}
+                    {activeTargetJob.connectionSummary && (
+                      <Badge variant="outline" className="text-[10px]">
+                        {activeTargetJob.connectionSummary}
+                      </Badge>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {streaming ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="destructive"
+                        onClick={() => abortControllerRef.current?.abort()}
+                      >
+                        <SquareIcon className="mr-1 size-3" />
+                        Stop
+                      </Button>
+                    ) : (
+                      <Button
+                        type="button"
+                        size="xs"
+                        onClick={handleStreamGenerate}
+                      >
+                        <SparklesIcon className="mr-1 size-3" />
+                        {draftContent ? "Regenerate (Stream)" : "Generate (Stream)"}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live Telemetry Strip */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/20 px-4 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-4">
+                    <span>
+                      Voice Match:{" "}
+                      <strong className="font-mono text-foreground">
+                        {liveTelemetry.voiceMatchPct}%
+                      </strong>
+                    </span>
+                    <span>
+                      Words:{" "}
+                      <strong className="font-mono text-foreground">
+                        {liveTelemetry.wordCount}
+                      </strong>{" "}
+                      <span className="text-muted-foreground">
+                        ({liveTelemetry.readTimeLabel})
+                      </span>
+                    </span>
+                    <span>
+                      Clichés:{" "}
+                      <strong
+                        className={cn(
+                          "font-mono",
+                          liveTelemetry.detectedCliches.length > 0
+                            ? "text-amber-600"
+                            : "text-emerald-600"
+                        )}
+                      >
+                        {liveTelemetry.detectedCliches.length}
+                      </strong>
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={polishing || !draftContent.trim()}
+                      onClick={handlePolishCliches}
+                    >
+                      {polishing ? (
+                        <Loader2Icon className="mr-1 size-3 animate-spin" />
+                      ) : (
+                        <Wand2Icon className="mr-1 size-3" />
+                      )}
+                      Polish / Scrub Clichés
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={!draftContent.trim()}
+                      onClick={() => handleCopyText("studio", draftContent)}
+                    >
+                      {copiedId === "studio" ? (
+                        <CheckIcon className="mr-1 size-3" />
+                      ) : (
+                        <CopyIcon className="mr-1 size-3" />
+                      )}
+                      {copiedId === "studio" ? "Copied" : "Copy"}
+                    </Button>
+                  </div>
+                </div>
+
+                {liveTelemetry.detectedCliches.length > 0 && (
+                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                    Detected clichés:{" "}
+                    <strong>{liveTelemetry.detectedCliches.join(", ")}</strong> — click{" "}
+                    <em>Polish / Scrub Clichés</em> to rewrite cleanly.
+                  </div>
+                )}
+
+                <Textarea
+                  rows={18}
+                  value={draftContent}
+                  onChange={(e) => setDraftContent(e.target.value)}
+                  placeholder="Click 'Generate (Stream)' to draft a bespoke cover letter grounded in your resume, Exa company hooks, and Voice DNA — or write directly here…"
+                  className="font-sans text-[13.5px] leading-relaxed bg-card min-h-[380px]"
+                />
+              </div>
+            </div>
+          </div>
+        ) : drafts.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-border bg-card p-10 text-center space-y-3">
+            <h2 className="text-sm font-semibold text-foreground">
+              Draft your first Voice-DNA cover letter
+            </h2>
+            <p className="mx-auto max-w-md text-xs text-muted-foreground">
+              Stream a tailored letter grounded in your real resume, Exa company hooks, writing samples, and edit-learned voice rules.
+            </p>
+            <Button size="sm" onClick={startNewDraft}>
+              <PlusIcon className="mr-1.5 size-3.5" />
+              Open Cover Letter Studio
+            </Button>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-border bg-card overflow-hidden">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Cover Letter</TableHead>
+                  <TableHead className="w-28">Status</TableHead>
+                  <TableHead className="w-24 text-right">Voice</TableHead>
+                  <TableHead className="w-24 text-right">Words</TableHead>
+                  <TableHead className="w-32">Updated</TableHead>
+                  <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody className="[&_tr]:border-border/50">
-                {addingSample ? (
-                  <TableRow className="hover:bg-transparent">
-                    <TableCell colSpan={6} className="px-0 py-3">
-                      <form
-                        onSubmit={handleAddSample}
-                        className="flex flex-col gap-2.5"
+              <TableBody>
+                {drafts.map((draft) => (
+                  <TableRow key={draft.id}>
+                    <TableCell>
+                      <button
+                        type="button"
+                        onClick={() => openDraftInStudio(draft)}
+                        className="cursor-pointer text-left group"
                       >
-                        <input
-                          ref={sampleFileInputRef}
-                          type="file"
-                          accept=".pdf,.docx,.md,.txt"
-                          onChange={(e) => handleUploadForForm(e, "sample")}
-                          className="hidden"
-                        />
-                        <div className="flex flex-wrap items-center gap-3">
-                          <input
-                            autoFocus
-                            type="text"
-                            value={draftSampleTitle}
-                            onChange={(e) =>
-                              setDraftSampleTitle(e.target.value)
-                            }
-                            placeholder="Writing sample title…"
-                            className="h-7 min-w-48 flex-1 bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none"
-                          />
-                          <Select
-                            value={draftSampleType}
-                            onValueChange={(v) => {
-                              if (v) setDraftSampleType(v as SampleSourceType);
-                            }}
+                        <p className="text-xs font-semibold text-foreground group-hover:text-primary transition-colors">
+                          {draft.title}
+                        </p>
+                        <p className="text-[11px] text-muted-foreground truncate max-w-md">
+                          {draft.content.slice(0, 95)}…
+                        </p>
+                      </button>
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant="outline" className="text-[10px]">
+                        {draft.status}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      {draft.voiceMatchPct}%
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs text-muted-foreground">
+                      {draft.wordCount}w
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {draft.savedAt}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => handleCopyText(draft.id, draft.content)}
+                        >
+                          {copiedId === draft.id ? "Copied" : "Copy"}
+                        </Button>
+                        {canPersist && (
+                          <a
+                            href={`/api/cover-letters/${draft.id}/export?format=docx`}
+                            className="inline-flex h-7 items-center rounded-md border border-border px-2 text-xs hover:bg-muted"
                           >
-                            <SelectTrigger size="sm" className="w-36 text-xs">
-                              <span>{draftSampleType}</span>
-                            </SelectTrigger>
-                            <SelectContent align="end">
-                              {(
-                                [
-                                  "Cover Letter",
-                                  "Essay",
-                                  "Email",
-                                  "Technical Note",
-                                ] as const
-                              ).map((t) => (
-                                <SelectItem key={t} value={t}>
-                                  {t}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                          <button
-                            type="button"
-                            onClick={() => sampleFileInputRef.current?.click()}
-                            className="inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground"
-                          >
-                            <UploadIcon className="size-3" />
-                            Upload file
-                          </button>
-                          <button
-                            type="submit"
-                            disabled={
-                              !draftSampleTitle.trim() ||
-                              !draftSampleText.trim()
-                            }
-                            className="cursor-pointer font-mono text-[11px] font-medium uppercase tracking-wider text-primary hover:underline disabled:opacity-40"
-                          >
-                            Save
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setAddingSample(false)}
-                            className="cursor-pointer font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                        <textarea
-                          value={draftSampleText}
-                          onChange={(e) => setDraftSampleText(e.target.value)}
-                          rows={3}
-                          placeholder="Paste a paragraph of your own writing or upload a .pdf, .docx, .md, or .txt file…"
-                          className="w-full resize-none rounded-sm border border-border/60 bg-transparent px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
-                        />
-                      </form>
+                            DOCX
+                          </a>
+                        )}
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          onClick={() => handleDeleteDraft(draft.id)}
+                          aria-label="Delete draft"
+                        >
+                          <Trash2Icon className="size-3.5 text-muted-foreground" />
+                        </Button>
+                      </div>
                     </TableCell>
                   </TableRow>
-                ) : null}
-
-                {samples.map((sample) => {
-                  const expanded = expandedSampleId === sample.id;
-                  return (
-                    <React.Fragment key={sample.id}>
-                      <TableRow
-                        className={cn(
-                          "group hover:bg-muted/25 [&>td]:py-4",
-                          !sample.active && "opacity-55"
-                        )}
-                      >
-                        <TableCell className="px-0">
-                          <Switch
-                            checked={sample.active}
-                            onCheckedChange={(checked) =>
-                              setSamples((prev) =>
-                                prev.map((s) =>
-                                  s.id === sample.id
-                                    ? { ...s, active: checked }
-                                    : s
-                                )
-                              )
-                            }
-                            aria-label={`Toggle ${sample.title}`}
-                          />
-                        </TableCell>
-                        <TableCell className="max-w-0 truncate px-0">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedSampleId(expanded ? null : sample.id)
-                            }
-                            className="flex w-full cursor-pointer flex-col gap-0.5 text-left"
-                          >
-                            <span className="inline-flex items-center gap-1.5 truncate font-medium text-foreground hover:text-primary">
-                              <span className="truncate">{sample.title}</span>
-                              <ChevronDownIcon
-                                className={cn(
-                                  "size-3 shrink-0 text-muted-foreground transition-transform",
-                                  expanded && "rotate-180"
-                                )}
-                              />
-                            </span>
-                            <span className="truncate text-xs text-muted-foreground">
-                              {sample.excerpt}
-                            </span>
-                          </button>
-                        </TableCell>
-                        <TableCell className="pl-4 pr-0 font-mono text-[11px] text-muted-foreground">
-                          {sample.sourceType}
-                        </TableCell>
-                        <TableCell className="px-0 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                          {sample.avgSentenceWords} w/s
-                        </TableCell>
-                        <TableCell className="px-0 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                          {sample.wordCount}
-                        </TableCell>
-                        <TableCell className="px-0 text-right">
-                          <button
-                            type="button"
-                            aria-label={`Delete ${sample.title}`}
-                            onClick={() =>
-                              setSamples((prev) =>
-                                prev.filter((s) => s.id !== sample.id)
-                              )
-                            }
-                            className="cursor-pointer text-muted-foreground/50 opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
-                          >
-                            <XIcon className="size-3.5" />
-                          </button>
-                        </TableCell>
-                      </TableRow>
-
-                      {expanded ? (
-                        <TableRow className="hover:bg-transparent">
-                          <TableCell />
-                          <TableCell colSpan={5} className="px-0 pt-0 pb-4">
-                            <div className="space-y-2 border-l-2 border-primary/40 pl-3.5">
-                              <p className="text-xs leading-relaxed text-foreground/90">
-                                {sample.fullText}
-                              </p>
-                              {sample.detectedPatterns.length > 0 ? (
-                                <p className="font-mono text-[10px] text-muted-foreground">
-                                  {sample.detectedPatterns.join(" · ")}
-                                </p>
-                              ) : null}
-                            </div>
-                          </TableCell>
-                        </TableRow>
-                      ) : null}
-                    </React.Fragment>
-                  );
-                })}
+                ))}
               </TableBody>
             </Table>
+          </div>
+        ))}
 
-            {/* Avoided clichés */}
-            <div className="flex flex-col gap-2.5 border-t border-border/60 pt-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
-                  Avoided clichés
+      {/* TAB 2: TEMPLATES */}
+      {activeTab === "templates" && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <p className="text-xs text-muted-foreground">
+              Reusable cover letter structures and past winning examples. Upload .pdf, .docx, .md, or .txt directly.
+            </p>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setAddingTemplate((v) => !v)}
+            >
+              <PlusIcon className="mr-1.5 size-3.5" />
+              Add / Upload Template
+            </Button>
+          </div>
+
+          {addingTemplate && (
+            <form
+              onSubmit={handleSaveTemplate}
+              className="rounded-xl border border-border bg-card p-4 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-muted/20 px-3 py-2.5">
+                <input
+                  ref={tplFileRef}
+                  type="file"
+                  accept=".pdf,.docx,.md,.markdown,.txt"
+                  onChange={handleUploadTemplateFile}
+                  className="hidden"
+                />
+                <span className="text-xs text-muted-foreground">
+                  {uploadingTemplate
+                    ? "Extracting text via unpdf/mammoth…"
+                    : tplFileName
+                      ? `Loaded ${tplFileName}`
+                      : "Import .pdf, .docx, .md, or .txt template"}
                 </span>
-                <form
-                  onSubmit={handleAddCliche}
-                  className="flex items-center gap-2"
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={uploadingTemplate}
+                  onClick={() => tplFileRef.current?.click()}
                 >
-                  <input
-                    type="text"
-                    value={draftCliche}
-                    onChange={(e) => setDraftCliche(e.target.value)}
-                    placeholder="Add phrase to block…"
-                    className="h-6 w-44 border-b border-border/70 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!draftCliche.trim()}
-                    className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-primary hover:underline disabled:opacity-40"
-                  >
-                    Add
-                  </button>
-                </form>
+                  <UploadIcon className="mr-1 size-3" />
+                  Upload file
+                </Button>
               </div>
-              <div className="flex flex-wrap gap-x-4 gap-y-1.5">
-                {avoidedCliches.map((phrase) => (
-                  <span
-                    key={phrase}
-                    className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground"
-                  >
-                    <span>“{phrase}”</span>
-                    <button
-                      type="button"
-                      aria-label={`Remove ${phrase}`}
-                      onClick={() =>
-                        setAvoidedCliches((prev) =>
-                          prev.filter((p) => p !== phrase)
-                        )
-                      }
-                      className="cursor-pointer text-muted-foreground/50 hover:text-foreground"
-                    >
-                      <XIcon className="size-3" />
-                    </button>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <Input
+                  className="sm:col-span-2"
+                  placeholder="Template name"
+                  value={tplName}
+                  onChange={(e) => setTplName(e.target.value)}
+                  required
+                />
+                <Select
+                  value={tplKind}
+                  onValueChange={(v) => v && setTplKind(v as TemplateKind)}
+                >
+                  <SelectTrigger>
+                    <SelectValue>{tplKind}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="template">Reusable Template</SelectItem>
+                    <SelectItem value="example">Winning Example</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <Input
+                placeholder="Short description"
+                value={tplDesc}
+                onChange={(e) => setTplDesc(e.target.value)}
+              />
+              <Textarea
+                rows={6}
+                placeholder="Template body (supports {{hiring_manager}}, {{company}}, {{role}}, {{company_hook}}, {{proof_paragraph}})…"
+                value={tplBody}
+                onChange={(e) => setTplBody(e.target.value)}
+                required
+              />
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setAddingTemplate(false)}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={savingTemplate}>
+                  {savingTemplate && (
+                    <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
+                  )}
+                  Save template
+                </Button>
+              </div>
+            </form>
+          )}
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {templates.map((tpl) => (
+              <div
+                key={tpl.id}
+                className="rounded-xl border border-border bg-card p-4 flex flex-col justify-between gap-3"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-semibold text-foreground">
+                        {tpl.name}
+                      </h3>
+                      <p className="text-[11px] text-muted-foreground">
+                        {tpl.description}
+                      </p>
+                    </div>
+                    <Badge variant="outline" className="text-[10px] shrink-0">
+                      {tpl.isSystemSeed ? "System" : tpl.kind}
+                    </Badge>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground line-clamp-3 whitespace-pre-wrap rounded-md bg-muted/30 p-2">
+                    {tpl.body}
+                  </p>
+                </div>
+                <div className="flex items-center justify-between pt-1">
+                  <span className="text-[11px] text-muted-foreground">
+                    {tpl.wordTarget}
                   </span>
-                ))}
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        setSelectedTemplateId(tpl.id);
+                        setStudioOpen(true);
+                        setActiveTab("letters");
+                      }}
+                    >
+                      Use in Studio
+                    </Button>
+                    {!tpl.isSystemSeed && (
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        onClick={() => handleDeleteTemplate(tpl.id)}
+                      >
+                        <Trash2Icon className="size-3.5 text-muted-foreground" />
+                      </Button>
+                    )}
+                  </div>
+                </div>
               </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: VOICE DNA, WRITING SAMPLES, LEARNED RULES & AVOID PHRASES */}
+      {activeTab === "voice" && (
+        <div className="space-y-6">
+          {/* Writing Samples */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-foreground">
+                  Writing Samples &amp; Voice DNA ({samples.length})
+                </h2>
+                <p className="text-xs text-muted-foreground">
+                  Upload past emails, letters, or memos (.pdf/.docx/.md/.txt) to extract your authentic cadence via OpenRouter.
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setAddingSample((v) => !v)}
+              >
+                <PlusIcon className="mr-1.5 size-3.5" />
+                Add / Upload Sample
+              </Button>
+            </div>
+
+            {addingSample && (
+              <form
+                onSubmit={handleSaveSample}
+                className="rounded-xl border border-border bg-card p-4 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-muted/20 px-3 py-2.5">
+                  <input
+                    ref={sampleFileRef}
+                    type="file"
+                    accept=".pdf,.docx,.md,.markdown,.txt"
+                    onChange={handleUploadSampleFile}
+                    className="hidden"
+                  />
+                  <span className="text-xs text-muted-foreground">
+                    {uploadingSample
+                      ? "Extracting text via unpdf/mammoth…"
+                      : sampleFileName
+                        ? `Loaded ${sampleFileName}`
+                        : "Upload .pdf, .docx, .md, or .txt writing sample"}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={uploadingSample}
+                    onClick={() => sampleFileRef.current?.click()}
+                  >
+                    <UploadIcon className="mr-1 size-3" />
+                    Upload file
+                  </Button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <Input
+                    className="sm:col-span-2"
+                    placeholder="Sample title (e.g. Executive Follow-Up Note)"
+                    value={sampleTitle}
+                    onChange={(e) => setSampleTitle(e.target.value)}
+                    required
+                  />
+                  <Select
+                    value={sampleType}
+                    onValueChange={(v) =>
+                      v && setSampleType(v as SampleSourceType)
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue>{sampleType}</SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="Cover Letter">Cover Letter</SelectItem>
+                      <SelectItem value="Email">Email</SelectItem>
+                      <SelectItem value="Executive Bio">Executive Bio</SelectItem>
+                      <SelectItem value="Memo / Note">Memo / Note</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <Textarea
+                  rows={5}
+                  placeholder="Paste your real writing sample here…"
+                  value={sampleText}
+                  onChange={(e) => setSampleText(e.target.value)}
+                  required
+                />
+
+                <div className="flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setAddingSample(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button type="submit" size="sm" disabled={savingSample}>
+                    {savingSample && (
+                      <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
+                    )}
+                    Save &amp; Extract Voice DNA
+                  </Button>
+                </div>
+              </form>
+            )}
+
+            <div className="rounded-xl border border-border bg-card overflow-hidden">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-16">Active</TableHead>
+                    <TableHead>Sample &amp; Voice DNA</TableHead>
+                    <TableHead className="w-28">Type</TableHead>
+                    <TableHead className="w-28 text-right">Directness</TableHead>
+                    <TableHead className="w-14" />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {samples.length === 0 ? (
+                    <TableRow>
+                      <TableCell
+                        colSpan={5}
+                        className="py-8 text-center text-xs text-muted-foreground"
+                      >
+                        Add 1–3 writing samples so cover letters sound authentically like you.
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    samples.map((s) => (
+                      <TableRow key={s.id}>
+                        <TableCell>
+                          <Switch
+                            checked={s.active}
+                            onCheckedChange={() => handleToggleSample(s)}
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <p className="text-xs font-semibold text-foreground">
+                            {s.title}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground mt-0.5 line-clamp-2">
+                            {s.voiceDna?.toneSummary || s.excerpt}
+                          </p>
+                          {s.detectedPatterns.length > 0 && (
+                            <div className="flex flex-wrap gap-1 mt-1.5">
+                              {s.detectedPatterns.map((p) => (
+                                <Badge
+                                  key={p}
+                                  variant="secondary"
+                                  className="text-[10px]"
+                                >
+                                  {p}
+                                </Badge>
+                              ))}
+                            </div>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="outline" className="text-[10px]">
+                            {s.sourceType}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-xs">
+                          {s.directnessScore}/100
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Button
+                            type="button"
+                            size="icon-xs"
+                            variant="ghost"
+                            onClick={() => handleDeleteSample(s.id)}
+                          >
+                            <Trash2Icon className="size-3.5 text-muted-foreground" />
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </Table>
             </div>
           </div>
-        )}
-      </div>
+
+          {/* Learned Outbound Voice Rules (agent_memory_rules) */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">
+                  Learned Outbound Voice Rules ({voiceRules.length})
+                </h3>
+                <p className="text-xs text-muted-foreground">
+                  Automatically learned whenever you edit AI cover letters or outbound emails (synced with Config).
+                </p>
+              </div>
+              <Link
+                href="/config?section=voice"
+                className="text-xs text-muted-foreground hover:text-foreground underline underline-offset-2"
+              >
+                Manage in Config →
+              </Link>
+            </div>
+
+            {voiceRules.length === 0 ? (
+              <div className="rounded-xl border border-border bg-card p-5 text-xs text-muted-foreground">
+                No learned voice rules yet. Edit any AI-generated cover letter and save it to teach BagChase your stylistic preferences automatically.
+              </div>
+            ) : (
+              <div className="divide-y divide-border rounded-xl border border-border bg-card">
+                {voiceRules.map((rule) => (
+                  <div
+                    key={rule.id}
+                    className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
+                  >
+                    <div className="flex items-center gap-3">
+                      <Switch
+                        checked={rule.active}
+                        onCheckedChange={() => handleToggleVoiceRule(rule)}
+                      />
+                      <div>
+                        <p className="font-medium text-foreground">
+                          {rule.summary}
+                        </p>
+                        <p className="text-[11px] text-muted-foreground">
+                          {rule.sourceLabel} · {rule.evidenceCount}x observed
+                        </p>
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      onClick={() => handleDeleteVoiceRule(rule.id)}
+                    >
+                      <Trash2Icon className="size-3.5 text-muted-foreground" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Avoided Clichés (search_configs.avoid_phrases) */}
+          <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+            <div>
+              <h3 className="text-sm font-semibold text-foreground">
+                Avoided Clichés &amp; Banned Phrases
+              </h3>
+              <p className="text-xs text-muted-foreground">
+                Enforced during streaming generation and highlighted live in the Cover Letter Studio.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {avoidPhrases.map((phrase) => (
+                <span
+                  key={phrase}
+                  className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 px-2.5 py-0.5 text-xs"
+                >
+                  {phrase}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleUpdateAvoidPhrases(
+                        avoidPhrases.filter((p) => p !== phrase)
+                      )
+                    }
+                    className="cursor-pointer text-muted-foreground hover:text-foreground"
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const clean = newAvoidPhrase.trim();
+                if (!clean || avoidPhrases.includes(clean)) return;
+                void handleUpdateAvoidPhrases([...avoidPhrases, clean]);
+                setNewAvoidPhrase("");
+              }}
+              className="flex items-center gap-2 max-w-md"
+            >
+              <Input
+                placeholder="Add phrase to ban (e.g. 'synergy')"
+                value={newAvoidPhrase}
+                onChange={(e) => setNewAvoidPhrase(e.target.value)}
+              />
+              <Button type="submit" size="sm" variant="outline">
+                Add
+              </Button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: AI BROWSER PROMPTS (PASTE-A-JOB) */}
+      {activeTab === "browser-prompts" && (
+        <BrowserPromptGenerator
+          configured={configured}
+          authenticated={authenticated}
+          candidateName={initialData.candidateName}
+          candidateEmail={initialData.candidateEmail}
+          applicationProfile={initialData.applicationProfile}
+          resumeOptions={initialData.resumeOptions}
+          targetOptions={initialData.promptTargets}
+          initialPrompts={initialData.applicationPrompts}
+          initialOpportunityId={searchParams.get("opportunity")}
+          initialDiscoveredJobId={searchParams.get("job")}
+          initialSourceUrl={searchParams.get("url") ?? ""}
+          showHistory
+        />
+      )}
     </div>
   );
 }

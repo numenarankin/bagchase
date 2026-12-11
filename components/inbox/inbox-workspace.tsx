@@ -1,14 +1,6 @@
 "use client";
 
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type Dispatch,
-  type SetStateAction,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
@@ -19,28 +11,19 @@ import {
   InboxIcon,
   KeyboardIcon,
   PlusIcon,
+  RocketIcon,
   SendIcon,
   StarIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { cn } from "@/lib/utils";
 import {
-  formatCompRange,
-  type KanbanStage,
-  type PipelineCard,
-} from "@/lib/pipeline/data";
-import {
-  bagchaseHref,
-  CANDIDATE_PROFILE,
-  CANONICAL_OPPORTUNITIES,
-} from "@/lib/bagchase/canonical";
-import {
-  DEFAULT_LABELS,
-  INITIAL_INBOX_THREADS,
-  type EmailAttachment,
-  type EmailThread,
-} from "@/lib/inbox/data";
+  ComposeDialog,
+  type ComposePreset,
+  type ComposeSendPayload,
+} from "@/components/inbox/compose-dialog";
+import { GmailStatusBanner } from "@/components/inbox/gmail-status-banner";
+import { OutboundReviewQueue } from "@/components/inbox/outbound-review-queue";
 import {
   ThreadList,
   type ListQuickFilter,
@@ -50,24 +33,20 @@ import {
   type ReplyMode,
 } from "@/components/inbox/thread-reader";
 import {
-  ComposeDialog,
-  type ComposePreset,
-} from "@/components/inbox/compose-dialog";
-
-type MailFolder =
-  | "inbox"
-  | "starred"
-  | "snoozed"
-  | "scheduled"
-  | "sent"
-  | "drafts"
-  | "archive"
-  | "trash";
-
-interface UndoEntry {
-  message: string;
-  previous: EmailThread[];
-}
+  computeSnoozePresetIso,
+  formatRelativeSyncedAt,
+} from "@/lib/gmail/time";
+import type {
+  GmailHealthView,
+  InboxThreadView,
+  InboxWorkspaceInitialData,
+  MailFolder,
+  OpportunitySummaryOption,
+  OutboundQueueItem,
+  QuickAttachmentOption,
+} from "@/lib/gmail/types";
+import type { KanbanStage } from "@/lib/pipeline/data";
+import { cn } from "@/lib/utils";
 
 const SHORTCUTS: [string, string][] = [
   ["J / K", "Next / previous thread"],
@@ -81,12 +60,23 @@ const SHORTCUTS: [string, string][] = [
   ["#", "Move to trash"],
   ["X", "Select / deselect thread"],
   ["/", "Focus search"],
-  ["Z", "Undo last action"],
   ["⌘ ↵", "Send message"],
   ["?", "Toggle shortcuts"],
 ];
 
-function folderForThread(thread: EmailThread): MailFolder {
+const VALID_FOLDERS: MailFolder[] = [
+  "outbound",
+  "inbox",
+  "starred",
+  "snoozed",
+  "scheduled",
+  "sent",
+  "drafts",
+  "archive",
+  "trash",
+];
+
+function folderForThread(thread: InboxThreadView): MailFolder {
   if (thread.trashed) return "trash";
   if (thread.isDraft) return "drafts";
   if (thread.scheduledFor) return "scheduled";
@@ -96,8 +86,11 @@ function folderForThread(thread: EmailThread): MailFolder {
 }
 
 function resolveInitialContext(
-  threads: EmailThread[],
+  threads: InboxThreadView[],
+  opportunities: OpportunitySummaryOption[],
   params: {
+    folderParam: string | null;
+    viewParam: string | null;
     threadParam: string | null;
     opportunityParam: string | null;
     composeToParam: string | null;
@@ -110,8 +103,24 @@ function resolveInitialContext(
   initialComposePreset: ComposePreset | null;
   initialMobileShowReader: boolean;
 } {
-  let matchedThread: EmailThread | undefined;
+  const effectiveFolderParam =
+    params.folderParam ??
+    (params.viewParam === "outbound-queue" ? "outbound" : null);
 
+  if (
+    effectiveFolderParam &&
+    VALID_FOLDERS.includes(effectiveFolderParam as MailFolder)
+  ) {
+    return {
+      initialFolder: effectiveFolderParam as MailFolder,
+      initialSelectedId: threads[0]?.id ?? null,
+      initialComposeOpen: false,
+      initialComposePreset: null,
+      initialMobileShowReader: false,
+    };
+  }
+
+  let matchedThread: InboxThreadView | undefined;
   if (params.threadParam) {
     matchedThread = threads.find((t) => t.id === params.threadParam);
   } else if (params.opportunityParam) {
@@ -147,16 +156,14 @@ function resolveInitialContext(
   }
 
   if (params.opportunityParam) {
-    const opp = CANONICAL_OPPORTUNITIES.find(
-      (o) => o.id === params.opportunityParam
-    );
+    const opp = opportunities.find((o) => o.id === params.opportunityParam);
     if (opp) {
       return {
         initialFolder: "inbox",
         initialSelectedId: threads[0]?.id ?? null,
         initialComposeOpen: true,
         initialComposePreset: {
-          to: opp.primaryEmail,
+          to: opp.primaryEmail ?? undefined,
           roleId: opp.id,
         },
         initialMobileShowReader: false,
@@ -173,104 +180,187 @@ function resolveInitialContext(
   };
 }
 
-export function InboxWorkspace() {
+export function InboxWorkspace({
+  initialData,
+}: {
+  initialData: InboxWorkspaceInitialData;
+}) {
   const searchParams = useSearchParams();
-  const [threads, setThreads] = useState<EmailThread[]>(INITIAL_INBOX_THREADS);
-  const [labels, setLabels] = useState<string[]>(DEFAULT_LABELS);
-
+  const folderParam = searchParams.get("folder");
+  const viewParam = searchParams.get("view");
   const threadParam = searchParams.get("thread");
   const opportunityParam = searchParams.get("opportunity");
+  const contactParam = searchParams.get("contact");
   const composeToParam = searchParams.get("composeTo");
   const roleParam = searchParams.get("role");
-  const searchKey = `${threadParam ?? ""}|${opportunityParam ?? ""}|${composeToParam ?? ""}|${roleParam ?? ""}`;
 
-  return (
-    <InboxWorkspaceView
-      key={searchKey}
-      threads={threads}
-      setThreads={setThreads}
-      labels={labels}
-      setLabels={setLabels}
-      threadParam={threadParam}
-      opportunityParam={opportunityParam}
-      composeToParam={composeToParam}
-      roleParam={roleParam}
-    />
+  const [threads, setThreads] = useState<InboxThreadView[]>(initialData.threads);
+  const [outboundQueue, setOutboundQueue] = useState<OutboundQueueItem[]>(
+    initialData.outboundQueue
   );
-}
+  const [labels, setLabels] = useState<string[]>(initialData.labels);
+  const [gmail, setGmail] = useState<GmailHealthView>(initialData.gmail);
+  const [opportunities] = useState<OpportunitySummaryOption[]>(
+    initialData.opportunities
+  );
+  const [quickAttachments] = useState<QuickAttachmentOption[]>(
+    initialData.quickAttachments
+  );
 
-function InboxWorkspaceView({
-  threads,
-  setThreads,
-  labels,
-  setLabels,
-  threadParam,
-  opportunityParam,
-  composeToParam,
-  roleParam,
-}: {
-  threads: EmailThread[];
-  setThreads: Dispatch<SetStateAction<EmailThread[]>>;
-  labels: string[];
-  setLabels: Dispatch<SetStateAction<string[]>>;
-  threadParam: string | null;
-  opportunityParam: string | null;
-  composeToParam: string | null;
-  roleParam: string | null;
-}) {
-  const initialCtx = resolveInitialContext(threads, {
-    threadParam,
-    opportunityParam,
-    composeToParam,
-    roleParam,
-  });
+  const initialCtx = useMemo(
+    () =>
+      resolveInitialContext(threads, opportunities, {
+        folderParam,
+        viewParam,
+        threadParam,
+        opportunityParam,
+        composeToParam,
+        roleParam,
+      }),
+    // Only evaluate on search param changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [folderParam, viewParam, threadParam, opportunityParam, composeToParam, roleParam]
+  );
 
-  const [folder, setFolder] = useState<MailFolder>(initialCtx.initialFolder);
+  const searchParamsKey = `${folderParam ?? ""}|${viewParam ?? ""}|${threadParam ?? ""}|${opportunityParam ?? ""}|${composeToParam ?? ""}|${roleParam ?? ""}`;
+
+  const [folderState, setFolderState] = useState<{
+    paramKey: string;
+    value: MailFolder;
+  }>(() => ({ paramKey: searchParamsKey, value: initialCtx.initialFolder }));
+  const folder =
+    folderState.paramKey === searchParamsKey
+      ? folderState.value
+      : initialCtx.initialFolder;
+  const setFolder = useCallback(
+    (next: MailFolder) => {
+      setFolderState({ paramKey: searchParamsKey, value: next });
+    },
+    [searchParamsKey]
+  );
+
   const [activeLabel, setActiveLabel] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [quickFilter, setQuickFilter] = useState<ListQuickFilter>("all");
-  const [selectedId, setSelectedId] = useState<string | null>(
-    initialCtx.initialSelectedId
+
+  const [selectedIdState, setSelectedIdState] = useState<{
+    paramKey: string;
+    value: string | null;
+  }>(() => ({
+    paramKey: searchParamsKey,
+    value: initialCtx.initialSelectedId,
+  }));
+  const selectedId =
+    selectedIdState.paramKey === searchParamsKey
+      ? selectedIdState.value
+      : (initialCtx.initialSelectedId ?? selectedIdState.value);
+  const setSelectedId = useCallback(
+    (next: string | null) => {
+      setSelectedIdState({ paramKey: searchParamsKey, value: next });
+    },
+    [searchParamsKey]
   );
+
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
   const [mobileShowReader, setMobileShowReader] = useState(
     initialCtx.initialMobileShowReader
   );
 
-  const [composeOpen, setComposeOpen] = useState(initialCtx.initialComposeOpen);
-  const [composePreset, setComposePreset] = useState<ComposePreset | null>(
-    initialCtx.initialComposePreset
+  const [composeState, setComposeState] = useState<{
+    paramKey: string;
+    open: boolean;
+    preset: ComposePreset | null;
+  }>(() => ({
+    paramKey: searchParamsKey,
+    open: initialCtx.initialComposeOpen,
+    preset: initialCtx.initialComposePreset,
+  }));
+  const composeOpen =
+    composeState.paramKey === searchParamsKey
+      ? composeState.open
+      : initialCtx.initialComposeOpen;
+  const composePreset =
+    composeState.paramKey === searchParamsKey
+      ? composeState.preset
+      : initialCtx.initialComposePreset;
+  const setComposeOpen = useCallback(
+    (next: boolean) => {
+      setComposeState((prev) => ({
+        paramKey: searchParamsKey,
+        open: next,
+        preset:
+          prev.paramKey === searchParamsKey
+            ? prev.preset
+            : initialCtx.initialComposePreset,
+      }));
+    },
+    [searchParamsKey, initialCtx.initialComposePreset]
   );
-  const [editingDraft, setEditingDraft] = useState<EmailThread | null>(null);
+  const setComposePreset = useCallback(
+    (next: ComposePreset | null) => {
+      setComposeState((prev) => ({
+        paramKey: searchParamsKey,
+        open:
+          prev.paramKey === searchParamsKey
+            ? prev.open
+            : initialCtx.initialComposeOpen,
+        preset: next,
+      }));
+    },
+    [searchParamsKey, initialCtx.initialComposeOpen]
+  );
+
+  const [editingDraft, setEditingDraft] = useState<InboxThreadView | null>(null);
   const [replyMode, setReplyMode] = useState<ReplyMode>("reply");
   const [labelsMenuOpen, setLabelsMenuOpen] = useState(false);
 
   const [syncing, setSyncing] = useState(false);
-  const [lastSyncedLabel, setLastSyncedLabel] = useState("2m ago");
-  const [undoEntry, setUndoEntry] = useState<UndoEntry | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [addingLabel, setAddingLabel] = useState(false);
   const [newLabelInput, setNewLabelInput] = useState("");
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const replyInputRef = useRef<HTMLTextAreaElement>(null);
-  const undoTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
-  const pushUndo = useCallback((message: string, previous: EmailThread[]) => {
-    setUndoEntry({ message, previous });
-    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
-    undoTimerRef.current = window.setTimeout(() => setUndoEntry(null), 5000);
+  const showToast = useCallback((message: string) => {
+    setToastMsg(message);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 4500);
   }, []);
 
-  const handleUndo = useCallback(() => {
-    if (!undoEntry) return;
-    setThreads(undoEntry.previous);
-    setUndoEntry(null);
-    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
-  }, [undoEntry, setThreads]);
+  const refreshThreadsFromServer = useCallback(async () => {
+    const res = await fetch("/api/inbox/threads", { cache: "no-store" });
+    if (!res.ok) return;
+    const data = (await res.json()) as {
+      threads?: InboxThreadView[];
+      gmail?: GmailHealthView;
+      labels?: string[];
+    };
+    if (data.threads) setThreads(data.threads);
+    if (data.gmail) setGmail(data.gmail);
+    if (data.labels && data.labels.length > 0) {
+      setLabels((prev) => Array.from(new Set([...prev, ...data.labels!])));
+    }
+  }, []);
+
+  const refreshOutboundQueue = useCallback(async () => {
+    const res = await fetch("/api/outbound/queue", { cache: "no-store" });
+    if (!res.ok) return;
+    const data = (await res.json()) as {
+      queue?: OutboundQueueItem[];
+      gmail?: GmailHealthView;
+    };
+    if (data.queue) setOutboundQueue(data.queue);
+    if (data.gmail) setGmail(data.gmail);
+  }, []);
+
+  const lastSyncedLabel = formatRelativeSyncedAt(gmail.lastSyncedAt);
 
   // Folder counts
   const counts = useMemo(() => {
+    const outbound = outboundQueue.length;
     const inboxUnread = threads.filter(
       (t) =>
         !t.trashed &&
@@ -289,15 +379,16 @@ function InboxWorkspaceView({
     ).length;
     const drafts = threads.filter((t) => !t.trashed && t.isDraft).length;
     const trash = threads.filter((t) => t.trashed).length;
-    return { inboxUnread, starred, snoozed, scheduled, drafts, trash };
-  }, [threads]);
+    return { outbound, inboxUnread, starred, snoozed, scheduled, drafts, trash };
+  }, [threads, outboundQueue]);
 
-  // Filtered list for active folder / label / search / quick filter
+  // Filtered thread list
   const visibleThreads = useMemo(() => {
+    if (folder === "outbound" && !activeLabel) return [];
     const q = query.trim().toLowerCase();
     return threads.filter((t) => {
       if (activeLabel) {
-        if (t.trashed || !(t.labels ?? []).includes(activeLabel)) return false;
+        if (t.trashed || !t.labels.includes(activeLabel)) return false;
       } else {
         switch (folder) {
           case "inbox":
@@ -307,8 +398,9 @@ function InboxWorkspaceView({
               t.isDraft ||
               t.snoozedUntil ||
               t.scheduledFor
-            )
+            ) {
               return false;
+            }
             break;
           case "starred":
             if (t.trashed || !t.starred) return false;
@@ -324,12 +416,11 @@ function InboxWorkspaceView({
               t.trashed ||
               t.isDraft ||
               !t.messages.some(
-                (m) =>
-                  m.direction === "outbound" &&
-                  !m.timestamp.startsWith("Scheduled")
+                (m) => m.direction === "outbound" && !m.isScheduled
               )
-            )
+            ) {
               return false;
+            }
             break;
           case "drafts":
             if (t.trashed || !t.isDraft) return false;
@@ -348,14 +439,14 @@ function InboxWorkspaceView({
       if (quickFilter === "needs-reply" && !t.needsReply) return false;
       if (
         quickFilter === "attachments" &&
-        !t.messages.some((m) => (m.attachments?.length ?? 0) > 0)
+        !t.messages.some((m) => m.attachments.length > 0)
       ) {
         return false;
       }
 
       if (q) {
         const hay =
-          `${t.company} ${t.role} ${t.fromName} ${t.fromEmail} ${t.subject} ${t.snippet} ${(t.labels ?? []).join(" ")}`.toLowerCase();
+          `${t.company} ${t.role} ${t.fromName} ${t.fromEmail} ${t.subject} ${t.snippet} ${t.labels.join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -375,36 +466,42 @@ function InboxWorkspaceView({
     [visibleThreads, effectiveSelectedId]
   );
 
+  const patchThreadRemote = useCallback(
+    async (threadId: string, body: Record<string, unknown>) => {
+      const res = await fetch(`/api/inbox/threads/${encodeURIComponent(threadId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(err.error || "Could not update conversation.");
+        await refreshThreadsFromServer();
+      }
+    },
+    [refreshThreadsFromServer, showToast]
+  );
+
+  const updateOne = useCallback(
+    (id: string, fn: (t: InboxThreadView) => InboxThreadView) => {
+      setThreads((prev) => prev.map((t) => (t.id === id ? fn(t) : t)));
+    },
+    []
+  );
+
   const handleSelectThread = useCallback(
     (threadId: string) => {
       setSelectedId(threadId);
       setMobileShowReader(true);
       setReplyMode("reply");
       setLabelsMenuOpen(false);
-      setThreads((prev) =>
-        prev.map((t) =>
-          t.id === threadId && t.unread ? { ...t, unread: false } : t
-        )
-      );
+      const target = threads.find((t) => t.id === threadId);
+      if (target?.unread) {
+        updateOne(threadId, (t) => ({ ...t, unread: false }));
+        void patchThreadRemote(threadId, { unread: false });
+      }
     },
-    [setThreads]
-  );
-
-  const mutateWithUndo = useCallback(
-    (label: string, updater: (prev: EmailThread[]) => EmailThread[]) => {
-      setThreads((prev) => {
-        pushUndo(label, prev);
-        return updater(prev);
-      });
-    },
-    [pushUndo, setThreads]
-  );
-
-  const updateOne = useCallback(
-    (id: string, fn: (t: EmailThread) => EmailThread) => {
-      setThreads((prev) => prev.map((t) => (t.id === id ? fn(t) : t)));
-    },
-    [setThreads]
+    [threads, updateOne, patchThreadRemote, setSelectedId]
   );
 
   const handleToggleArchive = useCallback(
@@ -413,23 +510,21 @@ function InboxWorkspaceView({
       const target = threads.find((t) => t.id === targetId);
       if (!target) return;
       const nextArchived = !target.archived;
-      mutateWithUndo(
-        nextArchived ? "Archived conversation" : "Moved to inbox",
-        (prev) =>
-          prev.map((t) =>
-            t.id === target.id
-              ? {
-                  ...t,
-                  archived: nextArchived,
-                  snoozedUntil: null,
-                  unread: false,
-                }
-              : t
-          )
-      );
+      updateOne(target.id, (t) => ({
+        ...t,
+        archived: nextArchived,
+        snoozedUntil: null,
+        unread: false,
+      }));
       setMobileShowReader(false);
+      showToast(nextArchived ? "Archived conversation" : "Moved to inbox");
+      void patchThreadRemote(target.id, {
+        archived: nextArchived,
+        snoozedUntil: null,
+        unread: false,
+      });
     },
-    [effectiveSelectedId, threads, mutateWithUndo]
+    [effectiveSelectedId, threads, updateOne, showToast, patchThreadRemote]
   );
 
   const handleTrash = useCallback(
@@ -438,301 +533,309 @@ function InboxWorkspaceView({
       const target = threads.find((t) => t.id === targetId);
       if (!target) return;
       if (target.trashed) {
-        mutateWithUndo("Deleted permanently", (prev) =>
-          prev.filter((t) => t.id !== target.id)
-        );
+        setThreads((prev) => prev.filter((t) => t.id !== target.id));
+        showToast("Deleted permanently");
+        void fetch(`/api/inbox/threads/${encodeURIComponent(target.id)}`, {
+          method: "DELETE",
+        });
       } else {
-        mutateWithUndo("Moved to trash", (prev) =>
-          prev.map((t) =>
-            t.id === target.id ? { ...t, trashed: true, unread: false } : t
-          )
-        );
+        updateOne(target.id, (t) => ({ ...t, trashed: true, unread: false }));
+        showToast("Moved to trash");
+        void patchThreadRemote(target.id, { trashed: true, unread: false });
       }
       setMobileShowReader(false);
     },
-    [effectiveSelectedId, threads, mutateWithUndo]
+    [effectiveSelectedId, threads, updateOne, showToast, patchThreadRemote]
   );
 
   const handleSnooze = useCallback(
-    (until: string) => {
+    (untilIso: string, label: string) => {
       if (!effectiveSelectedId) return;
-      mutateWithUndo(`Snoozed until ${until}`, (prev) =>
-        prev.map((t) =>
-          t.id === effectiveSelectedId
-            ? { ...t, snoozedUntil: until, archived: false, unread: false }
-            : t
-        )
-      );
+      updateOne(effectiveSelectedId, (t) => ({
+        ...t,
+        snoozedUntil: untilIso,
+        archived: false,
+        unread: false,
+      }));
       setMobileShowReader(false);
+      showToast(`Snoozed until ${label}`);
+      void patchThreadRemote(effectiveSelectedId, { snoozedUntil: untilIso });
     },
-    [effectiveSelectedId, mutateWithUndo]
+    [effectiveSelectedId, updateOne, showToast, patchThreadRemote]
   );
 
   const handleUnsnooze = useCallback(() => {
     if (!effectiveSelectedId) return;
-    mutateWithUndo("Moved back to inbox", (prev) =>
-      prev.map((t) =>
-        t.id === effectiveSelectedId ? { ...t, snoozedUntil: null } : t
-      )
-    );
-  }, [effectiveSelectedId, mutateWithUndo]);
+    updateOne(effectiveSelectedId, (t) => ({ ...t, snoozedUntil: null }));
+    showToast("Moved back to inbox");
+    void patchThreadRemote(effectiveSelectedId, { snoozedUntil: null });
+  }, [effectiveSelectedId, updateOne, showToast, patchThreadRemote]);
 
   const handleCancelSchedule = useCallback(() => {
-    if (!selectedThread || !selectedThread.scheduledFor) return;
-    const keptMessages = selectedThread.messages.filter(
-      (m) => !m.timestamp.startsWith("Scheduled")
-    );
-    const queuedMsg = [...selectedThread.messages]
-      .reverse()
-      .find((m) => m.timestamp.startsWith("Scheduled"));
+    if (!selectedThread) return;
+    updateOne(selectedThread.id, (t) => ({
+      ...t,
+      scheduledFor: null,
+      scheduledEmailId: null,
+      messages: t.messages.filter((m) => !m.isScheduled),
+    }));
+    showToast("Scheduled send canceled");
+    void patchThreadRemote(selectedThread.id, { cancelSchedule: true });
+  }, [selectedThread, updateOne, showToast, patchThreadRemote]);
 
-    if (keptMessages.length === 0) {
-      mutateWithUndo("Schedule canceled · moved to Drafts", (prev) =>
-        prev.map((t) =>
-          t.id === selectedThread.id
-            ? {
-                ...t,
-                isDraft: true,
-                scheduledFor: null,
-                draftBody: queuedMsg?.body ?? t.snippet,
-                messages: [],
-                timestamp: "Just now",
-              }
-            : t
-        )
+  const handleSequenceAction = useCallback(
+    (action: "pause" | "resume" | "cancel") => {
+      if (!selectedThread?.enrollment) return;
+      const nextStatus =
+        action === "pause"
+          ? "paused"
+          : action === "resume"
+            ? "active"
+            : "canceled";
+      updateOne(selectedThread.id, (t) => ({
+        ...t,
+        enrollment: t.enrollment
+          ? { ...t.enrollment, status: nextStatus }
+          : null,
+      }));
+      showToast(
+        action === "pause"
+          ? "Sequence paused"
+          : action === "resume"
+            ? "Sequence resumed"
+            : "Remaining sequence touches canceled"
       );
-      setActiveLabel(null);
-      setFolder("drafts");
-      setSelectedId(selectedThread.id);
-    } else {
-      const draftId = `thr-draft-${Date.now()}`;
-      const canceledBody = queuedMsg?.body ?? selectedThread.snippet;
-      const lastKept = keptMessages[keptMessages.length - 1];
-      const draft: EmailThread = {
-        ...selectedThread,
-        id: draftId,
-        subject: selectedThread.subject.startsWith("Re:")
-          ? selectedThread.subject
-          : `Re: ${selectedThread.subject}`,
-        snippet: canceledBody.replace(/\s+/g, " ").slice(0, 110),
-        timestamp: "Just now",
-        unread: false,
-        archived: false,
-        trashed: false,
-        scheduledFor: null,
-        isDraft: true,
-        draftBody: canceledBody,
-        messages: [],
-      };
-      mutateWithUndo("Schedule canceled · moved to Drafts", (prev) => [
-        draft,
-        ...prev.map((t) =>
-          t.id === selectedThread.id
-            ? {
-                ...t,
-                scheduledFor: null,
-                messages: keptMessages,
-                timestamp: lastKept?.timestamp ?? "Just now",
-                snippet: lastKept
-                  ? lastKept.body.replace(/\s+/g, " ").slice(0, 110)
-                  : t.snippet,
-              }
-            : t
-        ),
-      ]);
-      setActiveLabel(null);
-      setFolder("drafts");
-      setSelectedId(draftId);
-    }
-  }, [selectedThread, mutateWithUndo]);
+      void patchThreadRemote(selectedThread.id, { sequenceAction: action });
+    },
+    [selectedThread, updateOne, showToast, patchThreadRemote]
+  );
 
   const handleLinkOpportunity = useCallback(
-    (card: PipelineCard) => {
+    (opp: OpportunitySummaryOption) => {
       if (!effectiveSelectedId) return;
-      mutateWithUndo(`Linked to ${card.company} · ${card.role}`, (prev) =>
-        prev.map((t) =>
-          t.id === effectiveSelectedId
-            ? {
-                ...t,
-                opportunityId: card.id,
-                opportunityCode: card.code,
-                company: card.company,
-                role: card.role,
-                stage: card.stage,
-                trackKey: card.trackKey,
-                matchScore: card.matchScore,
-                compRange: formatCompRange(card.salaryMin, card.salaryMax),
-              }
-            : t
-        )
-      );
+      updateOne(effectiveSelectedId, (t) => ({
+        ...t,
+        opportunityId: opp.id,
+        opportunityCode: opp.code,
+        company: opp.company,
+        role: opp.role,
+        stage: opp.stage,
+        fitScore: opp.fitScore,
+        conversionScore: opp.conversionScore,
+        compRange: opp.compRange,
+      }));
+      showToast(`Linked to ${opp.company} · ${opp.role}`);
+      void patchThreadRemote(effectiveSelectedId, { opportunityId: opp.id });
     },
-    [effectiveSelectedId, mutateWithUndo]
+    [effectiveSelectedId, updateOne, showToast, patchThreadRemote]
   );
 
   const handleToggleStar = useCallback(
     (id?: string) => {
       const targetId = id ?? effectiveSelectedId;
-      if (!targetId) return;
-      updateOne(targetId, (t) => ({ ...t, starred: !t.starred }));
+      const target = threads.find((t) => t.id === targetId);
+      if (!target) return;
+      const nextStar = !target.starred;
+      updateOne(target.id, (t) => ({ ...t, starred: nextStar }));
+      void patchThreadRemote(target.id, { starred: nextStar });
     },
-    [effectiveSelectedId, updateOne]
+    [effectiveSelectedId, threads, updateOne, patchThreadRemote]
   );
 
   const handleToggleUnread = useCallback(() => {
-    if (!effectiveSelectedId) return;
-    updateOne(effectiveSelectedId, (t) => ({ ...t, unread: !t.unread }));
-  }, [effectiveSelectedId, updateOne]);
+    if (!selectedThread) return;
+    const nextUnread = !selectedThread.unread;
+    updateOne(selectedThread.id, (t) => ({ ...t, unread: nextUnread }));
+    void patchThreadRemote(selectedThread.id, { unread: nextUnread });
+  }, [selectedThread, updateOne, patchThreadRemote]);
 
   const handleToggleLabel = useCallback(
     (label: string) => {
-      if (!effectiveSelectedId) return;
-      updateOne(effectiveSelectedId, (t) => {
-        const current = t.labels ?? [];
-        const next = current.includes(label)
-          ? current.filter((l) => l !== label)
-          : [...current, label];
-        return { ...t, labels: next };
-      });
+      if (!selectedThread) return;
+      const current = selectedThread.labels;
+      const next = current.includes(label)
+        ? current.filter((l) => l !== label)
+        : [...current, label];
+      updateOne(selectedThread.id, (t) => ({ ...t, labels: next }));
+      void patchThreadRemote(selectedThread.id, { labels: next });
     },
-    [effectiveSelectedId, updateOne]
+    [selectedThread, updateOne, patchThreadRemote]
   );
 
   const handleCreateLabel = useCallback(
     (label: string, applyToSelected = true) => {
       setLabels((prev) => (prev.includes(label) ? prev : [...prev, label]));
-      if (applyToSelected && effectiveSelectedId) {
-        updateOne(effectiveSelectedId, (t) => ({
-          ...t,
-          labels: Array.from(new Set([...(t.labels ?? []), label])),
-        }));
+      void fetch("/api/inbox/labels", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: label }),
+      });
+      if (applyToSelected && selectedThread) {
+        const next = Array.from(new Set([...selectedThread.labels, label]));
+        updateOne(selectedThread.id, (t) => ({ ...t, labels: next }));
+        void patchThreadRemote(selectedThread.id, { labels: next });
       }
     },
-    [effectiveSelectedId, updateOne, setLabels]
+    [selectedThread, updateOne, patchThreadRemote]
   );
 
   const handleSendReply = useCallback(
-    (params: {
+    async (params: {
       body: string;
       mode: ReplyMode;
       to: string[];
       cc: string[];
       bcc: string[];
-      attachments: EmailAttachment[];
-      followUpReminder: string | null;
-      scheduledFor?: string | null;
-    }) => {
-      if (!selectedThread) return;
-      mutateWithUndo(
-        params.scheduledFor
-          ? `Scheduled for ${params.scheduledFor}`
-          : params.mode === "forward"
-            ? `Forwarded to ${params.to[0]}`
-            : `Sent to ${selectedThread.fromName}`,
-        (prev) =>
-          prev.map((t) =>
-            t.id === selectedThread.id
-              ? {
-                  ...t,
-                  unread: false,
-                  needsReply: false,
-                  scheduledFor: params.scheduledFor ?? t.scheduledFor,
-                  timestamp: params.scheduledFor ? "Scheduled" : "Just now",
-                  snippet: params.body.replace(/\s+/g, " ").slice(0, 110),
-                  detectedSignal: params.followUpReminder
-                    ? {
-                        summary: `Follow-up reminder set · ${params.followUpReminder}`,
-                        applied: true,
-                      }
-                    : t.detectedSignal,
-                  messages: [
-                    ...t.messages,
-                    {
-                      id: `m-${Date.now()}`,
-                      senderName: "You",
-                      senderEmail: CANDIDATE_PROFILE.email,
-                      to: params.to,
-                      cc: params.cc.length > 0 ? params.cc : undefined,
-                      bcc: params.bcc.length > 0 ? params.bcc : undefined,
-                      direction: "outbound",
-                      timestamp: params.scheduledFor
-                        ? `Scheduled · ${params.scheduledFor}`
-                        : "Just now",
-                      body: params.body,
-                      attachments:
-                        params.attachments.length > 0
-                          ? params.attachments
-                          : undefined,
-                    },
-                  ],
-                }
-              : t
-          )
-      );
+      attachments: QuickAttachmentOption[];
+      followUpRemindAt: string | null;
+      scheduledFor: string | null;
+    }): Promise<boolean> => {
+      if (!selectedThread) return false;
+      const res = await fetch("/api/inbox/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          threadId: selectedThread.id,
+          opportunityId: selectedThread.opportunityId,
+          mode: params.mode,
+          to: params.to,
+          cc: params.cc,
+          bcc: params.bcc,
+          subject: selectedThread.subject,
+          body: params.body,
+          attachments: params.attachments.map((a) => ({
+            bucket: a.storageBucket,
+            path: a.storagePath,
+            filename: a.name,
+            mimeType: a.mimeType,
+          })),
+          followUpRemindAt: params.followUpRemindAt,
+          scheduledFor: params.scheduledFor,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        sentToday?: number;
+      };
+      if (!res.ok) {
+        showToast(data.error || "Failed to send message.");
+        return false;
+      }
+      if (typeof data.sentToday === "number") {
+        setGmail((prev) => ({ ...prev, sentToday: data.sentToday! }));
+      }
+      showToast(params.scheduledFor ? "Reply scheduled" : "Reply sent");
+      await refreshThreadsFromServer();
       if (params.scheduledFor) {
         setActiveLabel(null);
         setFolder("scheduled");
-        setSelectedId(selectedThread.id);
       }
+      return true;
     },
-    [selectedThread, mutateWithUndo]
+    [selectedThread, refreshThreadsFromServer, showToast, setFolder]
   );
 
   const handleSaveReplyDraft = useCallback(
-    (body: string) => {
+    async (body: string) => {
       if (!selectedThread) return;
-      const draft: EmailThread = {
-        ...selectedThread,
-        id: `thr-draft-${Date.now()}`,
-        subject: selectedThread.subject.startsWith("Re:")
-          ? selectedThread.subject
-          : `Re: ${selectedThread.subject}`,
-        snippet: body.replace(/\s+/g, " ").slice(0, 110),
-        timestamp: "Just now",
-        unread: false,
-        archived: false,
-        trashed: false,
-        isDraft: true,
-        draftBody: body,
-        messages: [],
-      };
-      mutateWithUndo("Saved reply to Drafts", (prev) => [draft, ...prev]);
+      const res = await fetch("/api/inbox/drafts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          opportunityId: selectedThread.opportunityId,
+          to: [selectedThread.fromEmail].filter(Boolean),
+          subject: selectedThread.subject.startsWith("Re:")
+            ? selectedThread.subject
+            : `Re: ${selectedThread.subject}`,
+          body,
+        }),
+      });
+      if (res.ok) {
+        showToast("Saved reply to Drafts");
+        await refreshThreadsFromServer();
+      }
     },
-    [selectedThread, mutateWithUndo]
+    [selectedThread, refreshThreadsFromServer, showToast]
   );
 
   const handleComposeSend = useCallback(
-    (newThread: EmailThread, scheduledFor?: string | null) => {
-      mutateWithUndo(
-        scheduledFor
-          ? `Scheduled for ${scheduledFor}`
-          : `Sent to ${newThread.fromEmail}`,
-        (prev) => {
-          const withoutOldDraft = prev.filter((t) => t.id !== newThread.id);
-          return [newThread, ...withoutOldDraft];
-        }
-      );
+    async (payload: ComposeSendPayload): Promise<boolean> => {
+      const res = await fetch("/api/inbox/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          draftThreadId: payload.draftThreadId,
+          opportunityId: payload.opportunityId,
+          mode: "new",
+          to: payload.to,
+          cc: payload.cc,
+          bcc: payload.bcc,
+          subject: payload.subject,
+          body: payload.body,
+          attachments: payload.attachments.map((a) => ({
+            bucket: a.storageBucket,
+            path: a.storagePath,
+            filename: a.name,
+            mimeType: a.mimeType,
+          })),
+          scheduledFor: payload.scheduledFor,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        threadId?: string;
+        sentToday?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        showToast(data.error || "Could not send email.");
+        return false;
+      }
+      if (typeof data.sentToday === "number") {
+        setGmail((prev) => ({ ...prev, sentToday: data.sentToday! }));
+      }
+      showToast(payload.scheduledFor ? "Email scheduled" : "Email sent via Gmail");
+      await refreshThreadsFromServer();
       setActiveLabel(null);
-      setFolder(scheduledFor ? "scheduled" : "sent");
-      setSelectedId(newThread.id);
+      setFolder(payload.scheduledFor ? "scheduled" : "sent");
+      if (data.threadId) setSelectedId(data.threadId);
       setMobileShowReader(true);
+      return true;
     },
-    [mutateWithUndo]
+    [refreshThreadsFromServer, showToast, setFolder, setSelectedId]
   );
 
   const handleSaveDraft = useCallback(
-    (draft: EmailThread) => {
-      mutateWithUndo("Saved to Drafts", (prev) => {
-        const exists = prev.some((t) => t.id === draft.id);
-        return exists
-          ? prev.map((t) => (t.id === draft.id ? draft : t))
-          : [draft, ...prev];
+    async (
+      payload: Omit<ComposeSendPayload, "scheduledFor" | "attachments">
+    ): Promise<boolean> => {
+      const res = await fetch("/api/inbox/drafts", {
+        method: payload.draftThreadId ? "PATCH" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: payload.draftThreadId ?? undefined,
+          opportunityId: payload.opportunityId,
+          to: payload.to,
+          cc: payload.cc,
+          bcc: payload.bcc,
+          subject: payload.subject,
+          body: payload.body,
+        }),
       });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(data.error || "Could not save draft.");
+        return false;
+      }
+      showToast("Saved to Drafts");
+      await refreshThreadsFromServer();
+      return true;
     },
-    [mutateWithUndo]
+    [refreshThreadsFromServer, showToast]
   );
 
-  // Bulk handlers
+  // Bulk helpers
   function toggleCheck(id: string) {
     setCheckedIds((prev) => {
       const next = new Set(prev);
@@ -753,32 +856,78 @@ function InboxWorkspaceView({
     }
   }
 
-  function runBulk(
-    label: string,
-    fn: (t: EmailThread) => EmailThread | null
+  async function runBulkRemote(
+    action:
+      | "read"
+      | "unread"
+      | "archive"
+      | "snooze"
+      | "label"
+      | "trash"
+      | "restore"
+      | "delete_forever"
+      | "empty_trash",
+    toastLabel: string,
+    extra: { snoozedUntil?: string; label?: string } = {}
   ) {
-    const ids = new Set(checkedIds);
-    if (ids.size === 0) return;
-    mutateWithUndo(`${label} (${ids.size})`, (prev) =>
-      prev.flatMap((t) => {
-        if (!ids.has(t.id)) return [t];
-        const res = fn(t);
-        return res ? [res] : [];
-      })
-    );
+    const ids = Array.from(checkedIds);
+    if (action !== "empty_trash" && ids.length === 0) return;
+
     setCheckedIds(new Set());
+    showToast(
+      action === "empty_trash" ? toastLabel : `${toastLabel} (${ids.length})`
+    );
+
+    const res = await fetch("/api/inbox/threads/bulk", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action,
+        threadIds: ids,
+        ...extra,
+      }),
+    });
+    if (!res.ok) {
+      showToast("Bulk update failed.");
+    }
+    await refreshThreadsFromServer();
   }
 
-  const handleSync = useCallback(() => {
+  const handleSync = useCallback(async () => {
     if (syncing) return;
     setSyncing(true);
-    window.setTimeout(() => {
+    try {
+      const res = await fetch("/api/inbox/sync", { method: "POST" });
+      const data = (await res.json().catch(() => ({}))) as {
+        syncedCount?: number;
+        autoStoppedSequences?: number;
+        lastSyncedAt?: string | null;
+        status?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        showToast(data.error || "Gmail sync unavailable.");
+        return;
+      }
+      if (data.lastSyncedAt) {
+        setGmail((prev) => ({ ...prev, lastSyncedAt: data.lastSyncedAt! }));
+      }
+      if (data.autoStoppedSequences && data.autoStoppedSequences > 0) {
+        showToast(
+          `Synced ${data.syncedCount ?? 0} messages · Auto-stopped ${data.autoStoppedSequences} sequence(s) on reply`
+        );
+      } else {
+        showToast(`Synced Gmail (${data.syncedCount ?? 0} messages)`);
+      }
+      await Promise.all([refreshThreadsFromServer(), refreshOutboundQueue()]);
+    } catch {
+      showToast("Could not reach /api/inbox/sync.");
+    } finally {
       setSyncing(false);
-      setLastSyncedLabel("just now");
-    }, 550);
-  }, [syncing]);
+    }
+  }, [syncing, refreshThreadsFromServer, refreshOutboundQueue, showToast]);
 
-  // Complete keyboard shortcut handling
+  // Keyboard shortcuts
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
@@ -806,13 +955,6 @@ function InboxWorkspaceView({
         searchInputRef.current?.focus();
         return;
       }
-      if ((e.key === "z" || e.key === "Z") && !e.metaKey && !e.ctrlKey) {
-        if (undoEntry) {
-          e.preventDefault();
-          handleUndo();
-        }
-        return;
-      }
       if ((e.key === "c" || e.key === "C") && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         setEditingDraft(null);
@@ -820,10 +962,16 @@ function InboxWorkspaceView({
         setComposeOpen(true);
         return;
       }
+
+      if (folder === "outbound" && !activeLabel) return;
+
       if ((e.key === "h" || e.key === "H") && !e.metaKey && !e.ctrlKey) {
         if (selectedThread) {
           e.preventDefault();
-          handleSnooze("Tomorrow, 9:00 AM");
+          handleSnooze(
+            computeSnoozePresetIso("tomorrow-9am", initialData.timezone),
+            "Tomorrow, 9:00 AM"
+          );
         }
         return;
       }
@@ -893,7 +1041,6 @@ function InboxWorkspaceView({
         }
         return;
       }
-
       if (
         e.key === "j" ||
         e.key === "J" ||
@@ -924,8 +1071,8 @@ function InboxWorkspaceView({
     composeOpen,
     shortcutsOpen,
     labelsMenuOpen,
-    undoEntry,
-    handleUndo,
+    folder,
+    activeLabel,
     effectiveSelectedId,
     handleSelectThread,
     handleToggleArchive,
@@ -935,6 +1082,9 @@ function InboxWorkspaceView({
     handleToggleUnread,
     selectedThread,
     visibleThreads,
+    initialData.timezone,
+    setComposeOpen,
+    setComposePreset,
   ]);
 
   const FOLDERS: {
@@ -943,6 +1093,12 @@ function InboxWorkspaceView({
     Icon: typeof InboxIcon;
     count?: number;
   }[] = [
+    {
+      id: "outbound",
+      label: "Outbound Queue",
+      Icon: RocketIcon,
+      count: counts.outbound,
+    },
     { id: "inbox", label: "Inbox", Icon: InboxIcon, count: counts.inboxUnread },
     { id: "starred", label: "Starred", Icon: StarIcon, count: counts.starred },
     { id: "snoozed", label: "Snoozed", Icon: ClockIcon, count: counts.snoozed },
@@ -963,365 +1119,421 @@ function InboxWorkspaceView({
     { id: "trash", label: "Trash", Icon: Trash2Icon, count: counts.trash },
   ];
 
+  const isOutboundMode = !activeLabel && folder === "outbound";
+
   return (
-    <div className="relative flex h-full min-h-0 flex-1 overflow-hidden bg-background">
-      {/* Pane 1: Whisper-Quiet Slim Folder & Label Rail */}
-      <aside
-        aria-label="Mail folders"
-        className="hidden w-44 shrink-0 flex-col border-r border-border/60 py-3 lg:flex"
-      >
-        <div className="px-3 pb-3">
-          <button
-            type="button"
-            onClick={() => {
-              setEditingDraft(null);
-              setComposePreset(null);
-              setComposeOpen(true);
-            }}
-            className="flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-sm bg-primary font-mono text-[11px] font-medium uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90"
-          >
-            <PlusIcon className="size-3.5" />
-            Compose
-          </button>
-        </div>
+    <div className="relative flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">
+      {/* Gmail Connection / Scope / Setup Banner */}
+      <GmailStatusBanner
+        gmail={gmail}
+        authenticated={initialData.authenticated}
+        setupReason={initialData.setupReason}
+      />
 
-        <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2 quiet-scrollbar">
-          {FOLDERS.map(({ id, label, Icon, count }) => {
-            const active = !activeLabel && folder === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => {
-                  setActiveLabel(null);
-                  setFolder(id);
-                  setCheckedIds(new Set());
-                  setMobileShowReader(false);
-                }}
-                className={cn(
-                  "flex h-8 w-full cursor-pointer items-center justify-between rounded-sm px-2 text-xs transition-colors",
-                  active
-                    ? "bg-muted/70 font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-muted/40 hover:text-foreground"
-                )}
-              >
-                <span className="inline-flex items-center gap-2">
-                  <Icon
-                    className={cn(
-                      "size-3.5",
-                      active ? "text-primary" : "opacity-70"
-                    )}
-                  />
-                  <span>{label}</span>
-                </span>
-                {count && count > 0 ? (
-                  <span
-                    className={cn(
-                      "font-mono text-[10px] tabular-nums",
-                      id === "inbox" ? "font-medium text-primary" : "text-muted-foreground"
-                    )}
-                  >
-                    {count}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-
-          {/* Labels */}
-          <div className="mt-5 px-2">
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground/70">
-                Labels
-              </span>
-              <button
-                type="button"
-                aria-label="Create label"
-                onClick={() => setAddingLabel((v) => !v)}
-                className="cursor-pointer text-muted-foreground/70 hover:text-foreground"
-              >
-                <PlusIcon className="size-3" />
-              </button>
-            </div>
-
-            {addingLabel ? (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const clean = newLabelInput.trim();
-                  if (clean) {
-                    handleCreateLabel(clean, false);
-                    setNewLabelInput("");
-                    setAddingLabel(false);
-                  }
-                }}
-                className="mb-1.5 flex items-center gap-1"
-              >
-                <input
-                  autoFocus
-                  type="text"
-                  value={newLabelInput}
-                  onChange={(e) => setNewLabelInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") setAddingLabel(false);
-                  }}
-                  placeholder="Label name…"
-                  className="h-6 w-full border-b border-border bg-transparent text-xs text-foreground placeholder:text-muted-foreground/55 focus:border-primary focus:outline-none"
-                />
-              </form>
-            ) : null}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Pane 1: Slim Folder & Label Rail */}
+        <aside
+          aria-label="Mail folders"
+          className="hidden w-48 shrink-0 flex-col border-r border-border/60 py-3 lg:flex"
+        >
+          <div className="px-3 pb-3">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingDraft(null);
+                setComposePreset(null);
+                setComposeOpen(true);
+              }}
+              className="flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-sm bg-primary font-mono text-[11px] font-medium uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90"
+            >
+              <PlusIcon className="size-3.5" />
+              Compose
+            </button>
           </div>
 
-          {labels.map((lbl) => {
-            const active = activeLabel === lbl;
-            return (
-              <button
-                key={lbl}
-                type="button"
-                onClick={() => {
-                  setActiveLabel(active ? null : lbl);
-                  setCheckedIds(new Set());
-                  setMobileShowReader(false);
-                }}
-                className={cn(
-                  "flex h-7 w-full cursor-pointer items-center gap-2 rounded-sm px-2 text-xs transition-colors",
-                  active
-                    ? "bg-muted/70 font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-muted/40 hover:text-foreground"
-                )}
-              >
-                <span
+          <nav className="quiet-scrollbar flex flex-1 flex-col gap-0.5 overflow-y-auto px-2">
+            {FOLDERS.map(({ id, label, Icon, count }) => {
+              const active = !activeLabel && folder === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    setActiveLabel(null);
+                    setFolder(id);
+                    setCheckedIds(new Set());
+                    setMobileShowReader(false);
+                  }}
                   className={cn(
-                    "size-1.5 rounded-full",
-                    active ? "bg-primary" : "bg-muted-foreground/45"
+                    "flex h-8 w-full cursor-pointer items-center justify-between rounded-sm px-2 text-xs transition-colors",
+                    active
+                      ? "bg-muted/70 font-medium text-foreground"
+                      : "text-muted-foreground hover:bg-muted/40 hover:text-foreground"
                   )}
-                />
-                <span className="truncate">{lbl}</span>
+                >
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <Icon
+                      className={cn(
+                        "size-3.5 shrink-0",
+                        active ? "text-primary" : "opacity-70"
+                      )}
+                    />
+                    <span className="truncate">{label}</span>
+                  </span>
+                  {count && count > 0 ? (
+                    <span
+                      className={cn(
+                        "font-mono text-[10px] tabular-nums",
+                        id === "inbox" || id === "outbound"
+                          ? "font-medium text-primary"
+                          : "text-muted-foreground"
+                      )}
+                    >
+                      {count}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+
+            {/* Labels */}
+            <div className="mt-5 px-2">
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground/70">
+                  Labels
+                </span>
+                <button
+                  type="button"
+                  aria-label="Create label"
+                  onClick={() => setAddingLabel((v) => !v)}
+                  className="cursor-pointer text-muted-foreground/70 hover:text-foreground"
+                >
+                  <PlusIcon className="size-3" />
+                </button>
+              </div>
+
+              {addingLabel ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const clean = newLabelInput.trim();
+                    if (clean) {
+                      handleCreateLabel(clean, false);
+                      setNewLabelInput("");
+                      setAddingLabel(false);
+                    }
+                  }}
+                  className="mb-1.5 flex items-center gap-1"
+                >
+                  <input
+                    autoFocus
+                    type="text"
+                    value={newLabelInput}
+                    onChange={(e) => setNewLabelInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") setAddingLabel(false);
+                    }}
+                    placeholder="Label name…"
+                    className="h-6 w-full border-b border-border bg-transparent text-xs text-foreground placeholder:text-muted-foreground/55 focus:border-primary focus:outline-none"
+                  />
+                </form>
+              ) : null}
+            </div>
+
+            {labels.map((lbl) => {
+              const active = activeLabel === lbl;
+              return (
+                <button
+                  key={lbl}
+                  type="button"
+                  onClick={() => {
+                    setActiveLabel(active ? null : lbl);
+                    setCheckedIds(new Set());
+                    setMobileShowReader(false);
+                  }}
+                  className={cn(
+                    "flex h-7 w-full cursor-pointer items-center gap-2 rounded-sm px-2 text-xs transition-colors",
+                    active
+                      ? "bg-muted/70 font-medium text-foreground"
+                      : "text-muted-foreground hover:bg-muted/40 hover:text-foreground"
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      active ? "bg-primary" : "bg-muted-foreground/45"
+                    )}
+                  />
+                  <span className="truncate">{lbl}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="space-y-1 border-t border-border/50 px-3 pt-2.5 text-[10px] text-muted-foreground/75">
+            <div className="flex items-center justify-between">
+              <Link
+                href="/settings?tab=gmail"
+                className="truncate font-mono transition-colors hover:text-foreground"
+              >
+                Gmail · {lastSyncedLabel}
+              </Link>
+              <button
+                type="button"
+                title="Keyboard shortcuts (?)"
+                aria-label="Keyboard shortcuts"
+                onClick={() => setShortcutsOpen(true)}
+                className="cursor-pointer hover:text-foreground"
+              >
+                <KeyboardIcon className="size-3.5" />
               </button>
-            );
-          })}
-        </nav>
+            </div>
+            <div className="font-mono text-[9.5px] tabular-nums text-muted-foreground/70">
+              Quota: {gmail.sentToday}/{gmail.dailySendLimit} today
+            </div>
+          </div>
+        </aside>
 
-        <div className="flex items-center justify-between border-t border-border/50 px-3 pt-2.5 text-[10px] text-muted-foreground/75">
-          <Link
-            href={bagchaseHref.settings("gmail")}
-            className="font-mono transition-colors hover:text-foreground"
-          >
-            Gmail · {lastSyncedLabel}
-          </Link>
-          <button
-            type="button"
-            title="Keyboard shortcuts (?)"
-            aria-label="Keyboard shortcuts"
-            onClick={() => setShortcutsOpen(true)}
-            className="cursor-pointer hover:text-foreground"
-          >
-            <KeyboardIcon className="size-3.5" />
-          </button>
-        </div>
-      </aside>
-
-      {/* Pane 2: Minimalist Thread List */}
-      <section
-        aria-label="Threads"
-        className={cn(
-          "flex min-h-0 w-full shrink-0 flex-col border-r border-border/60 md:w-[340px] lg:w-[360px]",
-          mobileShowReader && "hidden md:flex"
-        )}
-      >
-        {/* Compact mobile/tablet folder strip when left rail is hidden */}
-        <div className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2 lg:hidden">
-          <div className="flex items-center gap-3 overflow-x-auto no-scrollbar">
-            {(
-              [
-                "inbox",
-                "starred",
-                "snoozed",
-                "scheduled",
-                "sent",
-                "drafts",
-                "archive",
-                "trash",
-              ] as const
-            ).map(
-              (f) => (
+        {/* Mobile/Tablet Folder Strip + Main Content */}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2 lg:hidden">
+            <div className="no-scrollbar flex items-center gap-3 overflow-x-auto">
+              {VALID_FOLDERS.map((f) => (
                 <button
                   key={f}
                   type="button"
                   onClick={() => {
                     setActiveLabel(null);
                     setFolder(f);
+                    setMobileShowReader(false);
                   }}
                   className={cn(
-                    "cursor-pointer font-mono text-[10px] uppercase tracking-wider",
+                    "shrink-0 cursor-pointer font-mono text-[10px] uppercase tracking-wider",
                     !activeLabel && folder === f
                       ? "font-medium text-primary"
                       : "text-muted-foreground"
                   )}
                 >
-                  {f}
+                  {f === "outbound"
+                    ? `Outbound (${counts.outbound})`
+                    : f}
                 </button>
-              )
-            )}
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingDraft(null);
+                setComposePreset(null);
+                setComposeOpen(true);
+              }}
+              className="shrink-0 cursor-pointer font-mono text-[10px] font-medium uppercase tracking-wider text-primary"
+            >
+              + New
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setEditingDraft(null);
-              setComposePreset(null);
-              setComposeOpen(true);
-            }}
-            className="shrink-0 cursor-pointer font-mono text-[10px] font-medium uppercase tracking-wider text-primary"
-          >
-            + New
-          </button>
+
+          {isOutboundMode ? (
+            <OutboundReviewQueue
+              items={outboundQueue}
+              gmail={gmail}
+              timezone={initialData.timezone}
+              quickAttachments={quickAttachments}
+              initialOpportunityId={opportunityParam}
+              initialContactId={contactParam}
+              onItemSent={(id, sentToday) => {
+                setOutboundQueue((prev) => prev.filter((it) => it.id !== id));
+                if (typeof sentToday === "number") {
+                  setGmail((prev) => ({ ...prev, sentToday }));
+                }
+                showToast("Outbound sent & sequence started");
+                void refreshThreadsFromServer();
+              }}
+              onItemSkipped={(id) => {
+                setOutboundQueue((prev) => prev.filter((it) => it.id !== id));
+                showToast("Skipped outbound draft");
+              }}
+              onItemUpdated={(updated) => {
+                setOutboundQueue((prev) =>
+                  prev.map((it) => (it.id === updated.id ? updated : it))
+                );
+              }}
+              onRefreshQueue={refreshOutboundQueue}
+            />
+          ) : (
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              {/* Pane 2: Minimalist Thread List */}
+              <section
+                aria-label="Threads"
+                className={cn(
+                  "flex min-h-0 w-full shrink-0 flex-col border-r border-border/60 md:w-[340px] lg:w-[360px]",
+                  mobileShowReader && "hidden md:flex"
+                )}
+              >
+                <ThreadList
+                  threads={visibleThreads}
+                  selectedId={effectiveSelectedId}
+                  checkedIds={checkedIds}
+                  query={query}
+                  quickFilter={quickFilter}
+                  allLabels={labels}
+                  timezone={initialData.timezone}
+                  isTrashFolder={!activeLabel && folder === "trash"}
+                  syncing={syncing}
+                  lastSyncedLabel={lastSyncedLabel}
+                  searchInputRef={searchInputRef}
+                  onQueryChange={setQuery}
+                  onQuickFilterChange={setQuickFilter}
+                  onSync={() => void handleSync()}
+                  onSelect={handleSelectThread}
+                  onToggleCheck={toggleCheck}
+                  onToggleCheckAll={toggleCheckAll}
+                  onClearChecked={() => setCheckedIds(new Set())}
+                  onQuickStar={(id) => handleToggleStar(id)}
+                  onQuickArchive={(id) => handleToggleArchive(id)}
+                  onQuickTrash={(id) => handleTrash(id)}
+                  onBulkRead={(unread) =>
+                    void runBulkRemote(
+                      unread ? "unread" : "read",
+                      unread ? "Marked unread" : "Marked read"
+                    )
+                  }
+                  onBulkArchive={() =>
+                    void runBulkRemote("archive", "Archived")
+                  }
+                  onBulkSnooze={(untilIso, lbl) =>
+                    void runBulkRemote("snooze", `Snoozed until ${lbl}`, {
+                      snoozedUntil: untilIso,
+                    })
+                  }
+                  onBulkLabel={(lbl) =>
+                    void runBulkRemote("label", `Labeled #${lbl}`, {
+                      label: lbl,
+                    })
+                  }
+                  onBulkTrash={() =>
+                    void runBulkRemote(
+                      folder === "trash" ? "delete_forever" : "trash",
+                      folder === "trash"
+                        ? "Deleted permanently"
+                        : "Moved to trash"
+                    )
+                  }
+                  onBulkRestore={() =>
+                    void runBulkRemote("restore", "Restored to inbox")
+                  }
+                  onEmptyTrash={() =>
+                    void runBulkRemote("empty_trash", "Emptied trash")
+                  }
+                />
+              </section>
+
+              {/* Pane 3: Distraction-Free Thread Reader & Composer */}
+              <section
+                aria-label="Message reader"
+                className={cn(
+                  "flex min-h-0 min-w-0 flex-1 flex-col",
+                  !mobileShowReader && "hidden md:flex"
+                )}
+              >
+                <ThreadReader
+                  thread={selectedThread}
+                  allLabels={labels}
+                  opportunities={opportunities}
+                  quickAttachments={quickAttachments}
+                  timezone={initialData.timezone}
+                  replyMode={replyMode}
+                  onReplyModeChange={setReplyMode}
+                  replyInputRef={replyInputRef}
+                  labelsMenuOpen={labelsMenuOpen}
+                  onLabelsMenuOpenChange={setLabelsMenuOpen}
+                  onBack={() => setMobileShowReader(false)}
+                  onToggleStar={() => handleToggleStar()}
+                  onToggleUnread={handleToggleUnread}
+                  onToggleArchive={() => handleToggleArchive()}
+                  onSnooze={handleSnooze}
+                  onUnsnooze={handleUnsnooze}
+                  onCancelSchedule={handleCancelSchedule}
+                  onSequenceAction={handleSequenceAction}
+                  onToggleLabel={handleToggleLabel}
+                  onCreateLabel={(lbl) => handleCreateLabel(lbl, true)}
+                  onTrash={() => handleTrash()}
+                  onRestore={() => {
+                    if (!effectiveSelectedId) return;
+                    updateOne(effectiveSelectedId, (t) => ({
+                      ...t,
+                      trashed: false,
+                    }));
+                    showToast("Restored to inbox");
+                    void patchThreadRemote(effectiveSelectedId, {
+                      trashed: false,
+                    });
+                  }}
+                  onDeleteForever={() => handleTrash()}
+                  onToggleNeedsReply={() => {
+                    if (!selectedThread) return;
+                    const next = !selectedThread.needsReply;
+                    updateOne(selectedThread.id, (t) => ({
+                      ...t,
+                      needsReply: next,
+                    }));
+                    void patchThreadRemote(selectedThread.id, {
+                      needsReply: next,
+                    });
+                  }}
+                  onStageChange={(nextStage: KanbanStage) => {
+                    if (!selectedThread) return;
+                    updateOne(selectedThread.id, (t) => ({
+                      ...t,
+                      stage: nextStage,
+                      detectedSignal: t.detectedSignal
+                        ? { ...t.detectedSignal, applied: true }
+                        : null,
+                    }));
+                    showToast(`Moved to ${nextStage}`);
+                    void patchThreadRemote(selectedThread.id, {
+                      stage: nextStage,
+                    });
+                  }}
+                  onLinkOpportunity={handleLinkOpportunity}
+                  onApplyDetectedStage={() => {
+                    if (!selectedThread?.detectedSignal?.suggestedStage) return;
+                    const stage = selectedThread.detectedSignal.suggestedStage;
+                    updateOne(selectedThread.id, (t) => ({
+                      ...t,
+                      stage,
+                      detectedSignal: t.detectedSignal
+                        ? { ...t.detectedSignal, applied: true }
+                        : null,
+                    }));
+                    showToast(`Moved to ${stage}`);
+                    void patchThreadRemote(selectedThread.id, {
+                      applyDetectedSignal: true,
+                    });
+                  }}
+                  onSendReply={handleSendReply}
+                  onSaveReplyDraft={handleSaveReplyDraft}
+                  onOpenDraftEditor={(draft) => {
+                    setEditingDraft(draft);
+                    setComposePreset(null);
+                    setComposeOpen(true);
+                  }}
+                  onOpenShortcuts={() => setShortcutsOpen(true)}
+                />
+              </section>
+            </div>
+          )}
         </div>
-
-        <ThreadList
-          threads={visibleThreads}
-          selectedId={effectiveSelectedId}
-          checkedIds={checkedIds}
-          query={query}
-          quickFilter={quickFilter}
-          allLabels={labels}
-          isTrashFolder={!activeLabel && folder === "trash"}
-          syncing={syncing}
-          lastSyncedLabel={lastSyncedLabel}
-          searchInputRef={searchInputRef}
-          onQueryChange={setQuery}
-          onQuickFilterChange={setQuickFilter}
-          onSync={handleSync}
-          onSelect={handleSelectThread}
-          onToggleCheck={toggleCheck}
-          onToggleCheckAll={toggleCheckAll}
-          onClearChecked={() => setCheckedIds(new Set())}
-          onQuickStar={(id) => handleToggleStar(id)}
-          onQuickArchive={(id) => handleToggleArchive(id)}
-          onQuickTrash={(id) => handleTrash(id)}
-          onBulkRead={(unread) =>
-            runBulk(unread ? "Marked unread" : "Marked read", (t) => ({
-              ...t,
-              unread,
-            }))
-          }
-          onBulkArchive={() =>
-            runBulk("Archived", (t) => ({
-              ...t,
-              archived: true,
-              snoozedUntil: null,
-              unread: false,
-            }))
-          }
-          onBulkSnooze={(until) =>
-            runBulk(`Snoozed until ${until}`, (t) => ({
-              ...t,
-              snoozedUntil: until,
-              archived: false,
-            }))
-          }
-          onBulkLabel={(lbl) =>
-            runBulk(`Labeled #${lbl}`, (t) => ({
-              ...t,
-              labels: Array.from(new Set([...(t.labels ?? []), lbl])),
-            }))
-          }
-          onBulkTrash={() =>
-            runBulk(
-              folder === "trash" ? "Deleted permanently" : "Moved to trash",
-              (t) => (t.trashed ? null : { ...t, trashed: true, unread: false })
-            )
-          }
-          onBulkRestore={() =>
-            runBulk("Restored to inbox", (t) => ({ ...t, trashed: false }))
-          }
-          onEmptyTrash={() =>
-            mutateWithUndo("Emptied trash", (prev) =>
-              prev.filter((t) => !t.trashed)
-            )
-          }
-        />
-      </section>
-
-      {/* Pane 3: Distraction-Free Thread Reader & Composer */}
-      <section
-        aria-label="Message reader"
-        className={cn(
-          "flex min-h-0 min-w-0 flex-1 flex-col",
-          !mobileShowReader && "hidden md:flex"
-        )}
-      >
-        <ThreadReader
-          thread={selectedThread}
-          allLabels={labels}
-          replyMode={replyMode}
-          onReplyModeChange={setReplyMode}
-          replyInputRef={replyInputRef}
-          labelsMenuOpen={labelsMenuOpen}
-          onLabelsMenuOpenChange={setLabelsMenuOpen}
-          onBack={() => setMobileShowReader(false)}
-          onToggleStar={() => handleToggleStar()}
-          onToggleUnread={handleToggleUnread}
-          onToggleArchive={() => handleToggleArchive()}
-          onSnooze={handleSnooze}
-          onUnsnooze={handleUnsnooze}
-          onCancelSchedule={handleCancelSchedule}
-          onToggleLabel={handleToggleLabel}
-          onCreateLabel={(lbl) => handleCreateLabel(lbl, true)}
-          onTrash={() => handleTrash()}
-          onRestore={() => {
-            if (!effectiveSelectedId) return;
-            mutateWithUndo("Restored to inbox", (prev) =>
-              prev.map((t) =>
-                t.id === effectiveSelectedId ? { ...t, trashed: false } : t
-              )
-            );
-          }}
-          onDeleteForever={() => handleTrash()}
-          onToggleNeedsReply={() => {
-            if (!effectiveSelectedId) return;
-            updateOne(effectiveSelectedId, (t) => ({
-              ...t,
-              needsReply: !t.needsReply,
-            }));
-          }}
-          onStageChange={(nextStage: KanbanStage) => {
-            if (!effectiveSelectedId) return;
-            updateOne(effectiveSelectedId, (t) => ({
-              ...t,
-              stage: nextStage,
-              detectedSignal: t.detectedSignal
-                ? { ...t.detectedSignal, applied: true }
-                : null,
-            }));
-          }}
-          onLinkOpportunity={handleLinkOpportunity}
-          onApplyDetectedStage={() => {
-            if (!selectedThread?.detectedSignal?.suggestedStage) return;
-            const stage = selectedThread.detectedSignal.suggestedStage;
-            updateOne(selectedThread.id, (t) => ({
-              ...t,
-              stage,
-              detectedSignal: t.detectedSignal
-                ? { ...t.detectedSignal, applied: true }
-                : null,
-            }));
-          }}
-          onSendReply={handleSendReply}
-          onSaveReplyDraft={handleSaveReplyDraft}
-          onOpenDraftEditor={(draft) => {
-            setEditingDraft(draft);
-            setComposePreset(null);
-            setComposeOpen(true);
-          }}
-          onOpenShortcuts={() => setShortcutsOpen(true)}
-        />
-      </section>
+      </div>
 
       {/* Compose / Edit Draft Modal */}
       <ComposeDialog
         open={composeOpen}
         initialDraft={editingDraft}
         initialPreset={composePreset}
+        opportunities={opportunities}
+        quickAttachments={quickAttachments}
+        timezone={initialData.timezone}
         onClose={() => {
           setComposeOpen(false);
           setEditingDraft(null);
@@ -1331,24 +1543,17 @@ function InboxWorkspaceView({
         onSaveDraft={handleSaveDraft}
       />
 
-      {/* Quiet Undo Toast */}
-      {undoEntry ? (
+      {/* Quiet Status Toast */}
+      {toastMsg ? (
         <div
           role="status"
           className="fixed bottom-4 left-4 z-40 flex items-center gap-3 rounded-sm border border-border bg-popover px-3.5 py-2 text-xs shadow-lg"
         >
-          <span className="text-foreground">{undoEntry.message}</span>
-          <button
-            type="button"
-            onClick={handleUndo}
-            className="cursor-pointer font-mono text-[11px] font-medium uppercase tracking-wider text-primary hover:underline"
-          >
-            Undo (Z)
-          </button>
+          <span className="text-foreground">{toastMsg}</span>
           <button
             type="button"
             aria-label="Dismiss notification"
-            onClick={() => setUndoEntry(null)}
+            onClick={() => setToastMsg(null)}
             className="cursor-pointer text-muted-foreground hover:text-foreground"
           >
             <XIcon className="size-3" />

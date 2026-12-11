@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   ChevronDownIcon,
   ClockIcon,
+  Loader2Icon,
   PaperclipIcon,
   SendIcon,
   XIcon,
@@ -20,13 +21,15 @@ import {
   SelectItem,
   SelectTrigger,
 } from "@/components/ui/select";
-import { INITIAL_PIPELINE_CARDS } from "@/lib/pipeline/data";
-import { CANDIDATE_PROFILE } from "@/lib/bagchase/canonical";
 import {
-  QUICK_ATTACHMENTS,
-  type EmailAttachment,
-  type EmailThread,
-} from "@/lib/inbox/data";
+  computeSchedulePresetIso,
+  SCHEDULE_PRESET_OPTIONS,
+} from "@/lib/gmail/time";
+import type {
+  InboxThreadView,
+  OpportunitySummaryOption,
+  QuickAttachmentOption,
+} from "@/lib/gmail/types";
 
 export interface ComposePreset {
   to?: string;
@@ -34,16 +37,16 @@ export interface ComposePreset {
   subject?: string;
 }
 
-const SCHEDULE_OPTIONS = [
-  "In 2 hours",
-  "Tomorrow, 8:00 AM",
-  "Monday, 9:00 AM",
-];
-
-let composeIdCounter = 1;
-function nextComposeId(prefix: string): string {
-  composeIdCounter += 1;
-  return `${prefix}-${composeIdCounter}`;
+export interface ComposeSendPayload {
+  draftThreadId: string | null;
+  opportunityId: string | null;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  body: string;
+  attachments: QuickAttachmentOption[];
+  scheduledFor: string | null;
 }
 
 function parseEmailList(raw: string): string[] {
@@ -56,28 +59,31 @@ function parseEmailList(raw: string): string[] {
 function ComposeForm({
   initialDraft,
   initialPreset,
+  opportunities,
+  quickAttachments,
+  timezone,
   onClose,
   onSend,
   onSaveDraft,
 }: {
-  initialDraft: EmailThread | null;
+  initialDraft: InboxThreadView | null;
   initialPreset?: ComposePreset | null;
+  opportunities: OpportunitySummaryOption[];
+  quickAttachments: QuickAttachmentOption[];
+  timezone: string;
   onClose: () => void;
-  onSend: (thread: EmailThread, scheduledFor?: string | null) => void;
-  onSaveDraft: (draft: EmailThread) => void;
+  onSend: (payload: ComposeSendPayload) => Promise<boolean>;
+  onSaveDraft: (payload: Omit<ComposeSendPayload, "scheduledFor" | "attachments">) => Promise<boolean>;
 }) {
   const matchedPresetOpp = initialPreset?.roleId
-    ? INITIAL_PIPELINE_CARDS.find((c) => c.id === initialPreset.roleId)
+    ? opportunities.find((o) => o.id === initialPreset.roleId)
     : undefined;
 
-  const [opportunityId, setOpportunityId] = useState(
-    initialDraft?.opportunityId ??
-      matchedPresetOpp?.id ??
-      INITIAL_PIPELINE_CARDS[0]?.id ??
-      "opp-stripe"
+  const [opportunityId, setOpportunityId] = useState<string>(
+    initialDraft?.opportunityId ?? matchedPresetOpp?.id ?? "none"
   );
   const [toEmail, setToEmail] = useState(
-    initialDraft?.fromEmail ?? initialPreset?.to ?? ""
+    initialDraft?.fromEmail ?? initialPreset?.to ?? matchedPresetOpp?.primaryEmail ?? ""
   );
   const [ccRaw, setCcRaw] = useState((initialDraft?.cc ?? []).join(", "));
   const [bccRaw, setBccRaw] = useState((initialDraft?.bcc ?? []).join(", "));
@@ -92,125 +98,130 @@ function ComposeForm({
         : "")
   );
   const [body, setBody] = useState(initialDraft?.draftBody ?? "");
-  const [attachments, setAttachments] = useState<EmailAttachment[]>([]);
+  const [attachments, setAttachments] = useState<QuickAttachmentOption[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const linkedOpp =
-    INITIAL_PIPELINE_CARDS.find((c) => c.id === opportunityId) ??
-    INITIAL_PIPELINE_CARDS[0];
+  const linkedOpp = opportunities.find((o) => o.id === opportunityId) ?? null;
 
-  function buildThread(opts: {
-    isDraft: boolean;
-    scheduledFor?: string | null;
-  }): EmailThread {
-    const cleanTo = toEmail.trim() || "recipient@company.com";
-    const cleanSubject = subject.trim() || "(no subject)";
-    const cleanBody = body.trim();
-    const cc = parseEmailList(ccRaw);
-    const bcc = parseEmailList(bccRaw);
-
-    const namePart = cleanTo.split("@")[0]?.replace(/[._-]/g, " ") || cleanTo;
-    const displayName = namePart
-      .split(" ")
-      .filter(Boolean)
-      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-      .join(" ");
-
-    return {
-      id: initialDraft?.id ?? nextComposeId("thr"),
-      opportunityId: linkedOpp.id,
-      opportunityCode: linkedOpp.code,
-      company: linkedOpp.company,
-      role: linkedOpp.role,
-      stage: linkedOpp.stage,
-      trackKey: linkedOpp.trackKey,
-      matchScore: linkedOpp.matchScore,
-      compRange: `$${Math.round(linkedOpp.salaryMin / 1000)}k–$${Math.round(linkedOpp.salaryMax / 1000)}k`,
-      subject: cleanSubject,
-      snippet: cleanBody.replace(/\s+/g, " ").slice(0, 110) || "Draft",
-      fromName: displayName,
-      fromEmail: cleanTo,
-      fromRole: "Contact",
-      cc: cc.length > 0 ? cc : undefined,
-      bcc: bcc.length > 0 ? bcc : undefined,
-      timestamp: opts.isDraft
-        ? "Just now"
-        : opts.scheduledFor
-          ? "Scheduled"
-          : "Just now",
-      unread: false,
-      starred: false,
-      archived: false,
-      isDraft: opts.isDraft,
-      draftBody: opts.isDraft ? cleanBody : undefined,
-      scheduledFor: opts.scheduledFor ?? null,
-      labels: initialDraft?.labels ?? ["Follow-up"],
-      needsReply: false,
-      detectedSignal: null,
-      suggestedDraft: `Hi ${displayName.split(" ")[0]} — just bumping this to the top of your inbox in case it got buried this week.`,
-      messages: opts.isDraft
-        ? []
-        : [
-            {
-              id: nextComposeId("msg"),
-              senderName: "You",
-              senderEmail: CANDIDATE_PROFILE.email,
-              to: [cleanTo],
-              cc: cc.length > 0 ? cc : undefined,
-              bcc: bcc.length > 0 ? bcc : undefined,
-              direction: "outbound",
-              timestamp: opts.scheduledFor
-                ? `Scheduled · ${opts.scheduledFor}`
-                : "Just now",
-              body: cleanBody,
-              attachments: attachments.length > 0 ? attachments : undefined,
-            },
-          ],
-    };
+  async function handleSend(scheduledForIso?: string) {
+    const toList = parseEmailList(toEmail);
+    if (toList.length === 0 || !body.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const ok = await onSend({
+        draftThreadId: initialDraft?.id ?? null,
+        opportunityId: opportunityId === "none" ? null : opportunityId,
+        to: toList,
+        cc: parseEmailList(ccRaw),
+        bcc: parseEmailList(bccRaw),
+        subject: subject.trim() || "(no subject)",
+        body: body.trim(),
+        attachments,
+        scheduledFor: scheduledForIso ?? null,
+      });
+      if (ok) onClose();
+    } finally {
+      setBusy(false);
+    }
   }
 
-  function handleSend(scheduledFor?: string) {
-    if (!toEmail.trim() || !body.trim()) return;
-    onSend(buildThread({ isDraft: false, scheduledFor }), scheduledFor ?? null);
-    onClose();
-  }
-
-  function handleSaveDraftClick() {
+  async function handleSaveDraftClick() {
     if (!toEmail.trim() && !subject.trim() && !body.trim()) {
       onClose();
       return;
     }
-    onSaveDraft(buildThread({ isDraft: true }));
-    onClose();
+    setBusy(true);
+    setError(null);
+    try {
+      const ok = await onSaveDraft({
+        draftThreadId: initialDraft?.id ?? null,
+        opportunityId: opportunityId === "none" ? null : opportunityId,
+        to: parseEmailList(toEmail),
+        cc: parseEmailList(ccRaw),
+        bcc: parseEmailList(bccRaw),
+        subject: subject.trim() || "(no subject)",
+        body: body.trim(),
+      });
+      if (ok) onClose();
+    } finally {
+      setBusy(false);
+    }
   }
 
-  function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files ?? []);
     if (files.length === 0) return;
-    const added: EmailAttachment[] = files.map((f) => ({
-      id: `att-${Date.now()}-${f.name}`,
-      name: f.name,
-      size: `${Math.max(1, Math.round(f.size / 1024))} KB`,
-      kind: f.name.endsWith(".pdf") ? "pdf" : "file",
-    }));
-    setAttachments((prev) => [...prev, ...added]);
-    e.target.value = "";
+    setUploading(true);
+    setError(null);
+    try {
+      for (const file of files) {
+        const fd = new FormData();
+        fd.append("file", file);
+        const res = await fetch("/api/inbox/attachments/upload", {
+          method: "POST",
+          body: fd,
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          id?: string;
+          bucket?: string;
+          path?: string;
+          filename?: string;
+          mimeType?: string;
+          sizeBytes?: number;
+          size?: string;
+          kind?: "pdf" | "doc" | "md" | "file";
+          error?: string;
+        };
+        if (!res.ok || !data.path) {
+          setError(data.error || "Failed to upload file.");
+          continue;
+        }
+        const uploadedPath = data.path;
+        setAttachments((prev) => [
+          ...prev,
+          {
+            id: data.id ?? `att-${Date.now()}`,
+            name: data.filename ?? file.name,
+            size: data.size ?? "File",
+            sizeBytes: data.sizeBytes ?? file.size,
+            mimeType: data.mimeType ?? file.type,
+            kind: data.kind ?? "file",
+            storageBucket: data.bucket ?? "document-uploads",
+            storagePath: uploadedPath,
+            sourceLabel: "Uploaded",
+          },
+        ]);
+      }
+    } finally {
+      setUploading(false);
+      e.target.value = "";
+    }
   }
 
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        handleSend();
+        void handleSend();
       }}
       onKeyDown={(e) => {
         if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
           e.preventDefault();
-          handleSend();
+          void handleSend();
         }
       }}
       className="flex flex-col"
     >
+      {error ? (
+        <div className="mb-2 rounded-sm border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+          {error}
+        </div>
+      ) : null}
+
       {/* Recipients */}
       <div className="divide-y divide-border/50 border-b border-border/60">
         <div className="flex items-center gap-2 py-2">
@@ -218,11 +229,11 @@ function ComposeForm({
             To
           </span>
           <input
-            type="email"
+            type="text"
             autoFocus
             value={toEmail}
             onChange={(e) => setToEmail(e.target.value)}
-            placeholder="recruiter@company.com"
+            placeholder="executive@company.com"
             className="flex-1 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/55 focus:outline-none"
           />
           {!showCcBcc ? (
@@ -273,38 +284,43 @@ function ComposeForm({
             type="text"
             value={subject}
             onChange={(e) => setSubject(e.target.value)}
-            placeholder="Following up on Staff Product Engineer"
+            placeholder="Executive Assistant at Company"
             className="flex-1 bg-transparent text-xs font-medium text-foreground placeholder:font-normal placeholder:text-muted-foreground/55 focus:outline-none"
           />
         </div>
 
-        <div className="flex items-center gap-2 py-1.5">
-          <span className="w-12 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-            Role
-          </span>
-          <Select
-            value={opportunityId}
-            onValueChange={(val) => {
-              if (val) setOpportunityId(val);
-            }}
-          >
-            <SelectTrigger
-              size="sm"
-              className="h-6 border-0 bg-transparent px-0 text-xs text-muted-foreground shadow-none hover:text-foreground dark:bg-transparent"
+        {opportunities.length > 0 ? (
+          <div className="flex items-center gap-2 py-1.5">
+            <span className="w-12 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+              Role
+            </span>
+            <Select
+              value={opportunityId}
+              onValueChange={(val) => {
+                if (val) setOpportunityId(val);
+              }}
             >
-              <span className="truncate">
-                {linkedOpp.company} · {linkedOpp.role}
-              </span>
-            </SelectTrigger>
-            <SelectContent align="start">
-              {INITIAL_PIPELINE_CARDS.map((opp) => (
-                <SelectItem key={opp.id} value={opp.id}>
-                  {opp.company} · {opp.role}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
+              <SelectTrigger
+                size="sm"
+                className="h-6 border-0 bg-transparent px-0 text-xs text-muted-foreground shadow-none hover:text-foreground dark:bg-transparent"
+              >
+                <span className="truncate">
+                  {linkedOpp
+                    ? `${linkedOpp.company} · ${linkedOpp.role}`
+                    : "Unlinked (general)"}
+                </span>
+              </SelectTrigger>
+              <SelectContent align="start">
+                <SelectItem value="none">Unlinked (general)</SelectItem>
+                {opportunities.map((opp) => (
+                  <SelectItem key={opp.id} value={opp.id}>
+                    {opp.company} · {opp.role}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        ) : null}
       </div>
 
       {/* Body */}
@@ -312,7 +328,7 @@ function ComposeForm({
         rows={8}
         value={body}
         onChange={(e) => setBody(e.target.value)}
-        placeholder="Write your message…"
+        placeholder="Write your plain-text message…"
         className="w-full resize-none bg-transparent py-3.5 text-[13px] leading-relaxed text-foreground placeholder:text-muted-foreground/55 focus:outline-none"
       />
 
@@ -356,7 +372,11 @@ function ComposeForm({
           />
           <DropdownMenu>
             <DropdownMenuTrigger className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm px-2 font-mono text-[10px] uppercase tracking-wider text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
-              <PaperclipIcon className="size-3" />
+              {uploading ? (
+                <Loader2Icon className="size-3 animate-spin" />
+              ) : (
+                <PaperclipIcon className="size-3" />
+              )}
               Attach
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="min-w-56">
@@ -366,7 +386,7 @@ function ComposeForm({
               >
                 Upload from computer…
               </DropdownMenuItem>
-              {QUICK_ATTACHMENTS.map((att) => (
+              {quickAttachments.map((att) => (
                 <DropdownMenuItem
                   key={att.id}
                   className="cursor-pointer text-xs"
@@ -384,8 +404,9 @@ function ComposeForm({
 
           <button
             type="button"
-            onClick={handleSaveDraftClick}
-            className="cursor-pointer px-2 font-mono text-[10px] uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground"
+            disabled={busy}
+            onClick={() => void handleSaveDraftClick()}
+            className="cursor-pointer px-2 font-mono text-[10px] uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
           >
             Save draft
           </button>
@@ -394,7 +415,7 @@ function ComposeForm({
         <div className="flex items-center gap-1.5">
           <DropdownMenu>
             <DropdownMenuTrigger
-              disabled={!toEmail.trim() || !body.trim()}
+              disabled={busy || !toEmail.trim() || !body.trim()}
               className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm border border-border/70 px-2 font-mono text-[10px] uppercase tracking-wider text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
             >
               <ClockIcon className="size-3" />
@@ -402,13 +423,15 @@ function ComposeForm({
               <ChevronDownIcon className="size-3 opacity-60" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-44">
-              {SCHEDULE_OPTIONS.map((opt) => (
+              {SCHEDULE_PRESET_OPTIONS.map((opt) => (
                 <DropdownMenuItem
-                  key={opt}
+                  key={opt.key}
                   className="cursor-pointer text-xs"
-                  onClick={() => handleSend(opt)}
+                  onClick={() =>
+                    void handleSend(computeSchedulePresetIso(opt.key, timezone))
+                  }
                 >
-                  {opt}
+                  {opt.label}
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>
@@ -416,10 +439,14 @@ function ComposeForm({
 
           <button
             type="submit"
-            disabled={!toEmail.trim() || !body.trim()}
+            disabled={busy || !toEmail.trim() || !body.trim()}
             className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-sm bg-primary px-3 font-mono text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            <SendIcon className="size-3" />
+            {busy ? (
+              <Loader2Icon className="size-3 animate-spin" />
+            ) : (
+              <SendIcon className="size-3" />
+            )}
             Send
           </button>
         </div>
@@ -432,16 +459,22 @@ export function ComposeDialog({
   open,
   initialDraft,
   initialPreset,
+  opportunities,
+  quickAttachments,
+  timezone,
   onClose,
   onSend,
   onSaveDraft,
 }: {
   open: boolean;
-  initialDraft: EmailThread | null;
+  initialDraft: InboxThreadView | null;
   initialPreset?: ComposePreset | null;
+  opportunities: OpportunitySummaryOption[];
+  quickAttachments: QuickAttachmentOption[];
+  timezone: string;
   onClose: () => void;
-  onSend: (thread: EmailThread, scheduledFor?: string | null) => void;
-  onSaveDraft: (draft: EmailThread) => void;
+  onSend: (payload: ComposeSendPayload) => Promise<boolean>;
+  onSaveDraft: (payload: Omit<ComposeSendPayload, "scheduledFor" | "attachments">) => Promise<boolean>;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -493,6 +526,9 @@ export function ComposeDialog({
           }
           initialDraft={initialDraft}
           initialPreset={initialPreset}
+          opportunities={opportunities}
+          quickAttachments={quickAttachments}
+          timezone={timezone}
           onClose={onClose}
           onSend={onSend}
           onSaveDraft={onSaveDraft}

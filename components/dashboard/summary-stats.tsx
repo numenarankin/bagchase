@@ -1,22 +1,29 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
 import { bagchaseHref } from "@/lib/bagchase/canonical";
-import type { GoalSnapshot } from "@/lib/dashboard/data";
+import type { DashboardKpis, GoalSnapshot } from "@/lib/dashboard/types";
 import { cn } from "@/lib/utils";
+
+type DeltaWindow = "7d" | "30d";
 
 function Stat({
   label,
   value,
   delta,
+  sub,
   href,
 }: {
   label: string;
   value: string;
-  delta?: number;
+  delta?: number | null;
+  sub?: string;
   href: string;
 }) {
-  const positive = delta !== undefined && delta >= 0;
+  const hasDelta = typeof delta === "number" && Number.isFinite(delta);
+  const positive = hasDelta && delta >= 0;
+
   return (
     <Link
       href={href}
@@ -25,11 +32,11 @@ function Stat({
       <span className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
         {label}
       </span>
-      <div className="flex items-baseline gap-2">
+      <div className="flex flex-wrap items-baseline gap-2">
         <span className="text-xl font-medium tracking-tight tabular-nums text-foreground">
           {value}
         </span>
-        {delta !== undefined ? (
+        {hasDelta ? (
           <span
             className={cn(
               "font-mono text-[11px] tabular-nums",
@@ -39,6 +46,15 @@ function Stat({
             {positive ? "+" : "−"}
             {Math.abs(delta * 100).toFixed(1)}%
           </span>
+        ) : delta === null ? (
+          <span className="font-mono text-[11px] tabular-nums text-muted-foreground/60">
+            —
+          </span>
+        ) : null}
+        {sub ? (
+          <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+            {sub}
+          </span>
         ) : null}
       </div>
     </Link>
@@ -46,52 +62,100 @@ function Stat({
 }
 
 export function SummaryStats({
-  applications7d,
-  applicationsChange7d,
-  responseRate,
-  responseChange7d,
-  interviewConversion,
-  interviewChange7d,
+  kpis,
   goals,
 }: {
-  applications7d: number;
-  applicationsChange7d: number;
-  responseRate: number;
-  responseChange7d: number;
-  interviewConversion: number;
-  interviewChange7d: number;
+  kpis: DashboardKpis;
   goals: GoalSnapshot;
 }) {
+  const [deltaWindow, setDeltaWindow] = useState<DeltaWindow>("7d");
+
+  const appsDelta =
+    deltaWindow === "7d"
+      ? kpis.applicationsChange7d
+      : kpis.applicationsChange30d;
+  const outboundDelta =
+    deltaWindow === "7d" ? kpis.outboundChange7d : kpis.outboundChange30d;
+  const responseDelta =
+    deltaWindow === "7d" ? kpis.responseChange7d : kpis.responseChange30d;
+  const interviewDelta =
+    deltaWindow === "7d" ? kpis.interviewChange7d : kpis.interviewChange30d;
+
   return (
-    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-      <Stat
-        label="Applications · 7d"
-        value={String(applications7d)}
-        delta={applicationsChange7d}
-        href={bagchaseHref.pipeline()}
-      />
-      <Stat
-        label="Response rate"
-        value={`${(responseRate * 100).toFixed(1)}%`}
-        delta={responseChange7d}
-        href={bagchaseHref.pipeline()}
-      />
-      <Stat
-        label="Interview conv."
-        value={`${(interviewConversion * 100).toFixed(1)}%`}
-        delta={interviewChange7d}
-        href={bagchaseHref.pipeline()}
-      />
-      <Stat
-        label="Weekly goal"
-        value={`${goals.weeklyApps.done}/${goals.weeklyApps.target}`}
-        href={bagchaseHref.goals()}
-      />
-      <Stat
-        label="Follow-up adherence"
-        value={`${goals.followUpAdherencePct}%`}
-        href={bagchaseHref.goals()}
-      />
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-end">
+        <div
+          role="group"
+          aria-label="KPI delta window"
+          className="inline-flex items-center gap-2 font-mono text-[10px] uppercase tracking-widest"
+        >
+          <span className="text-muted-foreground/70">Delta:</span>
+          {(["7d", "30d"] as const).map((w) => (
+            <button
+              key={w}
+              type="button"
+              aria-pressed={deltaWindow === w}
+              onClick={() => setDeltaWindow(w)}
+              className={cn(
+                "cursor-pointer transition-colors",
+                deltaWindow === w
+                  ? "font-medium text-primary"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              {w}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+        <Stat
+          label="Applications · 7d"
+          value={String(kpis.applications7d)}
+          delta={appsDelta}
+          sub={
+            kpis.outboundSent7d > 0
+              ? `${kpis.outboundSent7d} outbound`
+              : undefined
+          }
+          href={bagchaseHref.pipeline()}
+        />
+        <Stat
+          label="Outbound sent · 7d"
+          value={String(kpis.outboundSent7d)}
+          delta={outboundDelta}
+          sub={
+            kpis.draftsReadyCount > 0
+              ? `${kpis.draftsReadyCount} ready`
+              : undefined
+          }
+          href="/inbox?view=outbound-queue"
+        />
+        <Stat
+          label="Response rate"
+          value={`${(kpis.responseRate * 100).toFixed(1)}%`}
+          delta={responseDelta}
+          sub={
+            kpis.repliesWaitingCount > 0
+              ? `${kpis.repliesWaitingCount} waiting`
+              : undefined
+          }
+          href={bagchaseHref.inbox()}
+        />
+        <Stat
+          label="Interview conv."
+          value={`${(kpis.interviewConversion * 100).toFixed(1)}%`}
+          delta={interviewDelta}
+          href={bagchaseHref.pipeline()}
+        />
+        <Stat
+          label="Follow-up adherence"
+          value={`${kpis.followUpAdherencePct}%`}
+          sub={`${goals.weeklyApps.done}/${goals.weeklyApps.target} wk apps`}
+          href={bagchaseHref.goals()}
+        />
+      </div>
     </div>
   );
 }

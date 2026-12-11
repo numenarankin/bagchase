@@ -1,15 +1,20 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import {
   CheckCircle,
-  Eye,
-  EyeOff,
-  Key01,
-  Link01,
+  Mail01,
+  RefreshCw02,
   ShieldTick,
-  Zap,
+  Stars02,
+  UploadCloud01,
 } from "@untitledui/icons";
+import {
+  LinkedInCsvDropzone,
+  type CsvImportSummary,
+} from "@/components/network/linkedin-csv-dropzone";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -30,16 +35,23 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
-import type { IntegrationSettings } from "@/lib/network/data";
+import { bagchaseHref } from "@/lib/bagchase/canonical";
+import type {
+  NetworkIntegrationHealth,
+  SyncCadence,
+} from "@/lib/network/types";
 
 interface IntegrationsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  settings: IntegrationSettings;
-  onSave: (next: IntegrationSettings) => void;
+  integrations: NetworkIntegrationHealth;
+  onUpdated: (next: NetworkIntegrationHealth) => void;
+  onCsvImported: (summary: CsvImportSummary) => void;
+  onMineGmailNow: () => Promise<void>;
+  isMiningGmail: boolean;
 }
 
-const CADENCE_LABELS: Record<IntegrationSettings["syncCadence"], string> = {
+const CADENCE_LABELS: Record<SyncCadence, string> = {
   "15m": "Every 15 minutes",
   "1h": "Hourly (Recommended)",
   "6h": "Every 6 hours",
@@ -49,227 +61,405 @@ const CADENCE_LABELS: Record<IntegrationSettings["syncCadence"], string> = {
 export function IntegrationsDialog({
   open,
   onOpenChange,
-  settings,
-  onSave,
+  integrations,
+  onUpdated,
+  onCsvImported,
+  onMineGmailNow,
+  isMiningGmail,
 }: IntegrationsDialogProps) {
-  const [draft, setDraft] = useState<IntegrationSettings>(settings);
-  const [showUnipileKey, setShowUnipileKey] = useState(false);
-  const [showGtmKey, setShowGtmKey] = useState(false);
+  const [syncCadence, setSyncCadence] = useState<SyncCadence>(
+    integrations.syncCadence
+  );
+  const [autoMineGmail, setAutoMineGmail] = useState(
+    integrations.gmail.autoMineGmail
+  );
+  const [autoDiscoverWarmPaths, setAutoDiscoverWarmPaths] = useState(
+    integrations.exa.autoDiscoverWarmPaths
+  );
+  const [crossReferenceAffiliations, setCrossReferenceAffiliations] = useState(
+    integrations.exa.crossReferenceAffiliations
+  );
+  const [autoVerifyEmails, setAutoVerifyEmails] = useState(
+    integrations.hunter.autoVerifyEmails
+  );
+  const [exaByokInput, setExaByokInput] = useState("");
+  const [hunterByokInput, setHunterByokInput] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen) {
-      setDraft(settings);
-      setShowUnipileKey(false);
-      setShowGtmKey(false);
+      setSyncCadence(integrations.syncCadence);
+      setAutoMineGmail(integrations.gmail.autoMineGmail);
+      setAutoDiscoverWarmPaths(integrations.exa.autoDiscoverWarmPaths);
+      setCrossReferenceAffiliations(
+        integrations.exa.crossReferenceAffiliations
+      );
+      setAutoVerifyEmails(integrations.hunter.autoVerifyEmails);
+      setExaByokInput("");
+      setHunterByokInput("");
+      setError(null);
     }
     onOpenChange(nextOpen);
   };
 
-  const handleSave = () => {
-    onSave(draft);
-    onOpenChange(false);
-  };
+  async function handleSave() {
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/integrations/network", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          syncCadence,
+          autoMineGmail,
+          autoDiscoverWarmPaths,
+          crossReferenceAffiliations,
+          autoVerifyEmails,
+          ...(exaByokInput.trim() ? { exaApiKey: exaByokInput.trim() } : {}),
+          ...(hunterByokInput.trim()
+            ? { hunterApiKey: hunterByokInput.trim() }
+            : {}),
+        }),
+      });
+      const json = (await res.json()) as {
+        integrations?: NetworkIntegrationHealth;
+        error?: string;
+      };
+      if (!res.ok) {
+        setError(json.error ?? "Failed to save network integrations.");
+        return;
+      }
+      if (json.integrations) {
+        onUpdated(json.integrations);
+      }
+      onOpenChange(false);
+    } catch {
+      setError("Network error saving configuration.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const hunterModeLabel =
+    integrations.hunter.mode === "direct_byok"
+      ? `BYOK · ••••${integrations.hunter.keyLast4 ?? ""}`
+      : integrations.hunter.mode === "direct_env"
+        ? "Direct Hunter API"
+        : integrations.hunter.mode === "composio"
+          ? "Via Composio Hunter Toolkit"
+          : "Not Configured";
+
+  const exaSourceLabel =
+    integrations.exa.source === "byok"
+      ? `BYOK · ••••${integrations.exa.keyLast4 ?? ""}`
+      : integrations.exa.source === "server_env"
+        ? "Active (Server Key)"
+        : "Not Configured";
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle className="text-base font-semibold tracking-tight">
-            Configure Network Integrations
+            Network Sources &amp; Enrichment
           </DialogTitle>
           <DialogDescription className="text-xs leading-relaxed">
-            Manage your Unipile LinkedIn bridge and GTM API enrichment keys to
-            sync 1st/2nd-degree connections, org charts, and hiring manager
-            signals.
+            Zero-ban-risk relationship graph powered by LinkedIn{" "}
+            <code>Connections.csv</code>, Gmail correspondent mining, Exa
+            decision-maker research, and Hunter.io email verification.
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex flex-col gap-4 py-1">
-          {/* Unipile section */}
-          <div className="flex flex-col gap-3 rounded-md border bg-muted/25 p-3">
+        <div className="flex flex-col gap-3.5 py-1">
+          {/* Card 1: LinkedIn Connections.csv Upload */}
+          <div className="flex flex-col gap-2.5 rounded-md border bg-muted/25 p-3.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Link01 className="size-4 text-primary" strokeWidth={1.7} />
+                <UploadCloud01
+                  className="size-4 text-primary"
+                  strokeWidth={1.7}
+                />
                 <div>
                   <p className="text-xs font-semibold text-foreground">
-                    Unipile — LinkedIn Account & Messages
+                    1. LinkedIn Connections.csv (Zero Ban Risk)
                   </p>
                   <p className="text-[11px] text-muted-foreground">
-                    Syncs connections, mutual graph edges, and DM thread state
+                    Seeds 1st-degree connections &amp; cross-references active
+                    pipeline roles
                   </p>
                 </div>
               </div>
-              <Switch
-                checked={draft.unipileConnected}
-                onCheckedChange={(checked) =>
-                  setDraft((prev) => ({ ...prev, unipileConnected: checked }))
+              <Badge
+                variant="outline"
+                className={
+                  integrations.linkedinCsv.status === "connected"
+                    ? "border-emerald-500/35 bg-emerald-500/10 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                    : "font-mono text-[10px] text-muted-foreground"
                 }
-                aria-label="Toggle Unipile integration"
-              />
+              >
+                {integrations.linkedinCsv.contactCount > 0
+                  ? `${integrations.linkedinCsv.contactCount.toLocaleString()} synced`
+                  : "Not imported"}
+              </Badge>
             </div>
 
-            <div className="grid gap-2.5 sm:grid-cols-2">
-              <label className="flex flex-col gap-1">
-                <span className="text-[11px] font-medium text-muted-foreground">
-                  Unipile API Key
-                </span>
-                <div className="relative">
-                  <Key01
-                    className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-                    strokeWidth={1.6}
-                  />
-                  <Input
-                    type={showUnipileKey ? "text" : "password"}
-                    value={draft.unipileApiKey}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        unipileApiKey: e.target.value,
-                      }))
-                    }
-                    className="h-8 pr-8 pl-8 font-mono text-xs"
-                    placeholder="uni_live_..."
-                  />
-                  <button
-                    type="button"
-                    aria-label={
-                      showUnipileKey
-                        ? "Hide Unipile API key"
-                        : "Show Unipile API key"
-                    }
-                    onClick={() => setShowUnipileKey((v) => !v)}
-                    className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer text-muted-foreground transition-colors hover:text-foreground"
-                  >
-                    {showUnipileKey ? (
-                      <EyeOff className="size-3.5" strokeWidth={1.6} />
-                    ) : (
-                      <Eye className="size-3.5" strokeWidth={1.6} />
-                    )}
-                  </button>
+            <LinkedInCsvDropzone
+              onImported={onCsvImported}
+              lastImportedAt={integrations.linkedinCsv.lastImportedAt}
+              existingCount={integrations.linkedinCsv.contactCount}
+            />
+          </div>
+
+          {/* Card 2: Gmail Correspondent Mining */}
+          <div className="flex flex-col gap-2.5 rounded-md border bg-muted/25 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Mail01 className="size-4 text-primary" strokeWidth={1.7} />
+                <div>
+                  <p className="text-xs font-semibold text-foreground">
+                    2. Gmail Contact &amp; CC-Bridge Sync
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">
+                    {integrations.gmail.externalEmail
+                      ? `Connected as ${integrations.gmail.externalEmail} · ${integrations.gmail.minedContactCount.toLocaleString()} correspondents mined`
+                      : "Mines real human correspondents & CC intro threads from synced Gmail"}
+                  </p>
                 </div>
-              </label>
-
-              <label className="flex flex-col gap-1">
-                <span className="text-[11px] font-medium text-muted-foreground">
-                  LinkedIn Account ID
-                </span>
-                <Input
-                  value={draft.unipileAccountId}
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      unipileAccountId: e.target.value,
-                    }))
-                  }
-                  className="h-8 font-mono text-xs"
-                  placeholder="unip_acc_..."
-                />
-              </label>
+              </div>
+              <Badge
+                variant="outline"
+                className={
+                  integrations.gmail.status === "connected"
+                    ? "border-emerald-500/35 bg-emerald-500/10 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                    : "font-mono text-[10px] text-muted-foreground"
+                }
+              >
+                {integrations.gmail.status === "connected"
+                  ? "Connected"
+                  : integrations.gmail.status === "reauth_required"
+                    ? "Reconnect"
+                    : "Disconnected"}
+              </Badge>
             </div>
 
-            <div className="flex items-center justify-between pt-0.5">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs text-muted-foreground">
-                Sync LinkedIn DM threads for reply detection
+                Automatically mine Gmail correspondents &amp; CC intros into
+                1st-degree graph
               </span>
               <Switch
-                checked={draft.syncLinkedinMessages}
-                onCheckedChange={(checked) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    syncLinkedinMessages: checked,
-                  }))
-                }
-                aria-label="Sync LinkedIn DM threads"
+                checked={autoMineGmail}
+                onCheckedChange={setAutoMineGmail}
+                aria-label="Auto-mine Gmail correspondents"
               />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <Link
+                href={bagchaseHref.settings("gmail")}
+                onClick={() => onOpenChange(false)}
+                className="text-[11px] font-medium text-primary hover:underline"
+              >
+                Manage Gmail OAuth in Settings →
+              </Link>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={isMiningGmail}
+                onClick={() => void onMineGmailNow()}
+                className="h-7 cursor-pointer gap-1.5 px-2.5 text-xs"
+              >
+                <RefreshCw02
+                  className={
+                    isMiningGmail ? "size-3 animate-spin" : "size-3"
+                  }
+                  strokeWidth={1.7}
+                />
+                {isMiningGmail ? "Mining…" : "Mine Gmail Now"}
+              </Button>
             </div>
           </div>
 
-          {/* GTM API section */}
-          <div className="flex flex-col gap-3 rounded-md border bg-muted/25 p-3">
+          {/* Card 3: Exa Research & 4-Tier Affinity Discovery */}
+          <div className="flex flex-col gap-2.5 rounded-md border bg-muted/25 p-3.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Zap className="size-4 text-primary" strokeWidth={1.7} />
+                <Stars02 className="size-4 text-primary" strokeWidth={1.7} />
                 <div>
                   <p className="text-xs font-semibold text-foreground">
-                    GTM API — Org-Chart & Contact Enrichment
+                    3. Exa Research &amp; Affinity Discovery
                   </p>
                   <p className="text-[11px] text-muted-foreground">
-                    Maps hiring managers, team leads, and verified work emails
+                    Discovers Target Execs, Chiefs of Staff &amp; Recruiters +
+                    10-day company dossiers
                   </p>
                 </div>
               </div>
-              <Switch
-                checked={draft.gtmConnected}
-                onCheckedChange={(checked) =>
-                  setDraft((prev) => ({ ...prev, gtmConnected: checked }))
+              <Badge
+                variant="outline"
+                className={
+                  integrations.exa.status === "connected"
+                    ? "border-emerald-500/35 bg-emerald-500/10 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                    : "font-mono text-[10px] text-muted-foreground"
                 }
-                aria-label="Toggle GTM API integration"
+              >
+                {exaSourceLabel}
+              </Badge>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-muted-foreground">
+                  Auto-discover decision-makers for promoted opportunities
+                </span>
+                <Switch
+                  checked={autoDiscoverWarmPaths}
+                  onCheckedChange={setAutoDiscoverWarmPaths}
+                  aria-label="Auto-discover decision-makers"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-muted-foreground">
+                  Cross-reference against My Background &amp; Affiliations (e.g.,
+                  SMU)
+                </span>
+                <Switch
+                  checked={crossReferenceAffiliations}
+                  onCheckedChange={setCrossReferenceAffiliations}
+                  aria-label="Cross-reference affiliations"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <Link
+                href={bagchaseHref.config("context")}
+                onClick={() => onOpenChange(false)}
+                className="text-[11px] font-medium text-primary hover:underline"
+              >
+                Edit My Affiliations (schools, past employers) in Config →
+              </Link>
+              {integrations.exa.firecrawlAvailable && (
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  Firecrawl fallback ready
+                </span>
+              )}
+            </div>
+
+            <label className="flex flex-col gap-1 pt-0.5">
+              <span className="text-[11px] font-medium text-muted-foreground">
+                Optional BYOK Exa Key (write-only, encrypted server-side)
+              </span>
+              <Input
+                type="password"
+                value={exaByokInput}
+                onChange={(e) => setExaByokInput(e.target.value)}
+                placeholder={
+                  integrations.exa.keyLast4
+                    ? `Saved ••••${integrations.exa.keyLast4} — paste to rotate`
+                    : "Leave blank to use server EXA_API_KEY"
+                }
+                className="h-8 font-mono text-xs"
               />
+            </label>
+          </div>
+
+          {/* Card 4: Hunter.io (Direct or via Composio) */}
+          <div className="flex flex-col gap-2.5 rounded-md border bg-muted/25 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldTick
+                  className="size-4 text-primary"
+                  strokeWidth={1.7}
+                />
+                <div>
+                  <p className="text-xs font-semibold text-foreground">
+                    4. Hunter.io Email Finder &amp; Verifier
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">
+                    30-day cache + free Gmail/contacts check first · Direct API
+                    or Composio fallback
+                  </p>
+                </div>
+              </div>
+              <Badge
+                variant="outline"
+                className={
+                  integrations.hunter.status === "connected"
+                    ? "border-emerald-500/35 bg-emerald-500/10 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                    : "font-mono text-[10px] text-muted-foreground"
+                }
+              >
+                {hunterModeLabel}
+              </Badge>
+            </div>
+
+            {integrations.hunter.creditsRemaining !== null &&
+              integrations.hunter.creditsLimit !== null && (
+                <p className="font-mono text-[11px] text-muted-foreground">
+                  Hunter monthly quota:{" "}
+                  <strong className="text-foreground">
+                    {integrations.hunter.creditsRemaining.toLocaleString()}
+                  </strong>{" "}
+                  / {integrations.hunter.creditsLimit.toLocaleString()} credits
+                  remaining
+                </p>
+              )}
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-muted-foreground">
+                Auto-verify decision-maker emails before adding to Outbound
+                Queue
+              </span>
+              <Switch
+                checked={autoVerifyEmails}
+                onCheckedChange={setAutoVerifyEmails}
+                aria-label="Auto-verify emails"
+              />
+            </div>
+
+            <div className="rounded border border-amber-500/30 bg-amber-500/5 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+              Deliverability Guardrail: Emails marked{" "}
+              <code className="font-semibold">invalid</code> or{" "}
+              <code className="font-semibold">bounced</code> are automatically
+              blocked from outbound sending.
             </div>
 
             <label className="flex flex-col gap-1">
               <span className="text-[11px] font-medium text-muted-foreground">
-                GTM API Key
+                Optional BYOK Hunter.io Key (write-only, encrypted server-side)
               </span>
-              <div className="relative">
-                <ShieldTick
-                  className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-                  strokeWidth={1.6}
-                />
-                <Input
-                  type={showGtmKey ? "text" : "password"}
-                  value={draft.gtmApiKey}
-                  onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, gtmApiKey: e.target.value }))
-                  }
-                  className="h-8 pr-8 pl-8 font-mono text-xs"
-                  placeholder="gtm_prod_..."
-                />
-                <button
-                  type="button"
-                  aria-label={
-                    showGtmKey ? "Hide GTM API key" : "Show GTM API key"
-                  }
-                  onClick={() => setShowGtmKey((v) => !v)}
-                  className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer text-muted-foreground transition-colors hover:text-foreground"
-                >
-                  {showGtmKey ? (
-                    <EyeOff className="size-3.5" strokeWidth={1.6} />
-                  ) : (
-                    <Eye className="size-3.5" strokeWidth={1.6} />
-                  )}
-                </button>
-              </div>
-            </label>
-
-            <div className="flex items-center justify-between pt-0.5">
-              <span className="text-xs text-muted-foreground">
-                Enrich company org charts & open headcount signals
-              </span>
-              <Switch
-                checked={draft.enrichOrgCharts}
-                onCheckedChange={(checked) =>
-                  setDraft((prev) => ({ ...prev, enrichOrgCharts: checked }))
+              <Input
+                type="password"
+                value={hunterByokInput}
+                onChange={(e) => setHunterByokInput(e.target.value)}
+                placeholder={
+                  integrations.hunter.keyLast4
+                    ? `Saved ••••${integrations.hunter.keyLast4} — paste to rotate`
+                    : "Leave blank to use HUNTER_API_KEY or Composio fallback"
                 }
-                aria-label="Enrich company org charts"
+                className="h-8 font-mono text-xs"
               />
-            </div>
+            </label>
           </div>
 
           <Separator />
 
-          {/* Sync cadence & automation */}
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          {/* Background Sync Cadence */}
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <p className="text-xs font-medium text-foreground">
                 Background Sync Cadence
               </p>
               <p className="text-[11px] text-muted-foreground">
-                Refresh warm paths and connection strength scores
+                Refresh Gmail correspondents and opportunity connection tiers
               </p>
             </div>
             <Select
-              value={draft.syncCadence}
+              value={syncCadence}
               onValueChange={(value) => {
                 if (
                   value === "15m" ||
@@ -277,14 +467,12 @@ export function IntegrationsDialog({
                   value === "6h" ||
                   value === "manual"
                 ) {
-                  setDraft((prev) => ({ ...prev, syncCadence: value }));
+                  setSyncCadence(value);
                 }
               }}
             >
               <SelectTrigger className="w-48 text-xs">
-                <SelectValue>
-                  {CADENCE_LABELS[draft.syncCadence]}
-                </SelectValue>
+                <SelectValue>{CADENCE_LABELS[syncCadence]}</SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="15m">Every 15 minutes</SelectItem>
@@ -295,35 +483,28 @@ export function IntegrationsDialog({
             </Select>
           </div>
 
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-muted-foreground">
-              Auto-discover 2nd-degree warm paths for saved pipeline jobs
-            </span>
-            <Switch
-              checked={draft.autoDiscoverWarmPaths}
-              onCheckedChange={(checked) =>
-                setDraft((prev) => ({
-                  ...prev,
-                  autoDiscoverWarmPaths: checked,
-                }))
-              }
-              aria-label="Auto-discover warm paths"
-            />
-          </div>
+          {error && (
+            <p className="rounded border border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
+              {error}
+            </p>
+          )}
         </div>
 
         <DialogFooter>
-          <DialogClose render={<Button type="button" variant="outline" size="sm" />}>
-            Cancel
+          <DialogClose
+            render={<Button type="button" variant="outline" size="sm" />}
+          >
+            Close
           </DialogClose>
           <Button
             type="button"
             size="sm"
-            onClick={handleSave}
+            disabled={saving}
+            onClick={() => void handleSave()}
             className="cursor-pointer"
           >
             <CheckCircle className="size-3.5" strokeWidth={1.7} />
-            Save Configuration
+            {saving ? "Saving…" : "Save Preferences"}
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -17,13 +17,18 @@ import {
   ThumbsUp,
   XClose,
 } from "@untitledui/icons";
+import { Copy, Send, ShieldAlert, Sparkles, Users } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  bagchaseHref,
-  CANONICAL_OPPORTUNITIES,
-} from "@/lib/bagchase/canonical";
+  CompPill,
+  ConnectionTierPill,
+  EmployerKindPill,
+  EmploymentHealthcarePill,
+  RemoteVerificationPill,
+} from "@/components/jobs/ea-verification-badges";
+import { formatUsdRange } from "@/lib/jobs/comp";
 import { FEEDBACK_TAGS } from "@/lib/jobs/mock-data";
 import type {
   AgentFeedbackEntry,
@@ -52,7 +57,7 @@ const DRAWER_VARIANTS = {
   },
 };
 
-interface FeedbackSubmitPayload {
+export interface FeedbackSubmitPayload {
   job: DiscoveredJob;
   sentiment: FeedbackSentiment;
   userScore: number;
@@ -60,48 +65,91 @@ interface FeedbackSubmitPayload {
   note: string;
 }
 
-interface JobSwipeUpDrawerProps {
-  job: DiscoveredJob | null;
-  onClose: () => void;
-  onTogglePipeline: (jobId: string) => void;
-  onDismiss: (jobId: string) => void;
-  onRestore: (jobId: string) => void;
-  feedbackEntries: AgentFeedbackEntry[];
-  onSubmitFeedback: (payload: FeedbackSubmitPayload) => void;
+export interface FeedbackSubmitResult {
+  ok: boolean;
+  memoryRule?: AgentFeedbackEntry;
+  suggestDealbreakerPromotion?: boolean;
+  error?: string;
 }
 
-function resolveCanonicalRoleId(job: DiscoveredJob): string {
-  const companyLower = job.company.toLowerCase();
-  const match = CANONICAL_OPPORTUNITIES.find(
-    (opp) => opp.company.toLowerCase() === companyLower
+interface JobSwipeUpDrawerProps {
+  job: DiscoveredJob | null;
+  persistenceMode: "supabase" | "demo";
+  onClose: () => void;
+  onTogglePipeline: (jobId: string) => Promise<void> | void;
+  onDismiss: (jobId: string) => Promise<void> | void;
+  onRestore: (jobId: string) => Promise<void> | void;
+  feedbackEntries: AgentFeedbackEntry[];
+  onSubmitFeedback: (
+    payload: FeedbackSubmitPayload
+  ) => Promise<FeedbackSubmitResult>;
+  onPromoteDealbreaker: (ruleId: string) => Promise<void>;
+}
+
+function ScoreBar({
+  label,
+  value,
+  tone = "primary",
+}: {
+  label: string;
+  value: number;
+  tone?: "primary" | "sky";
+}) {
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="text-muted-foreground">{label}</span>
+        <span className="font-mono font-medium text-foreground tabular-nums">
+          {value}/100
+        </span>
+      </div>
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+        <div
+          className={cn(
+            "h-full rounded-full transition-all",
+            tone === "sky" ? "bg-sky-500" : "bg-primary"
+          )}
+          style={{ width: `${Math.max(4, Math.min(100, value))}%` }}
+        />
+      </div>
+    </div>
   );
-  return match?.resumeRoleId ?? match?.id ?? job.id;
 }
 
 function AgentFeedbackPanel({
   job,
   jobFeedback,
   onSubmitFeedback,
+  onPromoteDealbreaker,
 }: {
   job: DiscoveredJob;
   jobFeedback: AgentFeedbackEntry[];
-  onSubmitFeedback: (payload: FeedbackSubmitPayload) => void;
+  onSubmitFeedback: (
+    payload: FeedbackSubmitPayload
+  ) => Promise<FeedbackSubmitResult>;
+  onPromoteDealbreaker: (ruleId: string) => Promise<void>;
 }) {
   const [sentiment, setSentiment] = useState<FeedbackSentiment>("positive");
   const [sentimentTouched, setSentimentTouched] = useState(false);
-  const [userScore, setUserScore] = useState<number>(job.matchScore);
+  const [userScore, setUserScore] = useState<number>(job.fitScore);
   const [scoreTouched, setScoreTouched] = useState(false);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [note, setNote] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [dealbreakerProposal, setDealbreakerProposal] =
+    useState<AgentFeedbackEntry | null>(null);
+  const [promotingRule, setPromotingRule] = useState(false);
 
-  const delta = userScore - job.matchScore;
+  const delta = userScore - job.fitScore;
 
   function handleSentimentChange(next: FeedbackSentiment) {
     setSentiment(next);
     setSentimentTouched(true);
     setSelectedTags([]);
     setJustSaved(false);
+    setErrorMsg(null);
   }
 
   function handleScoreChange(raw: number) {
@@ -109,6 +157,7 @@ function AgentFeedbackPanel({
     setUserScore(clamped);
     setScoreTouched(true);
     setJustSaved(false);
+    setErrorMsg(null);
   }
 
   function toggleTag(tag: string) {
@@ -116,22 +165,36 @@ function AgentFeedbackPanel({
       prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
     );
     setJustSaved(false);
+    setErrorMsg(null);
   }
 
-  function handleSaveFeedback() {
-    if (!canSubmitFeedback) return;
-    onSubmitFeedback({
-      job,
-      sentiment,
-      userScore,
-      tags: selectedTags,
-      note: note.trim(),
-    });
-    setSelectedTags([]);
-    setNote("");
-    setScoreTouched(false);
-    setSentimentTouched(false);
-    setJustSaved(true);
+  async function handleSaveFeedback() {
+    if (!canSubmitFeedback || submitting) return;
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      const res = await onSubmitFeedback({
+        job,
+        sentiment,
+        userScore,
+        tags: selectedTags,
+        note: note.trim(),
+      });
+      if (!res.ok) {
+        setErrorMsg(res.error ?? "Could not save feedback.");
+        return;
+      }
+      setSelectedTags([]);
+      setNote("");
+      setScoreTouched(false);
+      setSentimentTouched(false);
+      setJustSaved(true);
+      if (res.suggestDealbreakerPromotion && res.memoryRule) {
+        setDealbreakerProposal(res.memoryRule);
+      }
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   const canSubmitFeedback =
@@ -143,9 +206,12 @@ function AgentFeedbackPanel({
   return (
     <div className="space-y-4 p-6 lg:col-span-5">
       <div className="space-y-1">
-        <h3 className="text-xs font-medium text-foreground">Agent feedback</h3>
+        <h3 className="text-xs font-medium text-foreground">
+          Train Discovery Agent
+        </h3>
         <p className="text-xs leading-relaxed text-muted-foreground">
-          Score the fit and add notes to sharpen future cron scans.
+          Rate fit and add EA notes. Feedback consolidates into Agent Memory and
+          calibrates future pgvector scoring.
         </p>
       </div>
 
@@ -179,7 +245,7 @@ function AgentFeedbackPanel({
         </button>
       </div>
 
-      {/* Quick tags */}
+      {/* EA-aligned Quick tags */}
       <div className="flex flex-wrap gap-1">
         {FEEDBACK_TAGS[sentiment].map((tag) => {
           const active = selectedTags.includes(tag);
@@ -189,10 +255,10 @@ function AgentFeedbackPanel({
               type="button"
               onClick={() => toggleTag(tag)}
               className={cn(
-                "cursor-pointer rounded-md px-2 py-1 text-[11px] transition-colors",
+                "cursor-pointer rounded-md border px-2 py-1 text-[11px] transition-colors",
                 active
-                  ? "bg-accent font-medium text-foreground"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                  ? "border-primary/40 bg-accent font-medium text-foreground"
+                  : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
               )}
             >
               {tag}
@@ -201,7 +267,7 @@ function AgentFeedbackPanel({
         })}
       </div>
 
-      {/* User Fit Score (0-100) right above feedback input */}
+      {/* User Fit Score (0-100) */}
       <div className="space-y-2 border-t border-border/50 pt-3.5">
         <div className="flex items-center justify-between gap-2">
           <label
@@ -254,57 +320,105 @@ function AgentFeedbackPanel({
 
         <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground/65 tabular-nums">
           <span>0</span>
-          <span>Agent: {job.matchScore}</span>
+          <span>Agent Fit: {job.fitScore}</span>
           <span>100</span>
         </div>
       </div>
 
-      {/* Larger feedback input box */}
+      {/* Note input */}
       <Textarea
         value={note}
         onChange={(e) => {
           setNote(e.target.value);
           setJustSaved(false);
         }}
-        rows={6}
+        rows={5}
         placeholder={
           sentiment === "positive"
-            ? "Tell the agent what made this a strong match (comp, team, scope, stack, culture)..."
-            : "Tell the agent why this missed the mark so it adjusts future scoring..."
+            ? "What made this a strong EA match? (1:1 CEO scope, W-2 healthcare, true remote, comp, culture...)"
+            : "Why did this miss the mark? (agency placement, fake remote, 1099, pay too low, wrong exec scope...)"
         }
-        className="min-h-[144px] resize-y bg-background text-xs leading-relaxed"
+        className="min-h-[120px] resize-y bg-background text-xs leading-relaxed"
       />
+
+      {errorMsg && (
+        <p className="text-[11px] text-destructive">{errorMsg}</p>
+      )}
+
+      {dealbreakerProposal && (
+        <div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+          <div className="flex items-start gap-2">
+            <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div className="space-y-1">
+              <p className="font-medium text-foreground">
+                Recurring red flag (×{dealbreakerProposal.evidenceCount})
+              </p>
+              <p className="text-[11px] text-muted-foreground">
+                “{dealbreakerProposal.memorySummary}” has come up{" "}
+                {dealbreakerProposal.evidenceCount} times. Promote to a hard
+                dealbreaker?
+              </p>
+            </div>
+          </div>
+          <div className="flex justify-end gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => setDealbreakerProposal(null)}
+            >
+              Keep soft
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              disabled={promotingRule}
+              onClick={async () => {
+                setPromotingRule(true);
+                try {
+                  await onPromoteDealbreaker(dealbreakerProposal.id);
+                  setDealbreakerProposal(null);
+                } finally {
+                  setPromotingRule(false);
+                }
+              }}
+            >
+              {promotingRule ? "Promoting..." : "Promote to Dealbreaker"}
+            </Button>
+          </div>
+        </div>
+      )}
 
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] text-muted-foreground">
           {justSaved ? (
             <span className="inline-flex items-center gap-1 text-primary">
               <Check className="size-3" strokeWidth={2} />
-              Saved to memory
+              Consolidated into memory
             </span>
           ) : (
-            "Applies on next scan"
+            "Consolidates into Agent Memory"
           )}
         </span>
         <Button
           type="button"
           size="sm"
           variant="secondary"
-          disabled={!canSubmitFeedback}
+          disabled={!canSubmitFeedback || submitting}
           onClick={handleSaveFeedback}
           className="h-7 px-2.5 text-xs"
         >
-          Save to memory
+          {submitting ? "Saving..." : "Save to memory"}
         </Button>
       </div>
 
       {jobFeedback.length > 0 && (
         <div className="space-y-2 border-t border-border/50 pt-4">
           <span className="text-[11px] text-muted-foreground">
-            Memory from this role
+            Active memory rules ({jobFeedback.length})
           </span>
           <div className="space-y-2">
-            {jobFeedback.map((entry) => (
+            {jobFeedback.slice(0, 5).map((entry) => (
               <div key={entry.id} className="text-xs">
                 <div className="flex items-start gap-1.5 text-foreground/90">
                   <span
@@ -315,7 +429,14 @@ function AgentFeedbackPanel({
                         : "bg-destructive"
                     )}
                   />
-                  <span className="leading-snug">{entry.memorySummary}</span>
+                  <span className="flex-1 leading-snug">
+                    {entry.memorySummary}
+                  </span>
+                  {entry.evidenceCount > 1 && (
+                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                      ×{entry.evidenceCount}
+                    </span>
+                  )}
                 </div>
               </div>
             ))}
@@ -328,14 +449,26 @@ function AgentFeedbackPanel({
 
 export function JobSwipeUpDrawer({
   job,
+  persistenceMode,
   onClose,
   onTogglePipeline,
   onDismiss,
   onRestore,
   feedbackEntries,
   onSubmitFeedback,
+  onPromoteDealbreaker,
 }: JobSwipeUpDrawerProps) {
   const open = job !== null;
+  const [enrichState, setEnrichState] = useState<{
+    jobId: string;
+    loading: boolean;
+    message: string | null;
+  } | null>(null);
+  const [promoting, setPromoting] = useState(false);
+
+  const enriching = Boolean(job && enrichState?.jobId === job.id && enrichState.loading);
+  const enrichMessage =
+    job && enrichState?.jobId === job.id ? enrichState.message : null;
 
   useEffect(() => {
     if (!open) return;
@@ -354,9 +487,67 @@ export function JobSwipeUpDrawer({
 
   if (typeof document === "undefined") return null;
 
-  const jobFeedback = job
-    ? feedbackEntries.filter((entry) => entry.jobId === job.id)
-    : [];
+  async function handleEnrichDecisionMakers(currentJob: DiscoveredJob) {
+    if (enriching) return;
+    if (persistenceMode === "demo") {
+      setEnrichState({
+        jobId: currentJob.id,
+        loading: false,
+        message:
+          "Connect Supabase + Exa/Hunter keys in .env.local to enrich decision makers.",
+      });
+      return;
+    }
+
+    setEnrichState({ jobId: currentJob.id, loading: true, message: null });
+    try {
+      const res = await fetch("/api/network/discover", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          company: currentJob.company,
+          companyDomain: currentJob.companyDomain,
+          role: currentJob.title,
+          opportunityId: currentJob.opportunityId ?? undefined,
+          discoveredJobId: currentJob.id,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        contacts?: Array<{ name?: string }>;
+        discoveredCount?: number;
+      };
+      if (!res.ok) {
+        setEnrichState({
+          jobId: currentJob.id,
+          loading: false,
+          message:
+            data.error ?? "Decision-maker enrichment unavailable right now.",
+        });
+      } else {
+        const count =
+          typeof data.discoveredCount === "number"
+            ? data.discoveredCount
+            : Array.isArray(data.contacts)
+              ? data.contacts.length
+              : 0;
+        setEnrichState({
+          jobId: currentJob.id,
+          loading: false,
+          message:
+            count > 0
+              ? `Found ${count} decision maker${count === 1 ? "" : "s"} at ${currentJob.company} — view in Network.`
+              : `Enrichment queued for ${currentJob.company}.`,
+        });
+      }
+    } catch {
+      setEnrichState({
+        jobId: currentJob.id,
+        loading: false,
+        message: "Could not reach /api/network/discover.",
+      });
+    }
+  }
 
   return createPortal(
     <AnimatePresence>
@@ -384,131 +575,279 @@ export function JobSwipeUpDrawer({
             role="dialog"
             aria-modal="true"
             aria-label={`${job.title} at ${job.company}`}
-            className="relative z-10 mx-auto flex max-h-[86vh] w-full max-w-4xl flex-col overflow-hidden rounded-t-xl border-x border-t border-border bg-card text-card-foreground shadow-2xl"
+            className="relative z-10 mx-auto flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-t-xl border-x border-t border-border bg-card text-card-foreground shadow-2xl"
           >
             {/* Subtle handle */}
             <div className="flex justify-center pt-2.5 pb-1">
               <div className="h-1 w-9 rounded-full bg-border" />
             </div>
 
-            {/* Quiet Header */}
-            <div className="flex items-start justify-between gap-4 border-b border-border/60 px-6 pt-2 pb-4">
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
-                  <span className="font-medium text-foreground/90">
-                    {job.company}
-                  </span>
-                  <span className="opacity-40">·</span>
-                  <span>{job.remoteStatus}</span>
-                  <span className="opacity-40">·</span>
-                  <span>{job.location}</span>
-                  <span className="opacity-40">·</span>
-                  <span className="font-mono text-foreground/90 tabular-nums">
-                    ${job.salaryMin}k–${job.salaryMax}k
-                  </span>
-                  <span className="opacity-40">·</span>
-                  <span className="font-mono font-medium text-primary tabular-nums">
-                    {job.matchScore}% match
-                  </span>
-                </div>
+            {/* Header + GTM Action Bar */}
+            <div className="space-y-3 border-b border-border/60 px-6 pt-2 pb-4">
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                    <span className="font-medium text-foreground">
+                      {job.company}
+                    </span>
+                    <span className="opacity-40">·</span>
+                    <span>{job.location}</span>
+                    <span className="opacity-40">·</span>
+                    <span className="font-mono text-foreground/90 tabular-nums">
+                      {formatUsdRange(job.salaryMinUsd, job.salaryMaxUsd)}
+                    </span>
+                    <span className="opacity-40">·</span>
+                    <span className="font-mono font-semibold text-primary tabular-nums">
+                      Priority {job.priorityScore} (F {job.fitScore} · C{" "}
+                      {job.conversionScore})
+                    </span>
+                    {job.sourceKind === "buying_trigger" && (
+                      <span className="inline-flex items-center gap-1 rounded-sm border border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-600 dark:text-violet-400">
+                        <Sparkles className="size-2.5" />
+                        Buying Trigger
+                      </span>
+                    )}
+                  </div>
 
-                <h2 className="font-heading text-lg font-semibold tracking-tight text-foreground">
-                  {job.title}
-                </h2>
-              </div>
+                  <h2 className="font-heading text-lg font-semibold tracking-tight text-foreground">
+                    {job.title}
+                  </h2>
 
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={job.status === "pipeline" ? "secondary" : "default"}
-                  onClick={() => onTogglePipeline(job.id)}
-                  className={cn(
-                    "h-7 gap-1 px-2.5 text-xs",
-                    job.status === "pipeline" &&
-                      "bg-primary/15 text-primary hover:bg-primary/20"
-                  )}
-                >
-                  {job.status === "pipeline" ? (
-                    <>
-                      <Check className="size-3.5" strokeWidth={2} />
-                      In pipeline
-                    </>
-                  ) : (
-                    <>
-                      <Plus className="size-3.5" strokeWidth={1.8} />
-                      Pipeline
-                    </>
-                  )}
-                </Button>
-
-                {job.status === "dismissed" ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-7 gap-1 px-2.5 text-xs"
-                    onClick={() => onRestore(job.id)}
-                  >
-                    <RefreshCcw01 className="size-3" strokeWidth={1.7} />
-                    Restore
-                  </Button>
-                ) : (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
-                    onClick={() => {
-                      onDismiss(job.id);
-                      onClose();
-                    }}
-                  >
-                    Dismiss
-                  </Button>
-                )}
-
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="ghost"
-                  aria-label="Open listing"
-                  className="size-7 text-muted-foreground"
-                  render={
-                    <a
-                      href={job.applyUrl}
-                      target="_blank"
-                      rel="noreferrer"
+                  {/* EA Verification + Affinity Strip */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <CompPill
+                      salaryMinUsd={job.salaryMinUsd}
+                      salaryMaxUsd={job.salaryMaxUsd}
+                      compRawText={job.compRawText}
                     />
-                  }
-                >
-                  <LinkExternal01 className="size-3.5" strokeWidth={1.6} />
-                </Button>
+                    <RemoteVerificationPill
+                      verification={job.remoteVerification}
+                      remoteStatus={job.remoteStatus}
+                    />
+                    <EmploymentHealthcarePill
+                      employmentType={job.employmentType}
+                      healthcareStatus={job.healthcareStatus}
+                      benefitsSummary={job.benefitsSummary}
+                    />
+                    <EmployerKindPill employerKind={job.employerKind} />
+                    <ConnectionTierPill
+                      tier={job.bestConnectionTier}
+                      summary={job.connectionSummary}
+                    />
+                  </div>
+                </div>
 
                 <Button
                   type="button"
                   size="icon-sm"
                   variant="ghost"
                   aria-label="Close"
-                  className="size-7 text-muted-foreground"
+                  className="size-7 shrink-0 text-muted-foreground"
                   onClick={onClose}
                 >
                   <XClose className="size-3.5" strokeWidth={1.7} />
                 </Button>
               </div>
+
+              {/* GTM Action Bar */}
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {job.status === "pipeline" && job.opportunityId ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 gap-1.5 bg-primary/15 px-2.5 text-xs text-primary hover:bg-primary/20"
+                    render={
+                      <Link
+                        href={`/pipeline?card=${encodeURIComponent(job.opportunityId)}`}
+                        onClick={onClose}
+                      />
+                    }
+                  >
+                    <Check className="size-3.5" strokeWidth={2} />
+                    In Pipeline
+                    {job.opportunityCode ? ` (${job.opportunityCode})` : ""}
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={promoting}
+                    onClick={async () => {
+                      setPromoting(true);
+                      try {
+                        await onTogglePipeline(job.id);
+                      } finally {
+                        setPromoting(false);
+                      }
+                    }}
+                    className="h-7 gap-1 px-2.5 text-xs"
+                  >
+                    <Plus className="size-3.5" strokeWidth={1.8} />
+                    {promoting ? "Promoting..." : "Promote to Pipeline"}
+                  </Button>
+                )}
+
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={enriching}
+                  onClick={() => handleEnrichDecisionMakers(job)}
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                >
+                  <Users className="size-3.5" />
+                  {enriching ? "Enriching..." : "Enrich Decision Makers"}
+                </Button>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  render={
+                    <Link
+                      href={
+                        job.opportunityId
+                          ? `/inbox?folder=outbound&opportunity=${encodeURIComponent(job.opportunityId)}`
+                          : `/inbox?folder=outbound&company=${encodeURIComponent(job.company)}`
+                      }
+                      onClick={onClose}
+                    />
+                  }
+                >
+                  <Send className="size-3" />
+                  Open in Outbound Queue
+                </Button>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  render={
+                    <Link
+                      href={`/cover-letters?tab=browser-prompts&job=${encodeURIComponent(job.id)}`}
+                      onClick={onClose}
+                    />
+                  }
+                >
+                  <Copy className="size-3" />
+                  Copy AI Browser Prompt
+                </Button>
+
+                <div className="ml-auto flex items-center gap-1.5">
+                  {job.status === "dismissed" ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 gap-1 px-2.5 text-xs"
+                      onClick={() => onRestore(job.id)}
+                    >
+                      <RefreshCcw01 className="size-3" strokeWidth={1.7} />
+                      Restore
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
+                      onClick={() => {
+                        void onDismiss(job.id);
+                        onClose();
+                      }}
+                    >
+                      Dismiss
+                    </Button>
+                  )}
+
+                  {job.applyUrl && !job.applyUrl.includes("bagchase.local") && (
+                    <Button
+                      type="button"
+                      size="icon-sm"
+                      variant="ghost"
+                      aria-label="Open original listing"
+                      className="size-7 text-muted-foreground"
+                      render={
+                        <a
+                          href={job.applyUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                        />
+                      }
+                    >
+                      <LinkExternal01 className="size-3.5" strokeWidth={1.6} />
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {enrichMessage && (
+                <p className="text-[11px] text-primary">{enrichMessage}</p>
+              )}
             </div>
 
-            {/* Body: Left details & rationale, Right quiet feedback */}
+            {/* Body: Left details & dual-axis score, Right feedback & memory */}
             <div className="quiet-scrollbar grid min-h-0 flex-1 grid-cols-1 divide-y divide-border/60 overflow-y-auto lg:grid-cols-12 lg:divide-x lg:divide-y-0">
-              {/* Left: Rationale & Role Details */}
+              {/* Left Column */}
               <div className="space-y-6 p-6 lg:col-span-7">
+                {/* Dual-Axis Fit × Conversion Breakdown */}
+                <section className="grid grid-cols-1 gap-3 rounded-lg border border-border/60 bg-muted/20 p-4 sm:grid-cols-2">
+                  <div className="space-y-2">
+                    <ScoreBar
+                      label="Job Fit Score"
+                      value={job.fitScore}
+                      tone="primary"
+                    />
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      {job.scoreExplanations.fitSummary || job.agentSummary}
+                    </p>
+                  </div>
+                  <div className="space-y-2">
+                    <ScoreBar
+                      label="Conversion Score"
+                      value={job.conversionScore}
+                      tone="sky"
+                    />
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      {job.scoreExplanations.conversionSummary ||
+                        (job.connectionSummary
+                          ? `Warm path detected: ${job.connectionSummary}`
+                          : "Cold role — click Enrich Decision Makers to uncover warm paths & verified emails.")}
+                    </p>
+                  </div>
+                </section>
+
+                {/* EA Benefits & Comp Detail */}
+                {(job.benefitsSummary || job.compRawText) && (
+                  <section className="space-y-1.5 rounded-lg border border-border/50 bg-background/60 p-3.5 text-xs">
+                    <h3 className="font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
+                      EA Verification Details
+                    </h3>
+                    {job.compRawText && (
+                      <p className="text-foreground/90">
+                        <span className="text-muted-foreground">Raw comp: </span>
+                        <span className="font-mono">{job.compRawText}</span>
+                      </p>
+                    )}
+                    {job.benefitsSummary && (
+                      <p className="text-foreground/85">
+                        <span className="text-muted-foreground">Benefits: </span>
+                        {job.benefitsSummary}
+                      </p>
+                    )}
+                  </section>
+                )}
+
                 {/* Agent Rationale */}
                 <section className="space-y-3">
                   <h3 className="text-xs font-medium text-muted-foreground">
                     Agent rationale
                   </h3>
                   <p className="border-l-2 border-primary/70 pl-3.5 text-[13.5px] leading-relaxed text-foreground/90">
-                    {job.agentRationale}
+                    {job.agentRationale || job.agentSummary}
                   </p>
 
                   <div className="space-y-1.5 pt-1 text-xs">
@@ -530,7 +869,7 @@ export function JobSwipeUpDrawer({
                         className="flex items-start gap-2 text-muted-foreground"
                       >
                         <AlertCircle
-                          className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70"
+                          className="mt-0.5 size-3.5 shrink-0 text-amber-600/80 dark:text-amber-400/80"
                           strokeWidth={1.7}
                         />
                         <span>{item}</span>
@@ -540,27 +879,29 @@ export function JobSwipeUpDrawer({
 
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-2 text-xs text-muted-foreground">
                     <Link
-                      href={bagchaseHref.resumes({
-                        tab: "tailor",
-                        role: resolveCanonicalRoleId(job),
-                      })}
+                      href={
+                        job.opportunityId
+                          ? `/resumes?tab=tailor&opportunity=${encodeURIComponent(job.opportunityId)}`
+                          : `/resumes?tab=tailor&job=${encodeURIComponent(job.id)}`
+                      }
                       onClick={onClose}
                       className="inline-flex items-center gap-1.5 text-muted-foreground transition-colors hover:text-primary"
                     >
                       <File02 className="size-3.5 shrink-0" strokeWidth={1.6} />
                       <span className="text-foreground/85 underline decoration-border underline-offset-4 transition-colors hover:text-primary hover:decoration-primary/60">
-                        {job.recommendedResume}
+                        Tailor {job.recommendedResume}
                       </span>
                     </Link>
                     <Link
-                      href={bagchaseHref.network({ company: job.company })}
+                      href={`/network?company=${encodeURIComponent(job.company)}`}
                       onClick={onClose}
                       className="inline-flex items-center gap-1.5 text-muted-foreground transition-colors hover:text-primary"
                     >
                       <Share07 className="size-3.5 shrink-0" strokeWidth={1.6} />
                       <span className="text-foreground/85 underline decoration-border underline-offset-4 transition-colors hover:text-primary hover:decoration-primary/60">
-                        {job.warmPathHighlight ??
-                          `${job.warmPathsCount} warm paths`}
+                        {job.connectionSummary
+                          ? job.connectionSummary
+                          : `Search ${job.company} in Network`}
                       </span>
                     </Link>
                   </div>
@@ -568,42 +909,48 @@ export function JobSwipeUpDrawer({
 
                 {/* Role Details */}
                 <section className="space-y-4 border-t border-border/50 pt-5">
-                  <div className="space-y-1.5">
-                    <h3 className="text-xs font-medium text-muted-foreground">
-                      Overview
-                    </h3>
-                    <p className="text-[13.5px] leading-relaxed text-foreground/85">
-                      {job.description}
-                    </p>
-                  </div>
+                  {job.description && (
+                    <div className="space-y-1.5">
+                      <h3 className="text-xs font-medium text-muted-foreground">
+                        Overview
+                      </h3>
+                      <p className="whitespace-pre-line text-[13px] leading-relaxed text-foreground/85">
+                        {job.description.slice(0, 2400)}
+                      </p>
+                    </div>
+                  )}
 
-                  <div className="space-y-1.5">
-                    <h3 className="text-xs font-medium text-muted-foreground">
-                      Responsibilities
-                    </h3>
-                    <ul className="space-y-1 text-[13px] leading-relaxed text-foreground/80">
-                      {job.responsibilities.map((item) => (
-                        <li key={item} className="flex gap-2">
-                          <span className="text-muted-foreground/50">–</span>
-                          <span>{item}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
+                  {job.responsibilities.length > 0 && (
+                    <div className="space-y-1.5">
+                      <h3 className="text-xs font-medium text-muted-foreground">
+                        Responsibilities
+                      </h3>
+                      <ul className="space-y-1 text-[13px] leading-relaxed text-foreground/80">
+                        {job.responsibilities.map((item) => (
+                          <li key={item} className="flex gap-2">
+                            <span className="text-muted-foreground/50">–</span>
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
 
-                  <div className="space-y-1.5">
-                    <h3 className="text-xs font-medium text-muted-foreground">
-                      Requirements
-                    </h3>
-                    <ul className="space-y-1 text-[13px] leading-relaxed text-foreground/80">
-                      {job.requirements.map((item) => (
-                        <li key={item} className="flex gap-2">
-                          <span className="text-muted-foreground/50">–</span>
-                          <span>{item}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
+                  {job.requirements.length > 0 && (
+                    <div className="space-y-1.5">
+                      <h3 className="text-xs font-medium text-muted-foreground">
+                        Requirements
+                      </h3>
+                      <ul className="space-y-1 text-[13px] leading-relaxed text-foreground/80">
+                        {job.requirements.map((item) => (
+                          <li key={item} className="flex gap-2">
+                            <span className="text-muted-foreground/50">–</span>
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
 
                   <p className="pt-1 font-mono text-[11px] text-muted-foreground/70">
                     {job.skills.join(" · ")} · Found {job.discoveredAgo} via{" "}
@@ -612,12 +959,13 @@ export function JobSwipeUpDrawer({
                 </section>
               </div>
 
-              {/* Right: Keyed per job so fit score resets cleanly */}
+              {/* Right Column: Feedback & Memory Consolidation */}
               <AgentFeedbackPanel
                 key={job.id}
                 job={job}
-                jobFeedback={jobFeedback}
+                jobFeedback={feedbackEntries}
                 onSubmitFeedback={onSubmitFeedback}
+                onPromoteDealbreaker={onPromoteDealbreaker}
               />
             </div>
           </motion.div>

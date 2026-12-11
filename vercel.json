@@ -1,0 +1,45 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "crons": [
+    {
+      "path": "/api/cron/dispatch-scheduled",
+      "schedule": "*/2 * * * *"
+    },
+    {
+      "path": "/api/cron/gmail-sync",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/follow-up-nudges",
+      "schedule": "0 * * * *"
+    },
+    {
+      "path": "/api/cron/morning-brief",
+      "schedule": "0 * * * *"
+    },
+    {
+      "path": "/api/cron/activity-rollup",
+      "schedule": "15 * * * *"
+    },
+    {
+      "path": "/api/cron/discover-jobs",
+      "schedule": "0 */6 * * *"
+    },
+    {
+      "path": "/api/cron/prepare-outbound",
+      "schedule": "20 */6 * * *"
+    },
+    {
+      "path": "/api/cron/stale-pipeline-check",
+      "schedule": "30 */6 * * *"
+    },
+    {
+      "path": "/api/cron/goal-snapshots",
+      "schedule": "5 0 * * *"
+    },
+    {
+      "path": "/api/cron/cleanup-storage",
+      "schedule": "0 4 * * 0"
+    }
+  ]
+}

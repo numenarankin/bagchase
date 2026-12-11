@@ -1,453 +1,62 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { motion, useReducedMotion } from "framer-motion";
-import { ArrowUp, XClose } from "@untitledui/icons";
-import { ArrowRight, RotateCcw } from "lucide-react";
+import { ArrowUp, Loading01, XClose } from "@untitledui/icons";
+import {
+  AlertCircle,
+  ArrowRight,
+  RotateCcw,
+  Square,
+  Wrench,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { ActionProposalCard } from "@/components/ai/action-proposal-card";
+import { ModelPicker } from "@/components/ai/model-picker";
+import { OrionMarkdown } from "@/components/ai/orion-markdown";
+import { consumeOrionSseStream } from "@/components/ai/orion-sse";
 import { SparkleIcon } from "@/components/ai/sparkle-icon";
 import { useAiDrawer } from "@/components/ai/ai-drawer-context";
+import type {
+  DrawerContextPayload,
+  OrionActionProposal,
+  OrionChatMessage,
+} from "@/components/ai/orion-types";
 import {
-  CANDIDATE_PROFILE,
-  CANONICAL_OPPORTUNITIES,
-  CANONICAL_RESUME_VARIANTS,
-  bagchaseHref,
-  type CanonicalOpportunityRef,
-} from "@/lib/bagchase/canonical";
+  DEFAULT_MODEL_CHOICE,
+  type ModelChoice,
+} from "@/lib/ai/model-choice";
 
-interface DrawerDeepLink {
-  label: string;
-  href: string;
+function fallbackRouteLabel(pathname: string): string {
+  if (pathname === "/") return "Dashboard";
+  if (pathname.startsWith("/pipeline")) return "Pipeline";
+  if (pathname.startsWith("/inbox")) return "Inbox";
+  if (pathname.startsWith("/jobs")) return "Jobs";
+  if (pathname.startsWith("/resumes")) return "Resumes";
+  if (pathname.startsWith("/network")) return "Network";
+  if (pathname.startsWith("/goals")) return "Goals";
+  if (pathname.startsWith("/cover-letters")) return "Cover Letters";
+  if (pathname.startsWith("/config")) return "Config";
+  if (pathname.startsWith("/settings")) return "Settings";
+  if (pathname.startsWith("/orion")) return "Orion";
+  return "Workspace";
 }
 
-interface DrawerMessage {
-  id: string;
-  role: "user" | "assistant";
-  text: string;
-  deepLink?: DrawerDeepLink;
-  createdAt: number;
-}
-
-interface RouteContextConfig {
-  label: string;
-  summary: string;
-  prompts: readonly [string, string, string];
-}
-
-function getRouteContext(pathname: string): RouteContextConfig {
-  if (pathname === "/") {
-    return {
-      label: "Dashboard",
-      summary:
-        "1 active offer, 4 interview loops, and 8/10 weekly applications logged.",
-      prompts: [
-        "Summarize today's priorities",
-        "Triage overnight jobs",
-        "Check weekly quota pace",
-      ],
-    };
-  }
-  if (pathname.startsWith("/pipeline")) {
-    return {
-      label: "Pipeline",
-      summary:
-        "Tracking 8 canonical roles across Applied, Outreach, Interviewing, and Offer.",
-      prompts: [
-        "Find stalled cards",
-        "Draft overdue follow-ups",
-        "Compare Stripe vs Anthropic",
-      ],
-    };
-  }
-  if (pathname.startsWith("/inbox")) {
-    return {
-      label: "Inbox",
-      summary:
-        "6 active recruiter threads synced to alex.rivera@gmail.com.",
-      prompts: [
-        "Draft reply to Stripe offer",
-        "Find threads awaiting reply",
-        "Summarize Anthropic loop",
-      ],
-    };
-  }
-  if (pathname.startsWith("/resumes")) {
-    return {
-      label: "Resumes",
-      summary: `${CANONICAL_RESUME_VARIANTS.length} canonical variants ready · Default: ${CANDIDATE_PROFILE.defaultResumeVariant}.`,
-      prompts: [
-        "Suggest tweaks for Anthropic",
-        "Audit Staff Systems gaps",
-        "Compare resume variants",
-      ],
-    };
-  }
-  if (pathname.startsWith("/jobs")) {
-    return {
-      label: "Jobs",
-      summary: `Scoring roles against $${Math.round(CANDIDATE_PROFILE.compFloor / 1000)}k floor · ${CANDIDATE_PROFILE.preferredWorkMode}.`,
-      prompts: [
-        "Rank top overnight matches",
-        "Check Cursor & Vercel fit",
-        "Filter roles ≥ $230k",
-      ],
-    };
-  }
-  if (pathname.startsWith("/network")) {
-    return {
-      label: "Network",
-      summary:
-        "Warm bridges mapped for Stripe, Anthropic, Linear, Cursor, and Vercel.",
-      prompts: [
-        "Find warm intros at Cursor",
-        "Draft check-in to Derek Sato",
-        "List bridges for Vercel",
-      ],
-    };
-  }
-  if (pathname.startsWith("/goals")) {
-    return {
-      label: "Goals",
-      summary:
-        "Weekly application quota at 8/10 with 93% follow-up adherence.",
-      prompts: [
-        "Check weekly quota pace",
-        "Identify biggest goal gap",
-        "Suggest next 2 actions",
-      ],
-    };
-  }
-  if (pathname.startsWith("/cover-letters")) {
-    return {
-      label: "Cover Letters",
-      summary:
-        "Voice mirroring calibrated to direct, systems-oriented engineering prose.",
-      prompts: [
-        "Draft note for Anthropic",
-        "Match my voice for Stripe",
-        "Tighten Vercel intro hook",
-      ],
-    };
-  }
-  if (pathname.startsWith("/settings")) {
-    return {
-      label: "Settings",
-      summary:
-        "Gmail, LinkedIn warm-path discovery, and human-in-the-loop guardrails active.",
-      prompts: [
-        "Review autonomy rules",
-        "Check Gmail & LinkedIn sync",
-        "Audit comp floor filter",
-      ],
-    };
-  }
-  if (pathname.startsWith("/orion")) {
-    return {
-      label: "Orion",
-      summary:
-        "Quick sidekick synced with your full BagChase workspace.",
-      prompts: [
-        "Summarize today's priorities",
-        "Compare Stripe vs Anthropic",
-        "Find warm intros at Cursor",
-      ],
-    };
-  }
-  return {
-    label: "Workspace",
-    summary:
-      "Grounded in your active BagChase pipeline, inbox, and resume variants.",
-    prompts: [
-      "Summarize today's priorities",
-      "Find stalled cards",
-      "Compare Stripe vs Anthropic",
-    ],
-  };
-}
-
-function findOpp(company: string): CanonicalOpportunityRef | undefined {
-  return CANONICAL_OPPORTUNITIES.find(
-    (o) => o.company.toLowerCase() === company.toLowerCase()
-  );
-}
-
-function buildSidekickReply(
-  prompt: string,
-  pathname: string
-): { text: string; deepLink?: DrawerDeepLink } {
-  const q = prompt.toLowerCase();
-  const stripe = findOpp("Stripe");
-  const anthropic = findOpp("Anthropic");
-  const ramp = findOpp("Ramp");
-  const cursor = findOpp("Cursor");
-  const vercel = findOpp("Vercel");
-  const figma = findOpp("Figma");
-
-  if (q.includes("compare") && q.includes("stripe") && q.includes("anthropic")) {
-    return {
-      text: [
-        `Stripe (${stripe?.code}) · Offer · ${stripe?.compRange} · ${stripe?.matchScore}% match`,
-        `Role: ${stripe?.role}. Strongest near-term leverage with ${stripe?.primaryContact}.`,
-        "",
-        `Anthropic (${anthropic?.code}) · Interviewing · ${anthropic?.compRange} · ${anthropic?.matchScore}% match`,
-        `Role: ${anthropic?.role}. Higher ceiling (+$10k) and top fit score; final loop Friday with ${anthropic?.primaryContact}.`,
-        "",
-        "Recommendation: Ask Lauren Cho for a 5-day buffer so Anthropic's loop finishes before you countersign.",
-      ].join("\n"),
-      deepLink: {
-        label: "Inspect Anthropic in Pipeline",
-        href: bagchaseHref.pipeline("opp-anthropic"),
-      },
-    };
-  }
-
-  if (q.includes("stalled")) {
-    return {
-      text: [
-        "2 cards need attention:",
-        `• ${ramp?.company} (${ramp?.code} · ${ramp?.stage}) — Thread with ${ramp?.primaryContact} is snoozed; follow up before it cools.`,
-        `• ${figma?.company} (${figma?.code} · ${figma?.stage}) — Applied with no recruiter touchpoint yet; send a warm nudge to ${figma?.primaryContact}.`,
-      ].join("\n"),
-      deepLink: {
-        label: "Open Ramp in Pipeline",
-        href: bagchaseHref.pipeline("opp-ramp"),
-      },
-    };
-  }
-
-  if (q.includes("overdue") || q.includes("awaiting reply") || q.includes("follow-up")) {
-    return {
-      text: [
-        "3 threads awaiting your reply:",
-        `1. Stripe — ${stripe?.primaryContact} (${stripe?.compRange} offer terms)`,
-        `2. Anthropic — ${anthropic?.primaryContact} (Friday final loop logistics)`,
-        `3. Ramp — ${ramp?.primaryContact} (snoozed interview follow-up)`,
-        "",
-        "Priority: reply to Lauren Cho first, then clear Ramp's snoozed thread.",
-      ].join("\n"),
-      deepLink: {
-        label: "Open Ramp thread in Inbox",
-        href: bagchaseHref.inbox({
-          thread: ramp?.threadId,
-          opportunity: ramp?.id,
-        }),
-      },
-    };
-  }
-
-  if (q.includes("stripe") && (q.includes("offer") || q.includes("reply") || q.includes("draft"))) {
-    return {
-      text: [
-        `Draft angle for ${stripe?.primaryContact} (${stripe?.primaryEmail}):`,
-        `"Hi Lauren — excited about the Billing UI scope and team. I'm finishing one final Staff loop Friday and would love until Tuesday to confirm. Based on scope and market benchmarks, I'm targeting $270k base with standard Staff equity."`,
-      ].join("\n"),
-      deepLink: {
-        label: "Open Stripe thread in Inbox",
-        href: bagchaseHref.inbox({
-          thread: stripe?.threadId,
-          opportunity: stripe?.id,
-        }),
-      },
-    };
-  }
-
-  if (q.includes("anthropic") && (q.includes("tweak") || q.includes("resume"))) {
-    return {
-      text: [
-        "3 high-impact tweaks for Anthropic (Staff Product Engineer · 96% match):",
-        "• Quantify streaming UI latency & multi-turn state architecture in your top role.",
-        "• Surface eval harness / human-in-the-loop review workflows.",
-        "• Trim legacy infra bullets so Staff Systems v3.2 stays single-page.",
-      ].join("\n"),
-      deepLink: {
-        label: "Tailor for Anthropic",
-        href: bagchaseHref.resumes({
-          tab: "tailor",
-          role: anthropic?.resumeRoleId,
-        }),
-      },
-    };
-  }
-
-  if (q.includes("anthropic") && (q.includes("loop") || q.includes("derek") || q.includes("check-in"))) {
-    return {
-      text: [
-        `Anthropic (${anthropic?.code}) · ${anthropic?.role} · ${anthropic?.compRange}`,
-        `Recruiter: ${anthropic?.primaryContact} (${anthropic?.primaryEmail}).`,
-        "Friday loop covers product systems architecture, live UI decomposition, and cross-functional calibration. Confirm panel focus areas with Derek today.",
-      ].join("\n"),
-      deepLink: {
-        label: "Open Anthropic thread",
-        href: bagchaseHref.inbox({
-          thread: anthropic?.threadId,
-          opportunity: anthropic?.id,
-        }),
-      },
-    };
-  }
-
-  if (q.includes("cursor")) {
-    return {
-      text: [
-        `Cursor (${cursor?.code}) · ${cursor?.role} · ${cursor?.compRange} · ${cursor?.matchScore}% match`,
-        `Primary contact: ${cursor?.primaryContact} (${cursor?.primaryEmail}).`,
-        "Best path: pair AI Product Engineer v2.4 with a short Agent UX note referencing your streaming editor experience.",
-      ].join("\n"),
-      deepLink: {
-        label: "Explore Cursor in Network",
-        href: bagchaseHref.network({ company: "Cursor" }),
-      },
-    };
-  }
-
-  if (q.includes("vercel")) {
-    return {
-      text: [
-        `Vercel (${vercel?.code}) · ${vercel?.role} · ${vercel?.compRange} · ${vercel?.matchScore}% match`,
-        `Contact: ${vercel?.primaryContact} (${vercel?.primaryEmail}).`,
-        "Draft thread is queued in Inbox. Keep the hook to 2 sentences focused on DX latency and component ergonomics.",
-      ].join("\n"),
-      deepLink: {
-        label: "Open Vercel draft",
-        href: bagchaseHref.inbox({
-          thread: vercel?.threadId,
-          opportunity: vercel?.id,
-        }),
-      },
-    };
-  }
-
-  if (q.includes("quota") || q.includes("pace") || q.includes("goal")) {
-    return {
-      text: [
-        "Weekly pace snapshot:",
-        "• Applications: 8 / 10 (on track — 2 remaining)",
-        "• Follow-up adherence: 93%",
-        `• Comp floor: $${Math.round(CANDIDATE_PROFILE.compFloor / 1000)}k · ${CANDIDATE_PROFILE.preferredWorkMode}`,
-        "",
-        "Fastest win: convert Cursor (BC-106) and Vercel (BC-109) from Outreach to active loops.",
-      ].join("\n"),
-      deepLink: {
-        label: "Open Goals ledger",
-        href: bagchaseHref.goals(),
-      },
-    };
-  }
-
-  if (q.includes("triage") || q.includes("overnight") || q.includes("rank") || q.includes("230k")) {
-    const topRoles = [...CANONICAL_OPPORTUNITIES]
-      .sort((a, b) => b.matchScore - a.matchScore)
-      .slice(0, 4);
-    return {
-      text: [
-        `Top matches above your $${Math.round(CANDIDATE_PROFILE.compFloor / 1000)}k floor:`,
-        ...topRoles.map(
-          (o) => `• ${o.company} — ${o.role} (${o.matchScore}% · ${o.compRange})`
-        ),
-      ].join("\n"),
-      deepLink: {
-        label: "Review in Jobs",
-        href: bagchaseHref.jobs(),
-      },
-    };
-  }
-
-  if (q.includes("resume") || q.includes("variant") || q.includes("gap")) {
-    return {
-      text: [
-        "Active resume variants:",
-        ...CANONICAL_RESUME_VARIANTS.map(
-          (v) => `• ${v.name} (${v.version})${v.isDefault ? " · Default" : ""}`
-        ),
-        "",
-        "Use AI Product v2.4 for Anthropic & Cursor; keep Staff Systems v3.2 for Stripe & Linear.",
-      ].join("\n"),
-      deepLink: {
-        label: "Open Resumes",
-        href: bagchaseHref.resumes({ tab: "variants" }),
-      },
-    };
-  }
-
-  if (q.includes("voice") || q.includes("cover letter") || q.includes("note for anthropic")) {
-    return {
-      text: [
-        "Voice profile: concise, concrete metrics, zero buzzwords.",
-        `Ready to load tailored drafts for Anthropic (${anthropic?.coverLetterJobId}) or Stripe (${stripe?.coverLetterJobId}).`,
-      ].join("\n"),
-      deepLink: {
-        label: "Open Cover Letters",
-        href: bagchaseHref.coverLetters({
-          job: q.includes("stripe")
-            ? stripe?.coverLetterJobId
-            : anthropic?.coverLetterJobId,
-        }),
-      },
-    };
-  }
-
-  if (q.includes("autonomy") || q.includes("gmail") || q.includes("sync") || q.includes("comp floor")) {
-    return {
-      text: [
-        `Profile: ${CANDIDATE_PROFILE.name} · $${Math.round(CANDIDATE_PROFILE.compFloor / 1000)}k floor · ${CANDIDATE_PROFILE.preferredWorkMode}.`,
-        "Recommended guardrails: Ask before acting on Gmail replies & Kanban stage moves; Auto-run overnight job scoring.",
-      ].join("\n"),
-      deepLink: {
-        label: "Open Autonomy settings",
-        href: bagchaseHref.settings("autonomy"),
-      },
-    };
-  }
-
-  if (q.includes("priorities") || q.includes("next 2 actions")) {
-    return {
-      text: [
-        "Today's top 3 priorities:",
-        `1. Negotiate Stripe offer (${stripe?.compRange}) with ${stripe?.primaryContact}.`,
-        `2. Prep Friday's Anthropic final loop (${anthropic?.matchScore}% match, ${anthropic?.primaryContact}).`,
-        `3. Unblock snoozed Ramp thread (${ramp?.primaryContact}) to keep 93% adherence.`,
-      ].join("\n"),
-      deepLink: {
-        label: "Open Pipeline",
-        href: bagchaseHref.pipeline(),
-      },
-    };
-  }
-
-  // Match any canonical company mentioned in free-form input
-  const mentioned = CANONICAL_OPPORTUNITIES.find((o) =>
-    q.includes(o.company.toLowerCase())
-  );
-  if (mentioned) {
-    return {
-      text: [
-        `${mentioned.company} (${mentioned.code}) · ${mentioned.stage}`,
-        `${mentioned.role} · ${mentioned.compRange} · ${mentioned.matchScore}% match.`,
-        `Primary contact: ${mentioned.primaryContact} (${mentioned.primaryEmail}).`,
-      ].join("\n"),
-      deepLink: {
-        label: `Inspect ${mentioned.company} in Pipeline`,
-        href: bagchaseHref.pipeline(mentioned.id),
-      },
-    };
-  }
-
-  // Fallback grounded in active route
-  const ctx = getRouteContext(pathname);
-  return {
-    text: [
-      `Checked ${ctx.label} context for ${CANDIDATE_PROFILE.name}:`,
-      `You have ${CANONICAL_OPPORTUNITIES.length} active roles (1 Offer at Stripe, 4 Interviewing led by Anthropic at 96% match). Ask me to compare offers, draft a reply, or find stalled cards.`,
-    ].join("\n"),
-    deepLink: {
-      label: "Open full Orion workspace",
-      href: "/orion",
-    },
-  };
-}
+const DEFAULT_FALLBACK_PROMPTS: [string, string, string] = [
+  "Triage my overnight remote EA matches",
+  "Draft outreach for my highest-conversion role",
+  "Review my Dream Job rubric & memory rules",
+];
 
 function formatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], {
@@ -456,58 +65,413 @@ function formatTime(ts: number): string {
   });
 }
 
-function OrionSidekickPanel({ onClose }: { onClose: () => void }) {
+function DrawerSearchParamsReader({
+  onChange,
+}: {
+  onChange: (queryString: string) => void;
+}) {
+  const searchParams = useSearchParams();
+  const key = useMemo(() => {
+    const picked = new URLSearchParams();
+    for (const param of ["card", "job", "thread", "contact", "variant"]) {
+      const v = searchParams.get(param);
+      if (v) picked.set(param, v);
+    }
+    return picked.toString();
+  }, [searchParams]);
+
+  useEffect(() => {
+    onChange(key);
+  }, [key, onChange]);
+
+  return null;
+}
+
+function OrionSidekickPanel({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: () => void;
+}) {
   const pathname = usePathname() || "/";
   const prefersReducedMotion = useReducedMotion();
-  const routeContext = getRouteContext(pathname);
 
-  const [messages, setMessages] = useState<DrawerMessage[]>([]);
+  const [entityQuery, setEntityQuery] = useState("");
+  const [contextData, setContextData] = useState<DrawerContextPayload | null>(
+    null
+  );
+  const [contextStatus, setContextStatus] = useState<
+    "idle" | "loading" | "ready" | "unauthenticated" | "unconfigured" | "error"
+  >("idle");
+  const [messages, setMessages] = useState<OrionChatMessage[]>([]);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [modelChoice, setModelChoice] =
+    useState<ModelChoice>(DEFAULT_MODEL_CHOICE);
   const [input, setInput] = useState("");
+  const [streaming, setStreaming] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [resolvingProposalIds, setResolvingProposalIds] = useState<Set<string>>(
+    () => new Set()
+  );
+
   const seqRef = useRef(1);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const hydratedMessagesOnceRef = useRef(false);
+
+  // Lazily fetch live drawer context only when drawer is open
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+
+    const loadContext = async () => {
+      setContextStatus("loading");
+      try {
+        const params = new URLSearchParams(entityQuery);
+        params.set("pathname", pathname);
+        const res = await fetch(
+          `/api/ai/drawer/context?${params.toString()}`,
+          { cache: "no-store" }
+        );
+
+        if (cancelled) return;
+
+        if (res.status === 503) {
+          setContextStatus("unconfigured");
+          return;
+        }
+        if (res.status === 401) {
+          setContextStatus("unauthenticated");
+          return;
+        }
+        if (!res.ok) {
+          setContextStatus("error");
+          return;
+        }
+
+        const payload = (await res.json()) as DrawerContextPayload;
+        if (cancelled) return;
+
+        setContextData(payload);
+        setContextStatus("ready");
+
+        if (!hydratedMessagesOnceRef.current) {
+          hydratedMessagesOnceRef.current = true;
+          setConversationId(payload.conversationId);
+          setModelChoice(payload.modelChoice ?? DEFAULT_MODEL_CHOICE);
+          setMessages(payload.messages ?? []);
+        }
+      } catch {
+        if (!cancelled) setContextStatus("error");
+      }
+    };
+
+    void loadContext();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, pathname, entityQuery]);
 
   useEffect(() => {
     const el = scrollerRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages]);
 
-  const submitPrompt = useCallback(
-    (rawText: string) => {
-      const text = rawText.trim();
-      if (!text) return;
-      const now = Date.now();
-      const reply = buildSidekickReply(text, pathname);
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
-      const userMsg: DrawerMessage = {
-        id: `sidekick-${seqRef.current++}`,
+  const routeLabel = contextData?.routeLabel ?? fallbackRouteLabel(pathname);
+  const routeSummary =
+    contextData?.summary ??
+    (contextStatus === "unconfigured"
+      ? "Connect Supabase & OpenRouter keys in .env.local to activate live workspace grounding."
+      : contextStatus === "unauthenticated"
+        ? "Sign in to ground Orion in your live pipeline, inbox, and Dream Job rubric."
+        : "Grounded in your live BagChase pipeline, inbox, and Dream Job rubric.");
+  const quickPrompts = contextData?.prompts ?? DEFAULT_FALLBACK_PROMPTS;
+
+  const handleStop = useCallback(() => {
+    abortRef.current?.abort();
+    setStreaming(false);
+  }, []);
+
+  const handleReset = useCallback(async () => {
+    if (streaming) {
+      abortRef.current?.abort();
+      setStreaming(false);
+    }
+    setResetting(true);
+    try {
+      const res = await fetch("/api/ai/drawer/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pathname, modelChoice }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { conversationId?: string };
+        setConversationId(data.conversationId ?? null);
+      } else {
+        setConversationId(null);
+      }
+    } catch {
+      setConversationId(null);
+    } finally {
+      setMessages([]);
+      setResetting(false);
+    }
+  }, [modelChoice, pathname, streaming]);
+
+  const submitPrompt = useCallback(
+    async (rawText: string) => {
+      const text = rawText.trim();
+      if (!text || streaming) return;
+
+      const now = Date.now();
+      const tempUserId = `sidekick-u-${seqRef.current++}`;
+      const tempAsstId = `sidekick-a-${seqRef.current++}`;
+      let currentAsstId = tempAsstId;
+
+      const userMsg: OrionChatMessage = {
+        id: tempUserId,
         role: "user",
         text,
+        modelChoice,
+        status: "complete",
         createdAt: now,
       };
-      const assistantMsg: DrawerMessage = {
-        id: `sidekick-${seqRef.current++}`,
+      const asstMsg: OrionChatMessage = {
+        id: tempAsstId,
         role: "assistant",
-        text: reply.text,
-        deepLink: reply.deepLink,
+        text: "",
+        modelChoice,
+        toolCalls: [],
+        proposals: [],
+        status: "streaming",
         createdAt: now + 1,
       };
 
-      setMessages((prev) => [...prev, userMsg, assistantMsg]);
+      setMessages((prev) => [...prev, userMsg, asstMsg]);
       setInput("");
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setStreaming(true);
+
+      const updateAssistant = (
+        updater: (m: OrionChatMessage) => OrionChatMessage
+      ) => {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === currentAsstId ? updater(m) : m))
+        );
+      };
+
+      const fullRouteContext = entityQuery
+        ? `${pathname}?${entityQuery}`
+        : pathname;
+
+      const focusedContextItems =
+        contextData?.focusedEntity &&
+        (contextData.focusedEntity.kind === "opportunity" ||
+          contextData.focusedEntity.kind === "resume")
+          ? [
+              {
+                id: contextData.focusedEntity.id,
+                kind: contextData.focusedEntity.kind as "opportunity" | "resume",
+              },
+            ]
+          : [];
+
+      try {
+        const res = await fetch("/api/ai/drawer/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            text,
+            pathname,
+            routeContext: fullRouteContext,
+            conversationId,
+            modelChoice,
+            contextItems: focusedContextItems,
+          }),
+        });
+
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          updateAssistant((m) => ({
+            ...m,
+            status: "error",
+            errorMessage:
+              errBody.error ??
+              `Request failed (${res.status}). Check your configuration.`,
+          }));
+          return;
+        }
+
+        await consumeOrionSseStream(res, {
+          onMeta: (meta) => {
+            const prevAsstId = currentAsstId;
+            currentAsstId = meta.assistantMessageId;
+            setConversationId(meta.conversationId);
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (m.id === tempUserId) return { ...m, id: meta.userMessageId };
+                if (m.id === prevAsstId) {
+                  return {
+                    ...m,
+                    id: meta.assistantMessageId,
+                    modelId: meta.modelId,
+                  };
+                }
+                return m;
+              })
+            );
+          },
+          onTextDelta: (delta) => {
+            updateAssistant((m) => ({ ...m, text: m.text + delta }));
+          },
+          onToolStart: (tool) => {
+            updateAssistant((m) => ({
+              ...m,
+              toolCalls: [
+                ...(m.toolCalls ?? []),
+                {
+                  toolCallId: tool.toolCallId,
+                  name: tool.name,
+                  label: tool.label,
+                  status: "running",
+                },
+              ],
+            }));
+          },
+          onToolEnd: (tool) => {
+            updateAssistant((m) => ({
+              ...m,
+              toolCalls: (m.toolCalls ?? []).map((t) =>
+                t.toolCallId === tool.toolCallId
+                  ? { ...t, status: tool.status }
+                  : t
+              ),
+            }));
+          },
+          onProposalCreated: (proposal) => {
+            updateAssistant((m) => {
+              const existing = m.proposals ?? [];
+              if (existing.some((p) => p.id === proposal.id)) return m;
+              return { ...m, proposals: [...existing, proposal] };
+            });
+          },
+          onDeepLink: (link) => {
+            updateAssistant((m) => ({ ...m, deepLink: link }));
+          },
+          onError: (err) => {
+            updateAssistant((m) => ({
+              ...m,
+              status: "error",
+              errorMessage: err.message,
+            }));
+          },
+          onDone: (done) => {
+            updateAssistant((m) => ({
+              ...m,
+              status: m.status === "error" ? "error" : done.status,
+            }));
+          },
+        });
+      } catch (err) {
+        if (controller.signal.aborted) {
+          updateAssistant((m) => ({ ...m, status: "aborted" }));
+        } else {
+          updateAssistant((m) => ({
+            ...m,
+            status: "error",
+            errorMessage:
+              err instanceof Error
+                ? err.message
+                : "Connection interrupted while streaming.",
+          }));
+        }
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+        setStreaming(false);
+      }
     },
-    [pathname]
+    [
+      contextData?.focusedEntity,
+      conversationId,
+      entityQuery,
+      modelChoice,
+      pathname,
+      streaming,
+    ]
   );
 
-  const canSend = input.trim().length > 0;
-  const offerCount = CANONICAL_OPPORTUNITIES.filter(
-    (o) => o.stage === "Offer"
-  ).length;
-  const interviewingCount = CANONICAL_OPPORTUNITIES.filter(
-    (o) => o.stage === "Interviewing"
-  ).length;
+  const handleResolveProposal = useCallback(
+    async (
+      messageId: string,
+      proposalId: string,
+      targetStatus: "approved" | "dismissed" | "pending"
+    ) => {
+      setResolvingProposalIds((prev) => {
+        const next = new Set(prev);
+        next.add(proposalId);
+        return next;
+      });
+
+      try {
+        const res = await fetch(`/api/ai/proposals/${proposalId}/resolve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: targetStatus }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          proposal?: OrionActionProposal;
+          error?: string;
+        };
+
+        if (data.proposal) {
+          const updatedProposal = data.proposal;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    proposals: (m.proposals ?? []).map((p) =>
+                      p.id === proposalId ? updatedProposal : p
+                    ),
+                  }
+                : m
+            )
+          );
+        }
+      } finally {
+        setResolvingProposalIds((prev) => {
+          const next = new Set(prev);
+          next.delete(proposalId);
+          return next;
+        });
+      }
+    },
+    []
+  );
+
+  const canSend = input.trim().length > 0 && !streaming;
+  const fullOrionHref = conversationId
+    ? `/orion?conversation=${conversationId}`
+    : "/orion";
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
+      <Suspense fallback={null}>
+        <DrawerSearchParamsReader onChange={setEntityQuery} />
+      </Suspense>
+
       <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border px-3.5">
         <div className="flex min-w-0 items-center gap-2">
           <SparkleIcon className="size-3.5 shrink-0 text-primary" />
@@ -518,7 +482,7 @@ function OrionSidekickPanel({ onClose }: { onClose: () => void }) {
 
         <div className="flex items-center gap-2">
           <Link
-            href="/orion"
+            href={fullOrionHref}
             onClick={onClose}
             className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground transition-colors hover:text-primary"
           >
@@ -541,16 +505,21 @@ function OrionSidekickPanel({ onClose }: { onClose: () => void }) {
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-3.5 py-2">
         <span className="inline-flex items-center gap-1.5 rounded-sm border border-primary/25 bg-primary/[0.07] px-2 py-0.5 font-mono text-[10px] tracking-wide text-foreground">
           <span className="size-1.5 rounded-full bg-primary" aria-hidden />
-          Context · {routeContext.label}
+          Context · {routeLabel}
         </span>
 
         {messages.length > 0 && (
           <button
             type="button"
-            onClick={() => setMessages([])}
-            className="inline-flex items-center gap-1 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground"
+            disabled={resetting}
+            onClick={() => void handleReset()}
+            className="inline-flex items-center gap-1 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
           >
-            <RotateCcw className="size-2.5" />
+            {resetting ? (
+              <Loading01 className="size-2.5 animate-spin" />
+            ) : (
+              <RotateCcw className="size-2.5" />
+            )}
             Reset
           </button>
         )}
@@ -565,24 +534,38 @@ function OrionSidekickPanel({ onClose }: { onClose: () => void }) {
             <div className="space-y-1.5">
               <p className="text-[13px] leading-relaxed text-foreground">
                 Sidekick synced to{" "}
-                <span className="font-medium">{routeContext.label}</span>.
+                <span className="font-medium">{routeLabel}</span>.
               </p>
               <p className="text-xs leading-relaxed text-muted-foreground">
-                {routeContext.summary}
+                {contextStatus === "loading" && !contextData
+                  ? "Syncing live workspace context…"
+                  : routeSummary}
               </p>
             </div>
+
+            {contextStatus === "unauthenticated" && (
+              <Link
+                href="/auth"
+                onClick={onClose}
+                className="inline-flex w-fit items-center gap-1.5 rounded-sm bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+              >
+                Sign in to BagChase
+                <span aria-hidden>→</span>
+              </Link>
+            )}
 
             <div className="space-y-2">
               <div className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
                 Quick actions
               </div>
               <div className="flex flex-col gap-1.5">
-                {routeContext.prompts.map((prompt) => (
+                {quickPrompts.map((prompt) => (
                   <button
                     key={prompt}
                     type="button"
-                    onClick={() => submitPrompt(prompt)}
-                    className="group flex items-center justify-between gap-2 rounded-sm border border-border/75 bg-card/50 px-3 py-2.5 text-left text-[12.5px] text-foreground transition-colors hover:border-primary/40 hover:bg-accent/50"
+                    disabled={streaming || contextStatus === "unauthenticated"}
+                    onClick={() => void submitPrompt(prompt)}
+                    className="group flex items-center justify-between gap-2 rounded-sm border border-border/75 bg-card/50 px-3 py-2.5 text-left text-[12.5px] text-foreground transition-colors hover:border-primary/40 hover:bg-accent/50 disabled:opacity-50"
                   >
                     <span className="leading-snug">{prompt}</span>
                     <ArrowRight className="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary" />
@@ -591,90 +574,184 @@ function OrionSidekickPanel({ onClose }: { onClose: () => void }) {
               </div>
             </div>
 
-            <div className="flex items-center justify-between border-t border-border/60 pt-3 font-mono text-[10px] tabular-nums text-muted-foreground/80">
-              <span>{CANONICAL_OPPORTUNITIES.length} active roles</span>
-              <span>
-                {offerCount} offer · {interviewingCount} interviewing
-              </span>
-            </div>
+            {contextData && (
+              <div className="flex items-center justify-between border-t border-border/60 pt-3 font-mono text-[10px] tabular-nums text-muted-foreground/80">
+                <span>
+                  {contextData.counts.activeRoles} active role
+                  {contextData.counts.activeRoles === 1 ? "" : "s"}
+                </span>
+                <span>
+                  {contextData.counts.draftsReady} draft
+                  {contextData.counts.draftsReady === 1 ? "" : "s"} ·{" "}
+                  {contextData.counts.repliesWaiting} reply
+                  {contextData.counts.repliesWaiting === 1 ? "" : "ies"} waiting
+                </span>
+              </div>
+            )}
           </div>
         ) : (
           <div className="flex flex-col gap-4">
-            {messages.map((m) => (
-              <div
-                key={m.id}
-                className={cn(
-                  "flex flex-col gap-1.5",
-                  m.role === "user" ? "items-end" : "items-start"
-                )}
-              >
-                {m.role === "user" ? (
-                  <div className="max-w-[88%] rounded-sm border border-border/70 bg-muted/70 px-3 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap text-foreground">
-                    {m.text}
-                  </div>
-                ) : (
-                  <motion.div
-                    initial={prefersReducedMotion ? false : { opacity: 0, y: 4 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={
-                      prefersReducedMotion
-                        ? { duration: 0 }
-                        : { duration: 0.18, ease: "easeOut" }
-                    }
-                    className="flex w-full flex-col items-start gap-2.5"
-                  >
-                    <div className="w-full text-[12.5px] leading-relaxed whitespace-pre-wrap text-foreground">
+            {messages.map((m) => {
+              const isStreamingMsg = m.status === "streaming";
+              const runningTools = (m.toolCalls ?? []).filter(
+                (t) => t.status === "running"
+              );
+              const doneTools = (m.toolCalls ?? []).filter(
+                (t) => t.status !== "running"
+              );
+              return (
+                <div
+                  key={m.id}
+                  className={cn(
+                    "flex flex-col gap-1.5",
+                    m.role === "user" ? "items-end" : "items-start"
+                  )}
+                >
+                  {m.role === "user" ? (
+                    <div className="max-w-[88%] rounded-sm border border-border/70 bg-muted/70 px-3 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap text-foreground">
                       {m.text}
                     </div>
-                    {m.deepLink && (
-                      <Link
-                        href={m.deepLink.href}
-                        className="inline-flex items-center gap-1.5 rounded-sm border border-primary/25 bg-primary/[0.06] px-2.5 py-1 font-mono text-[11px] text-primary transition-colors hover:border-primary/45 hover:bg-primary/12"
-                      >
-                        {m.deepLink.label}
-                        <span aria-hidden>→</span>
-                      </Link>
-                    )}
-                  </motion.div>
-                )}
+                  ) : (
+                    <motion.div
+                      initial={
+                        prefersReducedMotion ? false : { opacity: 0, y: 4 }
+                      }
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={
+                        prefersReducedMotion
+                          ? { duration: 0 }
+                          : { duration: 0.18, ease: "easeOut" }
+                      }
+                      className="flex w-full flex-col items-start gap-2"
+                    >
+                      {runningTools.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {runningTools.map((t) => (
+                            <span
+                              key={t.toolCallId || t.name}
+                              className="inline-flex items-center gap-1 rounded-sm border border-primary/25 bg-primary/[0.06] px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
+                            >
+                              <Loading01 className="size-2.5 animate-spin text-primary" />
+                              {t.label}
+                            </span>
+                          ))}
+                        </div>
+                      )}
 
-                <time
-                  dateTime={new Date(m.createdAt).toISOString()}
-                  className="px-0.5 font-mono text-[10px] tabular-nums text-muted-foreground/60"
-                >
-                  {formatTime(m.createdAt)}
-                </time>
-              </div>
-            ))}
+                      {runningTools.length === 0 && doneTools.length > 0 && (
+                        <span className="inline-flex items-center gap-1 rounded-sm border border-border/60 bg-card/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                          <Wrench className="size-2.5 text-primary" />
+                          Used {doneTools.length} tool
+                          {doneTools.length === 1 ? "" : "s"}
+                        </span>
+                      )}
+
+                      {m.text ? (
+                        <OrionMarkdown content={m.text} compact />
+                      ) : isStreamingMsg ? (
+                        <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                          <Loading01 className="size-3 animate-spin text-primary" />
+                          Thinking…
+                        </div>
+                      ) : null}
+
+                      {m.status === "error" && (
+                        <div className="flex w-full items-center gap-1.5 rounded-sm border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
+                          <AlertCircle className="size-3 shrink-0" />
+                          <span>
+                            {m.errorMessage || "Unable to complete response."}
+                          </span>
+                        </div>
+                      )}
+
+                      {(m.proposals ?? []).map((proposal) => (
+                        <ActionProposalCard
+                          key={proposal.id}
+                          proposal={proposal}
+                          compact
+                          resolving={resolvingProposalIds.has(proposal.id)}
+                          onResolve={(status) =>
+                            void handleResolveProposal(
+                              m.id,
+                              proposal.id,
+                              status
+                            )
+                          }
+                        />
+                      ))}
+
+                      {m.deepLink && (
+                        <Link
+                          href={m.deepLink.href}
+                          onClick={onClose}
+                          className="inline-flex items-center gap-1.5 rounded-sm border border-primary/25 bg-primary/[0.06] px-2.5 py-1 font-mono text-[11px] text-primary transition-colors hover:border-primary/45 hover:bg-primary/12"
+                        >
+                          {m.deepLink.label}
+                          <span aria-hidden>→</span>
+                        </Link>
+                      )}
+                    </motion.div>
+                  )}
+
+                  <time
+                    dateTime={new Date(m.createdAt).toISOString()}
+                    className="px-0.5 font-mono text-[10px] tabular-nums text-muted-foreground/60"
+                  >
+                    {formatTime(m.createdAt)}
+                  </time>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
 
       <div className="shrink-0 border-t border-border/70 bg-background p-3">
-        <div className="flex items-end gap-2 rounded-sm border border-border bg-card px-2.5 py-2 transition-colors focus-within:border-primary/50">
+        <div className="flex flex-col gap-1.5 rounded-sm border border-border bg-card px-2.5 py-2 transition-colors focus-within:border-primary/50">
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
-                submitPrompt(input);
+                void submitPrompt(input);
               }
             }}
             rows={1}
-            placeholder={`Ask Orion about ${routeContext.label.toLowerCase()}…`}
-            className="max-h-28 min-h-[1.5rem] flex-1 resize-none bg-transparent py-0.5 text-[13px] leading-snug text-foreground outline-none placeholder:text-muted-foreground/75"
+            placeholder={`Ask Orion about ${routeLabel.toLowerCase()}…`}
+            className="max-h-28 min-h-[1.5rem] w-full resize-none bg-transparent py-0.5 text-[13px] leading-snug text-foreground outline-none placeholder:text-muted-foreground/75"
           />
-          <Button
-            type="button"
-            size="icon-sm"
-            disabled={!canSend}
-            aria-label="Send message"
-            onClick={() => submitPrompt(input)}
-            className="size-7 shrink-0 rounded-sm"
-          >
-            <ArrowUp className="size-3.5" strokeWidth={2} />
-          </Button>
+          <div className="flex items-center justify-between gap-2">
+            <ModelPicker
+              value={modelChoice}
+              onChange={setModelChoice}
+              dense
+              disabled={streaming}
+            />
+            {streaming ? (
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="destructive"
+                aria-label="Stop generating"
+                onClick={handleStop}
+                className="size-7 shrink-0 rounded-sm"
+              >
+                <Square className="size-3 fill-current" />
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="icon-sm"
+                disabled={!canSend}
+                aria-label="Send message"
+                onClick={() => void submitPrompt(input)}
+                className="size-7 shrink-0 rounded-sm"
+              >
+                <ArrowUp className="size-3.5" strokeWidth={2} />
+              </Button>
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -741,7 +818,7 @@ export function AiDrawer() {
         />
       )}
       <div className="h-full" style={{ width }}>
-        <OrionSidekickPanel onClose={() => setOpen(false)} />
+        <OrionSidekickPanel open={open} onClose={() => setOpen(false)} />
       </div>
     </aside>
   );

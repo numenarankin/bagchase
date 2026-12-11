@@ -1,8 +1,23 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import Link from "next/link";
-import { MinusIcon, PlusIcon, XIcon } from "lucide-react";
+import { useRouter } from "next/navigation";
+import {
+  ArrowUpRightIcon,
+  MinusIcon,
+  PlusIcon,
+  SparklesIcon,
+  XIcon,
+} from "lucide-react";
+import {
+  adjustGoalManualAction,
+  createGoalAction,
+  deleteGoalAction,
+  patchGoalCriteriaAction,
+  seedDefaultGoalsAction,
+  updateGoalTargetAction,
+} from "@/app/goals/actions";
 import {
   Table,
   TableBody,
@@ -11,26 +26,29 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { bagchaseHref } from "@/lib/bagchase/canonical";
+import type { WorkModeOption } from "@/lib/config/types";
 import {
-  INITIAL_COMP_FLOOR_K,
-  INITIAL_DREAM_COMPANIES,
-  INITIAL_QUOTAS,
-  INITIAL_TARGET_ROLES,
-  INITIAL_WORK_MODE,
-  MONTHLY_HISTORY,
+  AUTO_GOAL_PRESETS,
   QUOTA_SOURCE_OPTIONS,
-  WEEKLY_HISTORY,
-  WORK_MODE_CYCLE,
+  computeAccountabilityStreak,
+  computeCadenceSummary,
   dreamCompanyHref,
+  formatUsdFloor,
+  getPeriodWindow,
   quotaPace,
   quotaRatio,
   quotaSourceHref,
-  type PreferredWorkMode,
+  type AccountabilityHistoryEntry,
+  type GoalMetricKey,
+  type GoalsWorkspaceData,
   type QuotaCadence,
   type QuotaItem,
   type SelectableQuotaSource,
 } from "@/lib/goals/data";
 import { cn } from "@/lib/utils";
+
+const ALL_WORK_MODES: WorkModeOption[] = ["Remote", "Hybrid", "On-site"];
 
 function StatBox({
   label,
@@ -48,7 +66,7 @@ function StatBox({
       <span className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
         {label}
       </span>
-      <div className="flex items-baseline gap-2">
+      <div className="flex flex-wrap items-baseline gap-2">
         <span
           className={cn(
             "text-xl font-medium tracking-tight tabular-nums",
@@ -70,9 +88,11 @@ function StatBox({
 /** Inline click-to-edit target quota cell. */
 function EditableTarget({
   value,
+  disabled = false,
   onCommit,
 }: {
   value: number;
+  disabled?: boolean;
   onCommit: (next: number) => void;
 }) {
   const [editing, setEditing] = useState(false);
@@ -81,7 +101,12 @@ function EditableTarget({
   function commit() {
     setEditing(false);
     const parsed = Number.parseInt(draft, 10);
-    if (Number.isFinite(parsed) && parsed > 0 && parsed !== value) {
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= 1 &&
+      parsed <= 999 &&
+      parsed !== value
+    ) {
       onCommit(parsed);
     } else {
       setDraft(String(value));
@@ -116,36 +141,44 @@ function EditableTarget({
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={() => {
         setDraft(String(value));
         setEditing(true);
       }}
       title="Click to edit target"
-      className="cursor-pointer rounded-sm px-1.5 py-0.5 font-mono text-xs tabular-nums text-foreground transition-colors hover:bg-muted"
+      className="cursor-pointer rounded-sm px-1.5 py-0.5 font-mono text-xs tabular-nums text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
     >
       {value}
     </button>
   );
 }
 
-/** Inline click-to-edit compensation floor in $k (e.g. $215k+). */
-function EditableCompFloor({
-  valueK,
+/** Inline click-to-edit compensation floor in full USD (e.g. $85,000+). */
+function EditableCompFloorUsd({
+  valueUsd,
+  disabled = false,
   onCommit,
 }: {
-  valueK: number;
-  onCommit: (nextK: number) => void;
+  valueUsd: number;
+  disabled?: boolean;
+  onCommit: (nextUsd: number) => void;
 }) {
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(String(valueK));
+  const [draft, setDraft] = useState(String(valueUsd));
 
   function commit() {
     setEditing(false);
     const parsed = Number.parseInt(draft.replace(/[^0-9]/g, ""), 10);
-    if (Number.isFinite(parsed) && parsed >= 50 && parsed <= 999 && parsed !== valueK) {
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= 30_000 &&
+      parsed <= 1_000_000 &&
+      parsed !== valueUsd
+    ) {
       onCommit(parsed);
     } else {
-      setDraft(String(valueK));
+      setDraft(String(valueUsd));
     }
   }
 
@@ -156,9 +189,9 @@ function EditableCompFloor({
         <input
           autoFocus
           type="number"
-          min={50}
-          max={999}
-          step={5}
+          min={30000}
+          max={1000000}
+          step={5000}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onBlur={commit}
@@ -167,14 +200,14 @@ function EditableCompFloor({
               e.preventDefault();
               commit();
             } else if (e.key === "Escape") {
-              setDraft(String(valueK));
+              setDraft(String(valueUsd));
               setEditing(false);
             }
           }}
-          aria-label="Edit target compensation floor in thousands"
-          className="h-6 w-16 rounded-sm border border-primary/60 bg-background px-1.5 text-right font-mono text-xs tabular-nums text-foreground focus:outline-none"
+          aria-label="Edit target compensation floor in USD"
+          className="h-6 w-24 rounded-sm border border-primary/60 bg-background px-1.5 text-right font-mono text-xs tabular-nums text-foreground focus:outline-none"
         />
-        <span className="text-muted-foreground">k+</span>
+        <span className="text-muted-foreground">USD+</span>
       </span>
     );
   }
@@ -182,120 +215,173 @@ function EditableCompFloor({
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={() => {
-        setDraft(String(valueK));
+        setDraft(String(valueUsd));
         setEditing(true);
       }}
-      title="Click to edit comp floor"
-      className="cursor-pointer rounded-[0.15rem] border border-border/70 px-2.5 py-1 font-mono text-xs tabular-nums text-foreground transition-colors hover:border-border hover:bg-muted/40"
+      title="Click to edit comp floor (full USD)"
+      className="cursor-pointer rounded-[0.15rem] border border-border/70 px-2.5 py-1 font-mono text-xs tabular-nums text-foreground transition-colors hover:border-border hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-50"
     >
-      ${valueK}k+
+      {formatUsdFloor(valueUsd)}
     </button>
   );
 }
 
-export function GoalsWorkspace() {
+export function GoalsWorkspace({
+  initialData,
+}: {
+  initialData: GoalsWorkspaceData;
+}) {
+  const router = useRouter();
+  const [isPending, startTransition] = useTransition();
   const [cadence, setCadence] = useState<QuotaCadence>("weekly");
-  const [quotas, setQuotas] = useState<QuotaItem[]>(INITIAL_QUOTAS);
+  const [quotas, setQuotas] = useState<QuotaItem[]>(initialData.quotas);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [selectedSnapshotId, setSelectedSnapshotId] = useState<string | null>(
+    null
+  );
+
+  // Sync period countdown every 60s without SSR/hydration mismatch
+  const [nowIso, setNowIso] = useState<string>(initialData.serverNowIso);
+  useEffect(() => {
+    const id = setInterval(() => {
+      setNowIso(new Date().toISOString());
+    }, 60_000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Add quota form state
   const [adding, setAdding] = useState(false);
+  const [draftMetricKey, setDraftMetricKey] = useState<GoalMetricKey>("custom");
   const [draftLabel, setDraftLabel] = useState("");
   const [draftTarget, setDraftTarget] = useState("5");
-  const [draftSource, setDraftSource] = useState<SelectableQuotaSource>("Custom");
+  const [draftSource, setDraftSource] =
+    useState<SelectableQuotaSource>("Custom");
   const [draftUnit, setDraftUnit] = useState("items");
   const labelInputRef = useRef<HTMLInputElement>(null);
 
-  // Target roles & companies state
-  const [targetRoles, setTargetRoles] = useState<string[]>(INITIAL_TARGET_ROLES);
+  // Shared Search Criteria state (bound to search_configs)
+  const [targetRoles, setTargetRoles] = useState<string[]>(
+    initialData.criteria.targetTitles
+  );
   const [addingRole, setAddingRole] = useState(false);
   const [draftRole, setDraftRole] = useState("");
 
   const [dreamCompanies, setDreamCompanies] = useState<string[]>(
-    INITIAL_DREAM_COMPANIES
+    initialData.criteria.dreamCompanies
   );
   const [addingCompany, setAddingCompany] = useState(false);
   const [draftCompany, setDraftCompany] = useState("");
 
-  const [compFloorK, setCompFloorK] = useState<number>(INITIAL_COMP_FLOOR_K);
-  const [workMode, setWorkMode] = useState<PreferredWorkMode>(INITIAL_WORK_MODE);
+  const [compFloorUsd, setCompFloorUsd] = useState<number>(
+    initialData.criteria.compFloorUsd
+  );
+  const [workModes, setWorkModes] = useState<WorkModeOption[]>(
+    initialData.criteria.workModes
+  );
+  const [requiresHealthcare, setRequiresHealthcare] = useState<boolean>(
+    initialData.criteria.requiresHealthcare
+  );
+
+  const isLive = initialData.mode === "live";
+
+  const activePeriod = useMemo(() => {
+    const parsedNow = new Date(nowIso);
+    if (Number.isNaN(parsedNow.getTime())) {
+      return cadence === "weekly"
+        ? initialData.weeklyPeriod
+        : initialData.monthlyPeriod;
+    }
+    return getPeriodWindow(cadence, initialData.timezone, parsedNow);
+  }, [
+    cadence,
+    initialData.timezone,
+    initialData.weeklyPeriod,
+    initialData.monthlyPeriod,
+    nowIso,
+  ]);
 
   const activeQuotas = useMemo(
     () => quotas.filter((q) => q.cadence === cadence),
     [quotas, cadence]
   );
 
-  // Compute live accountability summary for the active cadence
-  const summary = useMemo(() => {
-    if (activeQuotas.length === 0) {
-      return { attainmentPct: 0, onPaceCount: 0, hitCount: 0, total: 0 };
-    }
-    const cappedRatios = activeQuotas.map((q) => Math.min(1, quotaRatio(q)));
-    const avg =
-      (cappedRatios.reduce((acc, r) => acc + r, 0) / activeQuotas.length) * 100;
-    const onPaceCount = activeQuotas.filter(
-      (q) => quotaPace(q) !== "Behind"
-    ).length;
-    const hitCount = activeQuotas.filter((q) => quotaPace(q) === "Hit").length;
-    return {
-      attainmentPct: Math.round(avg),
-      onPaceCount,
-      hitCount,
-      total: activeQuotas.length,
-    };
+  const availableAutoPresets = useMemo(() => {
+    const used = new Set(
+      activeQuotas
+        .filter((q) => q.metricKey !== "custom")
+        .map((q) => q.metricKey)
+    );
+    return AUTO_GOAL_PRESETS.filter((p) => !used.has(p.metricKey));
   }, [activeQuotas]);
 
-  // Keep "This week" / "This month" history card live-synced with active cadence quotas
-  const historyRows = useMemo(() => {
-    const baseHistory = cadence === "weekly" ? WEEKLY_HISTORY : MONTHLY_HISTORY;
-    return baseHistory.map((entry) =>
+  const summary = useMemo(
+    () => computeCadenceSummary(activeQuotas, activePeriod.elapsedFraction),
+    [activeQuotas, activePeriod.elapsedFraction]
+  );
+
+  const historyRows = useMemo<AccountabilityHistoryEntry[]>(() => {
+    const base =
+      cadence === "weekly"
+        ? initialData.weeklyHistory
+        : initialData.monthlyHistory;
+    return base.map((entry) =>
       entry.isCurrent
         ? {
             ...entry,
             attainmentPct: summary.attainmentPct,
-            hitCount: summary.onPaceCount,
+            hitCount: summary.hitCount,
+            onPaceCount: summary.onPaceCount,
             totalCount: summary.total,
           }
         : entry
     );
-  }, [cadence, summary]);
+  }, [
+    cadence,
+    initialData.weeklyHistory,
+    initialData.monthlyHistory,
+    summary,
+  ]);
 
-  const streakCount = useMemo(() => {
-    // Count consecutive periods at >= 80% attainment from newest backward.
-    // An in-progress current period below 80% does not prematurely break a completed streak.
-    let startIdx = historyRows.length - 1;
-    if (
-      startIdx >= 0 &&
-      historyRows[startIdx].isCurrent &&
-      historyRows[startIdx].attainmentPct < 80
-    ) {
-      startIdx -= 1;
-    }
-    let count = 0;
-    for (let i = startIdx; i >= 0; i--) {
-      if (historyRows[i].attainmentPct >= 80) count++;
-      else break;
-    }
-    return count;
-  }, [historyRows]);
+  const streakCount = useMemo(
+    () => computeAccountabilityStreak(historyRows),
+    [historyRows]
+  );
 
-  function adjustActual(id: string, delta: number) {
-    setQuotas((prev) =>
-      prev.map((q) =>
-        q.id === id ? { ...q, actual: Math.max(0, q.actual + delta) } : q
+  const selectedSnapshot = useMemo(
+    () =>
+      historyRows.find(
+        (h) => h.id === selectedSnapshotId && !h.isPlaceholder && !h.isCurrent
+      ) ?? null,
+    [historyRows, selectedSnapshotId]
+  );
+
+  function selectPreset(key: GoalMetricKey) {
+    setDraftMetricKey(key);
+    if (key === "custom") {
+      setDraftLabel("");
+      setDraftSource("Custom");
+      setDraftTarget("5");
+      setDraftUnit("items");
+      return;
+    }
+    const preset = AUTO_GOAL_PRESETS.find((p) => p.metricKey === key);
+    if (!preset) return;
+    setDraftLabel(preset.label);
+    setDraftSource(preset.sourceLabel as SelectableQuotaSource);
+    setDraftTarget(
+      String(
+        cadence === "weekly"
+          ? preset.weeklyDefaultTarget
+          : preset.monthlyDefaultTarget
       )
     );
-  }
-
-  function updateTarget(id: string, nextTarget: number) {
-    setQuotas((prev) =>
-      prev.map((q) => (q.id === id ? { ...q, target: nextTarget } : q))
-    );
-  }
-
-  function removeQuota(id: string) {
-    setQuotas((prev) => prev.filter((q) => q.id !== id));
+    setDraftUnit(preset.unit);
   }
 
   function resetAddQuota() {
+    setDraftMetricKey("custom");
     setDraftLabel("");
     setDraftTarget("5");
     setDraftSource("Custom");
@@ -309,51 +395,259 @@ export function GoalsWorkspace() {
     const target = Number.parseInt(draftTarget, 10);
     if (!label || !Number.isFinite(target) || target <= 0) return;
 
-    setQuotas((prev) => [
-      {
-        id: `q-custom-${Date.now()}`,
-        label,
-        source: draftSource,
+    const unit = draftUnit.trim() || "items";
+    const metricKey = draftMetricKey;
+    const sourceLabel = draftSource;
+    setStatusError(null);
+
+    if (!isLive) {
+      setQuotas((prev) => [
+        ...prev,
+        {
+          id: `local-${cadence}-${prev.length + 1}`,
+          label,
+          metricKey,
+          trackingMode: metricKey === "custom" ? "manual" : "auto",
+          source: sourceLabel,
+          cadence,
+          actual: 0,
+          autoActual: 0,
+          manualActual: 0,
+          target,
+          unit,
+          sortOrder: prev.length + 1,
+        },
+      ]);
+      resetAddQuota();
+      return;
+    }
+
+    startTransition(async () => {
+      const res = await createGoalAction({
         cadence,
-        actual: 0,
-        target,
-        unit: draftUnit.trim() || "items",
-      },
-      ...prev,
-    ]);
-    resetAddQuota();
+        metricKey,
+        label,
+        sourceLabel,
+        targetValue: target,
+        unit,
+      });
+      if (!res.ok) {
+        setStatusError(res.error);
+        return;
+      }
+      resetAddQuota();
+      router.refresh();
+      setQuotas((prev) => [
+        ...prev,
+        {
+          id: res.goal.id,
+          label: res.goal.label,
+          metricKey: res.goal.metricKey,
+          trackingMode: res.goal.trackingMode,
+          source: res.goal.source,
+          cadence: res.goal.cadence,
+          actual: 0,
+          autoActual: 0,
+          manualActual: 0,
+          target: res.goal.target,
+          unit: res.goal.unit,
+          sortOrder: prev.length + 1,
+        },
+      ]);
+    });
+  }
+
+  function handleAdjustManual(item: QuotaItem, delta: number) {
+    if (item.trackingMode !== "manual") return;
+    const nextManual = Math.max(0, item.manualActual + delta);
+    if (nextManual === item.manualActual) return;
+
+    const snapshot = quotas;
+    setStatusError(null);
+    setQuotas((prev) =>
+      prev.map((q) =>
+        q.id === item.id
+          ? {
+              ...q,
+              manualActual: nextManual,
+              actual: nextManual,
+            }
+          : q
+      )
+    );
+
+    if (!isLive) return;
+
+    startTransition(async () => {
+      const res = await adjustGoalManualAction({
+        goalId: item.id,
+        delta,
+      });
+      if (!res.ok) {
+        setQuotas(snapshot);
+        setStatusError(res.error);
+      }
+    });
+  }
+
+  function handleUpdateTarget(id: string, nextTarget: number) {
+    const snapshot = quotas;
+    setStatusError(null);
+    setQuotas((prev) =>
+      prev.map((q) => (q.id === id ? { ...q, target: nextTarget } : q))
+    );
+
+    if (!isLive) return;
+
+    startTransition(async () => {
+      const res = await updateGoalTargetAction({
+        goalId: id,
+        targetValue: nextTarget,
+      });
+      if (!res.ok) {
+        setQuotas(snapshot);
+        setStatusError(res.error);
+      }
+    });
+  }
+
+  function handleDeleteGoal(id: string) {
+    const snapshot = quotas;
+    setStatusError(null);
+    setQuotas((prev) => prev.filter((q) => q.id !== id));
+
+    if (!isLive) return;
+
+    startTransition(async () => {
+      const res = await deleteGoalAction({ goalId: id });
+      if (!res.ok) {
+        setQuotas(snapshot);
+        setStatusError(res.error);
+      }
+    });
+  }
+
+  function handleSeedDefaults() {
+    if (!isLive) return;
+    setStatusError(null);
+    startTransition(async () => {
+      const res = await seedDefaultGoalsAction();
+      if (!res.ok) {
+        setStatusError(res.error);
+        return;
+      }
+      router.refresh();
+    });
+  }
+
+  function persistCriteria(
+    patch: Parameters<typeof patchGoalCriteriaAction>[0],
+    rollback: () => void
+  ) {
+    if (!isLive) return;
+    setStatusError(null);
+    startTransition(async () => {
+      const res = await patchGoalCriteriaAction(patch);
+      if (!res.ok) {
+        rollback();
+        setStatusError(res.error);
+      }
+    });
   }
 
   function handleAddRole(e: React.FormEvent) {
     e.preventDefault();
     const clean = draftRole.trim();
     if (!clean) return;
-    setTargetRoles((prev) =>
-      prev.some((r) => r.toLowerCase() === clean.toLowerCase())
-        ? prev
-        : [...prev, clean]
-    );
+    if (targetRoles.some((r) => r.toLowerCase() === clean.toLowerCase())) {
+      setDraftRole("");
+      setAddingRole(false);
+      return;
+    }
+    const prev = targetRoles;
+    const next = [...prev, clean];
+    setTargetRoles(next);
     setDraftRole("");
     setAddingRole(false);
+    persistCriteria({ targetTitles: next }, () => setTargetRoles(prev));
+  }
+
+  function handleRemoveRole(role: string) {
+    const prev = targetRoles;
+    const next = prev.filter((r) => r !== role);
+    setTargetRoles(next);
+    persistCriteria({ targetTitles: next }, () => setTargetRoles(prev));
   }
 
   function handleAddCompany(e: React.FormEvent) {
     e.preventDefault();
     const clean = draftCompany.trim();
     if (!clean) return;
-    setDreamCompanies((prev) =>
-      prev.some((c) => c.toLowerCase() === clean.toLowerCase())
-        ? prev
-        : [...prev, clean]
-    );
+    if (dreamCompanies.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+      setDraftCompany("");
+      setAddingCompany(false);
+      return;
+    }
+    const prev = dreamCompanies;
+    const next = [...prev, clean];
+    setDreamCompanies(next);
     setDraftCompany("");
     setAddingCompany(false);
+    persistCriteria({ dreamCompanies: next }, () => setDreamCompanies(prev));
   }
 
-  function cycleWorkMode() {
-    const idx = WORK_MODE_CYCLE.indexOf(workMode);
-    const next = WORK_MODE_CYCLE[(idx + 1) % WORK_MODE_CYCLE.length];
-    setWorkMode(next);
+  function handleRemoveCompany(company: string) {
+    const prev = dreamCompanies;
+    const next = prev.filter((c) => c !== company);
+    setDreamCompanies(next);
+    persistCriteria({ dreamCompanies: next }, () => setDreamCompanies(prev));
+  }
+
+  function handleUpdateCompFloor(nextUsd: number) {
+    const prev = compFloorUsd;
+    setCompFloorUsd(nextUsd);
+    persistCriteria({ compFloorUsd: nextUsd }, () => setCompFloorUsd(prev));
+  }
+
+  function handleToggleWorkMode(mode: WorkModeOption) {
+    const prev = workModes;
+    const exists = prev.includes(mode);
+    if (exists && prev.length === 1) return; // keep at least one selected
+    const next = exists ? prev.filter((m) => m !== mode) : [...prev, mode];
+    setWorkModes(next);
+    persistCriteria({ workModes: next }, () => setWorkModes(prev));
+  }
+
+  function handleToggleHealthcare() {
+    const prev = requiresHealthcare;
+    const next = !prev;
+    setRequiresHealthcare(next);
+    persistCriteria({ requiresHealthcare: next }, () =>
+      setRequiresHealthcare(prev)
+    );
+  }
+
+  if (initialData.mode === "unauthenticated") {
+    return (
+      <div className="flex flex-1 flex-col gap-6 pb-8 pt-2">
+        <div className="max-w-xl space-y-3 rounded-[0.15rem] border border-border/70 p-6">
+          <h1 className="font-heading text-xl font-semibold tracking-tight text-foreground">
+            Goals
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Sign in to track live weekly and monthly outbound quotas, timezone
+            countdowns, and synced search criteria.
+          </p>
+          <Link
+            href="/auth"
+            className="inline-flex items-center gap-1.5 rounded-sm bg-primary px-3 py-1.5 font-mono text-[11px] font-medium uppercase tracking-wider text-primary-foreground transition-opacity hover:opacity-90"
+          >
+            Sign in
+            <ArrowUpRightIcon className="size-3.5" />
+          </Link>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -365,9 +659,12 @@ export function GoalsWorkspace() {
             Goals
           </h1>
           <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-            Set your output standards and hold yourself accountable each{" "}
-            {cadence === "weekly" ? "week" : "month"}. Click any target to
-            adjust your quota.
+            Track live outbound &amp; job-search standards each{" "}
+            {cadence === "weekly" ? "week" : "month"} in{" "}
+            <span className="font-mono text-xs text-foreground/90">
+              {initialData.timezone}
+            </span>
+            . Auto-tracked rows update from Gmail, Pipeline, and Network.
           </p>
         </div>
 
@@ -383,7 +680,10 @@ export function GoalsWorkspace() {
                 type="button"
                 role="tab"
                 aria-selected={cadence === c}
-                onClick={() => setCadence(c)}
+                onClick={() => {
+                  setCadence(c);
+                  setSelectedSnapshotId(null);
+                }}
                 className={cn(
                   "cursor-pointer border-b-2 pb-1 font-mono text-[11px] uppercase tracking-widest transition-colors",
                   cadence === c
@@ -397,6 +697,22 @@ export function GoalsWorkspace() {
           </div>
         </div>
       </div>
+
+      {statusError ? (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-[0.15rem] border border-destructive/40 bg-destructive/10 px-3.5 py-2 text-xs text-foreground"
+        >
+          <span>{statusError}</span>
+          <button
+            type="button"
+            onClick={() => setStatusError(null)}
+            className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
 
       {/* Top Accountability Strip */}
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
@@ -418,8 +734,8 @@ export function GoalsWorkspace() {
         />
         <StatBox
           label="Period remaining"
-          value={cadence === "weekly" ? "3d" : "28d"}
-          sub={cadence === "weekly" ? "Ends Sun" : "Ends Dec 31"}
+          value={activePeriod.remainingLabel}
+          sub={activePeriod.endsLabel}
         />
       </div>
 
@@ -435,17 +751,30 @@ export function GoalsWorkspace() {
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              setAdding(true);
-              requestAnimationFrame(() => labelInputRef.current?.focus());
-            }}
-            className="inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground transition-colors hover:text-foreground"
-          >
-            <PlusIcon className="size-3" />
-            Add quota
-          </button>
+          <div className="flex items-center gap-4">
+            {isLive && quotas.length === 0 ? (
+              <button
+                type="button"
+                disabled={isPending}
+                onClick={handleSeedDefaults}
+                className="inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] font-medium uppercase tracking-widest text-primary transition-opacity hover:underline disabled:opacity-50"
+              >
+                <SparklesIcon className="size-3" />
+                Load GTM defaults
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => {
+                setAdding(true);
+                requestAnimationFrame(() => labelInputRef.current?.focus());
+              }}
+              className="inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <PlusIcon className="size-3" />
+              Add quota
+            </button>
+          </div>
         </div>
 
         <Table className="text-[13px]">
@@ -467,6 +796,27 @@ export function GoalsWorkspace() {
                     onSubmit={handleAddQuota}
                     className="flex flex-wrap items-center gap-3"
                   >
+                    <label className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Metric
+                      <select
+                        value={draftMetricKey}
+                        onChange={(e) =>
+                          selectPreset(e.target.value as GoalMetricKey)
+                        }
+                        aria-label="Metric type"
+                        className="h-7 rounded-sm border border-border/80 bg-background px-2 font-mono text-[11px] normal-case tracking-normal text-foreground focus:border-primary focus:outline-none"
+                      >
+                        <option value="custom">Custom (Manual)</option>
+                        {availableAutoPresets.map((preset) => (
+                          <option
+                            key={preset.metricKey}
+                            value={preset.metricKey}
+                          >
+                            Auto: {preset.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
                     <input
                       ref={labelInputRef}
                       autoFocus
@@ -476,26 +826,30 @@ export function GoalsWorkspace() {
                       onKeyDown={(e) => {
                         if (e.key === "Escape") resetAddQuota();
                       }}
-                      placeholder="New quota (e.g. Coffee chats, Referrals requested)…"
-                      className="h-7 min-w-48 flex-1 bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none"
+                      placeholder="Goal label (e.g. Warm coffee chats)…"
+                      className="h-7 min-w-44 flex-1 bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none"
                     />
-                    <label className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                      Source
-                      <select
-                        value={draftSource}
-                        onChange={(e) =>
-                          setDraftSource(e.target.value as SelectableQuotaSource)
-                        }
-                        aria-label="Quota source"
-                        className="h-7 rounded-sm border border-border/80 bg-background px-2 font-mono text-[11px] normal-case tracking-normal text-foreground focus:border-primary focus:outline-none"
-                      >
-                        {QUOTA_SOURCE_OPTIONS.map((src) => (
-                          <option key={src} value={src}>
-                            {src}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                    {draftMetricKey === "custom" ? (
+                      <label className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                        Source
+                        <select
+                          value={draftSource}
+                          onChange={(e) =>
+                            setDraftSource(
+                              e.target.value as SelectableQuotaSource
+                            )
+                          }
+                          aria-label="Quota source"
+                          className="h-7 rounded-sm border border-border/80 bg-background px-2 font-mono text-[11px] normal-case tracking-normal text-foreground focus:border-primary focus:outline-none"
+                        >
+                          {QUOTA_SOURCE_OPTIONS.map((src) => (
+                            <option key={src} value={src}>
+                              {src}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
                     <label className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
                       Target
                       <input
@@ -522,7 +876,7 @@ export function GoalsWorkspace() {
                     </label>
                     <button
                       type="submit"
-                      disabled={!draftLabel.trim()}
+                      disabled={!draftLabel.trim() || isPending}
                       className="cursor-pointer font-mono text-[11px] font-medium uppercase tracking-wider text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       Save
@@ -543,9 +897,30 @@ export function GoalsWorkspace() {
               <TableRow className="hover:bg-transparent">
                 <TableCell
                   colSpan={6}
-                  className="h-24 text-center text-xs text-muted-foreground"
+                  className="h-28 text-center text-xs text-muted-foreground"
                 >
-                  No quotas set for this cadence.
+                  <div className="flex flex-col items-center justify-center gap-2.5">
+                    <span>No {cadence} quotas configured yet.</span>
+                    <div className="flex items-center gap-3">
+                      {isLive ? (
+                        <button
+                          type="button"
+                          disabled={isPending}
+                          onClick={handleSeedDefaults}
+                          className="cursor-pointer rounded-sm border border-primary/40 bg-primary/10 px-2.5 py-1 font-mono text-[10px] font-medium uppercase tracking-wider text-primary transition-colors hover:bg-primary/15"
+                        >
+                          Load GTM defaults
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => setAdding(true)}
+                        className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
+                      >
+                        + Add custom quota
+                      </button>
+                    </div>
+                  </div>
                 </TableCell>
               </TableRow>
             ) : (
@@ -553,8 +928,12 @@ export function GoalsWorkspace() {
                 const ratio = quotaRatio(item);
                 const pct = Math.round(ratio * 100);
                 const barWidth = Math.min(100, Math.max(0, ratio * 100));
-                const pace = quotaPace(item);
-                const sourceHref = quotaSourceHref(item.source);
+                const pace = quotaPace(item, activePeriod.elapsedFraction);
+                const sourceHref = quotaSourceHref(item.source, item.metricKey);
+                const isAuto = item.trackingMode === "auto";
+                const autoPreset = AUTO_GOAL_PRESETS.find(
+                  (p) => p.metricKey === item.metricKey
+                );
 
                 return (
                   <TableRow
@@ -562,10 +941,21 @@ export function GoalsWorkspace() {
                     className="group hover:bg-muted/25 [&>td]:py-4"
                   >
                     <TableCell className="px-0">
-                      <div className="flex items-baseline gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-medium text-foreground">
                           {item.label}
                         </span>
+                        {isAuto ? (
+                          <span
+                            title={
+                              autoPreset?.description ??
+                              "Auto-tracked from live CRM activity"
+                            }
+                            className="rounded-[0.15rem] border border-primary/30 bg-primary/10 px-1 py-0.5 font-mono text-[9px] font-medium uppercase tracking-wider text-primary"
+                          >
+                            AUTO
+                          </span>
+                        ) : null}
                         {sourceHref ? (
                           <Link
                             href={sourceHref}
@@ -583,36 +973,48 @@ export function GoalsWorkspace() {
 
                     <TableCell
                       className="px-0 text-right"
-                      title={`${item.actual} / ${item.target} ${item.unit}`}
+                      title={
+                        isAuto
+                          ? `Auto-counted: ${item.autoActual} ${item.unit} this ${cadence === "weekly" ? "week" : "month"}${item.manualActual > 0 ? ` (+${item.manualActual} manual offset)` : ""}`
+                          : `${item.actual} / ${item.target} ${item.unit}`
+                      }
                     >
-                      <span className="inline-flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          aria-label={`Decrease ${item.label}`}
-                          onClick={() => adjustActual(item.id, -1)}
-                          disabled={item.actual === 0}
-                          className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/75 opacity-45 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-15"
-                        >
-                          <MinusIcon className="size-3" />
-                        </button>
-                        <span className="min-w-6 text-right font-mono text-xs font-medium tabular-nums text-foreground">
+                      {isAuto ? (
+                        <span className="inline-flex items-center justify-end gap-1 font-mono text-xs font-medium tabular-nums text-foreground">
                           {item.actual}
                         </span>
-                        <button
-                          type="button"
-                          aria-label={`Increase ${item.label}`}
-                          onClick={() => adjustActual(item.id, 1)}
-                          className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/75 opacity-45 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
-                        >
-                          <PlusIcon className="size-3" />
-                        </button>
-                      </span>
+                      ) : (
+                        <span className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            aria-label={`Decrease ${item.label}`}
+                            onClick={() => handleAdjustManual(item, -1)}
+                            disabled={item.actual === 0 || isPending}
+                            className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/75 opacity-45 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-15"
+                          >
+                            <MinusIcon className="size-3" />
+                          </button>
+                          <span className="min-w-6 text-right font-mono text-xs font-medium tabular-nums text-foreground">
+                            {item.actual}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Increase ${item.label}`}
+                            onClick={() => handleAdjustManual(item, 1)}
+                            disabled={isPending}
+                            className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/75 opacity-45 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                          >
+                            <PlusIcon className="size-3" />
+                          </button>
+                        </span>
+                      )}
                     </TableCell>
 
                     <TableCell className="px-0 text-right">
                       <EditableTarget
                         value={item.target}
-                        onCommit={(next) => updateTarget(item.id, next)}
+                        disabled={isPending}
+                        onCommit={(next) => handleUpdateTarget(item.id, next)}
                       />
                     </TableCell>
 
@@ -651,7 +1053,8 @@ export function GoalsWorkspace() {
                         type="button"
                         aria-label={`Remove ${item.label}`}
                         title="Remove quota"
-                        onClick={() => removeQuota(item.id)}
+                        onClick={() => handleDeleteGoal(item.id)}
+                        disabled={isPending}
                         className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/50 opacity-0 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
                       >
                         <XIcon className="size-3" />
@@ -665,15 +1068,44 @@ export function GoalsWorkspace() {
         </Table>
       </div>
 
-      {/* Target Roles & Companies */}
+      {/* Shared Target Criteria (Bound to search_configs) */}
       <div className="flex flex-col pt-1">
         <div className="flex items-center justify-between border-b border-border/70 pb-2.5">
           <span className="text-[13px] font-medium text-foreground">
-            Target roles &amp; companies
+            Target roles &amp; search criteria
           </span>
-          <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground/80">
-            Search criteria
-          </span>
+          <Link
+            href={bagchaseHref.config("roles")}
+            className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-muted-foreground/80 transition-colors hover:text-primary"
+          >
+            Synced with Search Config
+            <ArrowUpRightIcon className="size-3" />
+          </Link>
+        </div>
+
+        {/* Dream Job Anchor Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/50 py-3.5">
+          <div className="min-w-0 flex-1 space-y-1">
+            <span className="block font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
+              Dream job anchor
+            </span>
+            {initialData.criteria.dreamJobPrompt ? (
+              <p className="line-clamp-2 text-xs leading-relaxed text-foreground/85">
+                {initialData.criteria.dreamJobPrompt}
+              </p>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                No Dream Job prompt set yet — define your ideal role so discovery
+                and scoring stay calibrated.
+              </p>
+            )}
+          </div>
+          <Link
+            href={bagchaseHref.config("roles")}
+            className="shrink-0 font-mono text-[10px] font-medium uppercase tracking-widest text-primary hover:underline"
+          >
+            Edit Dream Job →
+          </Link>
         </div>
 
         <div className="divide-y divide-border/50">
@@ -692,9 +1124,7 @@ export function GoalsWorkspace() {
                   <button
                     type="button"
                     aria-label={`Remove target role ${role}`}
-                    onClick={() =>
-                      setTargetRoles((prev) => prev.filter((r) => r !== role))
-                    }
+                    onClick={() => handleRemoveRole(role)}
                     className="inline-flex size-3.5 cursor-pointer items-center justify-center text-muted-foreground/55 opacity-0 transition-opacity hover:text-foreground group-hover/chip:opacity-100 focus-visible:opacity-100"
                   >
                     <XIcon className="size-2.5" />
@@ -746,19 +1176,30 @@ export function GoalsWorkspace() {
             </div>
           </div>
 
-          {/* Dream companies */}
+          {/* Dream companies (optional) */}
           <div className="flex flex-col gap-2.5 py-4 sm:flex-row sm:items-center sm:gap-6">
             <span className="w-36 shrink-0 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
               Dream companies
+              <span className="block font-normal normal-case tracking-normal text-muted-foreground/70">
+                (optional)
+              </span>
             </span>
             <div className="flex flex-1 flex-wrap items-center gap-2">
+              {dreamCompanies.length === 0 && !addingCompany ? (
+                <span className="text-xs text-muted-foreground">
+                  None pinned — searching across all industries
+                </span>
+              ) : null}
               {dreamCompanies.map((company) => (
                 <span
                   key={company}
                   className="group/chip inline-flex items-center gap-1.5 rounded-[0.15rem] border border-border/70 px-2.5 py-1 text-xs text-foreground transition-colors hover:border-border"
                 >
                   <Link
-                    href={dreamCompanyHref(company)}
+                    href={dreamCompanyHref(
+                      company,
+                      initialData.opportunityLinks
+                    )}
                     className="transition-colors hover:text-primary"
                   >
                     {company}
@@ -766,11 +1207,7 @@ export function GoalsWorkspace() {
                   <button
                     type="button"
                     aria-label={`Remove dream company ${company}`}
-                    onClick={() =>
-                      setDreamCompanies((prev) =>
-                        prev.filter((c) => c !== company)
-                      )
-                    }
+                    onClick={() => handleRemoveCompany(company)}
                     className="inline-flex size-3.5 cursor-pointer items-center justify-center text-muted-foreground/55 opacity-0 transition-opacity hover:text-foreground group-hover/chip:opacity-100 focus-visible:opacity-100"
                   >
                     <XIcon className="size-2.5" />
@@ -822,29 +1259,65 @@ export function GoalsWorkspace() {
             </div>
           </div>
 
-          {/* Target comp floor & Preferred work mode */}
-          <div className="flex flex-col gap-4 py-4 sm:flex-row sm:items-center sm:gap-10">
+          {/* Target comp floor, Work modes & Healthcare gate */}
+          <div className="flex flex-col gap-4 py-4 lg:flex-row lg:items-center lg:gap-8">
             <div className="flex items-center gap-6">
               <span className="w-36 shrink-0 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
-                Target comp floor
+                Comp floor
               </span>
-              <EditableCompFloor
-                valueK={compFloorK}
-                onCommit={(nextK) => setCompFloorK(nextK)}
+              <EditableCompFloorUsd
+                valueUsd={compFloorUsd}
+                disabled={isPending}
+                onCommit={handleUpdateCompFloor}
               />
             </div>
 
-            <div className="flex items-center gap-6 sm:border-l sm:border-border/50 sm:pl-10">
-              <span className="w-36 shrink-0 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground sm:w-auto">
-                Preferred work mode
+            <div className="flex items-center gap-4 lg:border-l lg:border-border/50 lg:pl-8">
+              <span className="w-36 shrink-0 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground lg:w-auto">
+                Work mode
+              </span>
+              <div className="inline-flex flex-wrap items-center gap-1.5">
+                {ALL_WORK_MODES.map((mode) => {
+                  const selected = workModes.includes(mode);
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={selected}
+                      disabled={isPending}
+                      onClick={() => handleToggleWorkMode(mode)}
+                      className={cn(
+                        "cursor-pointer rounded-[0.15rem] border px-2 py-1 font-mono text-[11px] transition-colors",
+                        selected
+                          ? "border-primary/60 bg-primary/10 text-primary"
+                          : "border-border/70 text-muted-foreground hover:border-border hover:text-foreground"
+                      )}
+                    >
+                      {mode}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-4 lg:border-l lg:border-border/50 lg:pl-8">
+              <span className="w-36 shrink-0 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground lg:w-auto">
+                Healthcare
               </span>
               <button
                 type="button"
-                onClick={cycleWorkMode}
-                title="Click to cycle work mode"
-                className="cursor-pointer rounded-[0.15rem] border border-border/70 px-2.5 py-1 font-mono text-xs text-foreground transition-colors hover:border-border hover:bg-muted/40"
+                role="switch"
+                aria-checked={requiresHealthcare}
+                disabled={isPending}
+                onClick={handleToggleHealthcare}
+                className={cn(
+                  "cursor-pointer rounded-[0.15rem] border px-2.5 py-1 font-mono text-[11px] transition-colors",
+                  requiresHealthcare
+                    ? "border-primary/60 bg-primary/10 text-primary"
+                    : "border-border/70 text-muted-foreground hover:border-border hover:text-foreground"
+                )}
               >
-                {workMode}
+                {requiresHealthcare ? "Required (W-2)" : "Optional"}
               </button>
             </div>
           </div>
@@ -860,21 +1333,57 @@ export function GoalsWorkspace() {
               : "Monthly accountability"}
           </span>
           <span className="font-mono text-[10px] text-muted-foreground/80">
-            80% threshold
+            80% threshold · click past period for breakdown
           </span>
         </div>
 
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           {historyRows.map((entry) => {
+            if (entry.isPlaceholder) {
+              return (
+                <div
+                  key={entry.id}
+                  className="flex flex-col justify-between gap-2 rounded-[0.15rem] border border-dashed border-border/50 px-3.5 py-3 opacity-60"
+                >
+                  <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                    {entry.periodLabel}
+                  </span>
+                  <span className="font-mono text-base font-medium tabular-nums text-muted-foreground">
+                    —
+                  </span>
+                  <div className="h-1 w-full rounded-full bg-muted/60" />
+                  <span className="font-mono text-[10px] text-muted-foreground">
+                    Locked on close
+                  </span>
+                </div>
+              );
+            }
+
             const met = entry.attainmentPct >= 80;
+            const isSelected = selectedSnapshotId === entry.id;
+            const clickable = !entry.isCurrent;
+            const countShown = entry.isCurrent
+              ? `${entry.onPaceCount ?? entry.hitCount}/${entry.totalCount} on pace`
+              : `${entry.hitCount}/${entry.totalCount} hit`;
+
             return (
-              <div
+              <button
                 key={entry.id}
+                type="button"
+                disabled={!clickable}
+                onClick={() => {
+                  if (!clickable) return;
+                  setSelectedSnapshotId((prev) =>
+                    prev === entry.id ? null : entry.id
+                  );
+                }}
                 className={cn(
-                  "flex flex-col gap-2 rounded-[0.15rem] border px-3.5 py-3",
+                  "flex flex-col gap-2 rounded-[0.15rem] border px-3.5 py-3 text-left transition-colors",
                   entry.isCurrent
-                    ? "border-primary/40 bg-primary/[0.03]"
-                    : "border-border/70"
+                    ? "cursor-default border-primary/40 bg-primary/[0.03]"
+                    : isSelected
+                      ? "cursor-pointer border-primary bg-primary/[0.05]"
+                      : "cursor-pointer border-border/70 hover:border-border"
                 )}
               >
                 <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
@@ -898,12 +1407,56 @@ export function GoalsWorkspace() {
                   />
                 </div>
                 <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-                  {entry.hitCount}/{entry.totalCount} on pace
+                  {countShown}
                 </span>
-              </div>
+              </button>
             );
           })}
         </div>
+
+        {/* Optional frozen snapshot breakdown drawer */}
+        {selectedSnapshot ? (
+          <div className="rounded-[0.15rem] border border-border/70 bg-muted/20 p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-foreground">
+                {selectedSnapshot.periodLabel} snapshot ({selectedSnapshot.attainmentPct}%)
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedSnapshotId(null)}
+                className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
+              >
+                Close
+              </button>
+            </div>
+            {selectedSnapshot.breakdown && selectedSnapshot.breakdown.length > 0 ? (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {selectedSnapshot.breakdown.map((item) => (
+                  <div
+                    key={item.goalId || item.label}
+                    className="flex items-center justify-between rounded-sm border border-border/50 bg-background/80 px-3 py-2 text-xs"
+                  >
+                    <span className="truncate pr-2 text-foreground">
+                      {item.label}
+                    </span>
+                    <span
+                      className={cn(
+                        "shrink-0 font-mono text-[11px] tabular-nums",
+                        item.met ? "text-primary" : "text-muted-foreground"
+                      )}
+                    >
+                      {item.actual}/{item.target} {item.unit}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                No per-goal breakdown recorded for this period.
+              </p>
+            )}
+          </div>
+        ) : null}
       </div>
     </div>
   );

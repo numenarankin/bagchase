@@ -5,11 +5,21 @@ import Link from "next/link";
 import {
   Check,
   Copy01,
+  Loading01,
   Paperclip,
   Plus,
   XClose,
 } from "@untitledui/icons";
-import { ArrowRight, AtSign, Briefcase, FileText } from "lucide-react";
+import {
+  AlertCircle,
+  ArrowRight,
+  AtSign,
+  Briefcase,
+  FileText,
+  RefreshCw,
+  Square,
+  Wrench,
+} from "lucide-react";
 import { motion, useReducedMotion } from "framer-motion";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -22,97 +32,35 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { COMPOSER_RING, SendButton } from "@/components/ai/composer";
+import { ActionProposalCard } from "@/components/ai/action-proposal-card";
+import {
+  COMPOSER_RING,
+  DropOverlay,
+  SendButton,
+} from "@/components/ai/composer";
 import { ModelPicker } from "@/components/ai/model-picker";
+import { OrionMarkdown } from "@/components/ai/orion-markdown";
 import { SparkleIcon } from "@/components/ai/sparkle-icon";
 import { useTextareaAutoGrow } from "@/components/ai/use-composer-shape";
 import type {
-  UiChatMessage,
-  UiConversation,
-} from "@/components/ai/orion-conversation-list";
+  OrionAttachmentDto,
+  OrionChatMessage,
+  OrionContextItem,
+  OrionContextOptions,
+  OrionConversation,
+  OrionSendMessagePayload,
+  OrionStarterPrompt,
+  OrionToolCallRecord,
+  OrionWorkspaceStats,
+} from "@/components/ai/orion-types";
 import {
   DEFAULT_MODEL_CHOICE,
   type ModelChoice,
 } from "@/lib/ai/model-choice";
-import {
-  CANONICAL_OPPORTUNITIES,
-  CANONICAL_RESUME_VARIANTS,
-} from "@/lib/bagchase/canonical";
 
-export interface OrionContextItem {
-  id: string;
-  kind: "opportunity" | "resume";
-  label: string;
-  shortLabel: string;
-  meta: string;
-}
-
-export type ProposalStatus = "pending" | "approved" | "dismissed";
-
-export interface OrionActionProposal {
-  id: string;
-  kind: "pipeline" | "inbox" | "resume" | "memory" | "network";
-  label: string;
-  detail: string;
-  status: ProposalStatus;
-  deepLinkLabel?: string;
-  deepLinkHref?: string;
-}
-
-export interface OrionChatMessage extends UiChatMessage {
-  contextItems?: OrionContextItem[];
-  proposal?: OrionActionProposal;
-}
-
-export interface OrionConversation extends UiConversation {
-  messages: OrionChatMessage[];
-}
-
-const OPPORTUNITY_CONTEXT_ITEMS: OrionContextItem[] =
-  CANONICAL_OPPORTUNITIES.map((opp) => ({
-    id: opp.id,
-    kind: "opportunity",
-    label: `${opp.company} · ${opp.role}`,
-    shortLabel: opp.company,
-    meta: `${opp.stage} · ${opp.matchScore}%`,
-  }));
-
-const RESUME_CONTEXT_ITEMS: OrionContextItem[] = CANONICAL_RESUME_VARIANTS.map(
-  (variant) => ({
-    id: variant.id,
-    kind: "resume",
-    label: `${variant.name} (${variant.version})`,
-    shortLabel: `${variant.shortName} ${variant.version}`,
-    meta: variant.isDefault ? "Default" : variant.version,
-  })
-);
-
-const STARTER_PROMPTS = [
-  {
-    tag: "Jobs",
-    prompt: "Triage my overnight high-match jobs",
-  },
-  {
-    tag: "Interview",
-    prompt: "Prep me for Friday's Anthropic final loop",
-  },
-  {
-    tag: "Offer",
-    prompt: "Draft a negotiation reply to Stripe's offer",
-  },
-  {
-    tag: "Network",
-    prompt: "Find warm LinkedIn intro paths at Cursor",
-  },
-] as const;
-
-const PROPOSAL_KIND_LABEL: Record<OrionActionProposal["kind"], string> = {
-  pipeline: "Pipeline",
-  inbox: "Inbox",
-  resume: "Resumes",
-  memory: "Memory",
-  network: "Network",
-};
+const MAX_ATTACHMENTS_PER_MESSAGE = 5;
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const ALLOWED_EXTENSIONS = [".pdf", ".docx", ".md", ".txt"];
 
 const ORION_COMPOSER_SHELL =
   "w-full rounded-lg border border-border/80 bg-background px-3 pt-3.5 pb-2 " +
@@ -125,8 +73,6 @@ const ORION_COMPOSER_TEXTAREA =
 
 const ORION_SEND_BUTTON_CLASS =
   "size-9 [&_svg:not([class*='size-'])]:size-[18px]";
-
-const CHAT_BODY_CLASS = "text-[14.5px] leading-relaxed whitespace-pre-wrap";
 
 function timeOfDayGreeting(): string {
   const hour = new Date().getHours();
@@ -154,33 +100,60 @@ function formatMessageTime(ts: number): string {
   });
 }
 
-interface Attachment {
+interface StagedAttachmentItem {
   key: string;
-  file: File;
+  name: string;
+  status: "uploading" | "ready" | "error";
+  uploaded?: OrionAttachmentDto;
+  error?: string;
 }
 
 interface OrionChatProps {
   conversation: OrionConversation;
-  onSendMessage: (
-    text: string,
-    attachmentNames: string[],
-    contextItems: OrionContextItem[]
+  contextOptions: OrionContextOptions;
+  starterPrompts: OrionStarterPrompt[];
+  stats: OrionWorkspaceStats;
+  streaming: boolean;
+  loadingConversation?: boolean;
+  openRouterConfigured?: boolean;
+  resolvingProposalIds: Set<string>;
+  onSendMessage: (payload: OrionSendMessagePayload) => Promise<void> | void;
+  onStopStreaming: () => void;
+  onRetryLast?: () => void;
+  onResolveProposal: (
+    messageId: string,
+    proposalId: string,
+    status: "approved" | "dismissed" | "pending"
   ) => void;
-  onResolveProposal: (messageId: string, status: ProposalStatus) => void;
   firstName?: string;
 }
 
 export function OrionChat({
   conversation,
+  contextOptions,
+  starterPrompts,
+  stats,
+  streaming,
+  loadingConversation = false,
+  openRouterConfigured = true,
+  resolvingProposalIds,
   onSendMessage,
+  onStopStreaming,
+  onRetryLast,
   onResolveProposal,
   firstName,
 }: OrionChatProps) {
-  const [modelChoice, setModelChoice] =
-    useState<ModelChoice>(DEFAULT_MODEL_CHOICE);
+  const [modelChoice, setModelChoice] = useState<ModelChoice>(
+    conversation.modelChoice ?? DEFAULT_MODEL_CHOICE
+  );
   const [input, setInput] = useState("");
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [stagedAttachments, setStagedAttachments] = useState<
+    StagedAttachmentItem[]
+  >([]);
   const [contextItems, setContextItems] = useState<OrionContextItem[]>([]);
+  const [contextSearch, setContextSearch] = useState("");
+  const [dragging, setDragging] = useState(false);
+
   const greeting = useGreeting();
   const prefersReducedMotion = useReducedMotion();
 
@@ -190,10 +163,14 @@ export function OrionChat({
   const pinnedUserIdRef = useRef<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const diskInputRef = useRef<HTMLInputElement>(null);
-  const diskIdRef = useRef(0);
+  const uploadSeqRef = useRef(0);
+  const dragDepthRef = useRef(0);
 
   const messages = conversation.messages;
   const hasMessages = messages.length > 0;
+  const hasUploadingAttachments = stagedAttachments.some(
+    (a) => a.status === "uploading"
+  );
 
   useEffect(() => {
     const scroller = scrollerRef.current;
@@ -232,17 +209,113 @@ export function OrionChat({
     maxHeight: 240,
   });
 
-  function addDiskFiles(list: FileList | null) {
-    if (!list || list.length === 0) return;
-    const next = Array.from(list).map((file) => ({
-      key: `disk-${diskIdRef.current++}`,
-      file,
-    }));
-    setAttachments((prev) => [...prev, ...next]);
+  async function uploadFiles(fileList: FileList | File[] | null) {
+    if (!fileList || fileList.length === 0) return;
+    const incoming = Array.from(fileList);
+
+    const remainingSlots = Math.max(
+      0,
+      MAX_ATTACHMENTS_PER_MESSAGE - stagedAttachments.length
+    );
+    const toProcess = incoming.slice(0, remainingSlots);
+
+    for (const file of toProcess) {
+      const key = `att-${uploadSeqRef.current++}`;
+      const lower = file.name.toLowerCase();
+      const validExt = ALLOWED_EXTENSIONS.some((ext) => lower.endsWith(ext));
+
+      if (!validExt) {
+        setStagedAttachments((prev) => [
+          ...prev,
+          {
+            key,
+            name: file.name,
+            status: "error",
+            error: "Only .pdf, .docx, .md, and .txt files are supported.",
+          },
+        ]);
+        continue;
+      }
+
+      if (file.size > MAX_FILE_BYTES) {
+        setStagedAttachments((prev) => [
+          ...prev,
+          {
+            key,
+            name: file.name,
+            status: "error",
+            error: "File exceeds 10 MB limit.",
+          },
+        ]);
+        continue;
+      }
+
+      setStagedAttachments((prev) => [
+        ...prev,
+        { key, name: file.name, status: "uploading" },
+      ]);
+
+      try {
+        const formData = new FormData();
+        formData.append("file", file);
+        if (!conversation.isDraft) {
+          formData.append("conversationId", conversation.id);
+        }
+
+        const res = await fetch("/api/ai/attachments/extract", {
+          method: "POST",
+          body: formData,
+        });
+
+        const data = (await res.json().catch(() => ({}))) as {
+          attachment?: OrionAttachmentDto;
+          error?: string;
+        };
+
+        if (!res.ok || !data.attachment) {
+          setStagedAttachments((prev) =>
+            prev.map((item) =>
+              item.key === key
+                ? {
+                    ...item,
+                    status: "error",
+                    error: data.error ?? "Upload failed.",
+                  }
+                : item
+            )
+          );
+          continue;
+        }
+
+        setStagedAttachments((prev) =>
+          prev.map((item) =>
+            item.key === key
+              ? {
+                  ...item,
+                  status: "ready",
+                  uploaded: data.attachment,
+                }
+              : item
+          )
+        );
+      } catch {
+        setStagedAttachments((prev) =>
+          prev.map((item) =>
+            item.key === key
+              ? {
+                  ...item,
+                  status: "error",
+                  error: "Network error while uploading.",
+                }
+              : item
+          )
+        );
+      }
+    }
   }
 
   function removeAttachment(key: string) {
-    setAttachments((prev) => prev.filter((a) => a.key !== key));
+    setStagedAttachments((prev) => prev.filter((a) => a.key !== key));
   }
 
   function toggleContextItem(item: OrionContextItem) {
@@ -258,24 +331,93 @@ export function OrionChat({
   }
 
   function handleSend(overrideText?: string) {
+    if (streaming || hasUploadingAttachments) return;
     const text = (overrideText ?? input).trim();
-    if (!text && attachments.length === 0 && contextItems.length === 0) return;
-    onSendMessage(
+    const readyAttachments = stagedAttachments
+      .filter((a) => a.status === "ready" && a.uploaded)
+      .map((a) => a.uploaded!);
+
+    if (!text && readyAttachments.length === 0 && contextItems.length === 0) {
+      return;
+    }
+
+    void onSendMessage({
       text,
-      attachments.map((a) => a.file.name),
-      contextItems
-    );
+      modelChoice,
+      attachments: readyAttachments,
+      contextItems,
+    });
+
     setInput("");
-    setAttachments([]);
+    setStagedAttachments([]);
     setContextItems([]);
   }
 
-  const canSend =
-    input.trim().length > 0 ||
-    attachments.length > 0 ||
-    contextItems.length > 0;
+  const dropHandlers = {
+    onDragEnter: (e: React.DragEvent) => {
+      if (!e.dataTransfer.types.includes("Files")) return;
+      dragDepthRef.current += 1;
+      setDragging(true);
+    },
+    onDragOver: (e: React.DragEvent) => {
+      if (!e.dataTransfer.types.includes("Files")) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+    },
+    onDragLeave: (e: React.DragEvent) => {
+      if (!e.dataTransfer.types.includes("Files")) return;
+      dragDepthRef.current -= 1;
+      if (dragDepthRef.current <= 0) {
+        dragDepthRef.current = 0;
+        setDragging(false);
+      }
+    },
+    onDrop: (e: React.DragEvent) => {
+      if (!e.dataTransfer.types.includes("Files")) return;
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setDragging(false);
+      void uploadFiles(e.dataTransfer.files);
+    },
+    onPaste: (e: React.ClipboardEvent) => {
+      const files = Array.from(e.clipboardData?.files ?? []);
+      if (files.length === 0) return;
+      if (e.clipboardData.getData("text/plain").trim()) return;
+      e.preventDefault();
+      void uploadFiles(files);
+    },
+  };
 
-  const hasComposerChips = contextItems.length > 0 || attachments.length > 0;
+  const readyAttachmentsCount = stagedAttachments.filter(
+    (a) => a.status === "ready"
+  ).length;
+  const canSend =
+    !streaming &&
+    !hasUploadingAttachments &&
+    (input.trim().length > 0 ||
+      readyAttachmentsCount > 0 ||
+      contextItems.length > 0);
+
+  const hasComposerChips =
+    contextItems.length > 0 || stagedAttachments.length > 0;
+
+  const totalContextItems =
+    contextOptions.opportunities.length + contextOptions.resumes.length;
+  const searchLower = contextSearch.trim().toLowerCase();
+  const filteredOpps = searchLower
+    ? contextOptions.opportunities.filter(
+        (o) =>
+          o.label.toLowerCase().includes(searchLower) ||
+          o.meta.toLowerCase().includes(searchLower)
+      )
+    : contextOptions.opportunities;
+  const filteredResumes = searchLower
+    ? contextOptions.resumes.filter(
+        (r) =>
+          r.label.toLowerCase().includes(searchLower) ||
+          r.meta.toLowerCase().includes(searchLower)
+      )
+    : contextOptions.resumes;
 
   const composerAttachments = hasComposerChips && (
     <div className="mb-2.5 flex flex-wrap gap-1.5 px-1">
@@ -298,13 +440,33 @@ export function OrionChat({
           </button>
         </span>
       ))}
-      {attachments.map((a) => (
+      {stagedAttachments.map((a) => (
         <span
           key={a.key}
-          className="ty-caption flex items-center gap-1 rounded-sm border border-border/80 bg-background-subtle py-0.5 pr-1 pl-2 text-primary-text"
+          title={a.error ?? a.name}
+          className={cn(
+            "ty-caption flex items-center gap-1 rounded-sm border py-0.5 pr-1 pl-2",
+            a.status === "error"
+              ? "border-destructive/45 bg-destructive/10 text-destructive"
+              : "border-border/80 bg-background-subtle text-primary-text"
+          )}
         >
-          <Paperclip className="size-3.5 text-tertiary-text" strokeWidth={1.6} />
-          <span className="max-w-[180px] truncate">{a.file.name}</span>
+          {a.status === "uploading" ? (
+            <Loading01
+              className="size-3.5 animate-spin text-primary"
+              strokeWidth={1.8}
+            />
+          ) : a.status === "error" ? (
+            <AlertCircle className="size-3.5 shrink-0" />
+          ) : (
+            <Paperclip
+              className="size-3.5 text-tertiary-text"
+              strokeWidth={1.6}
+            />
+          )}
+          <span className="max-w-[180px] truncate">
+            {a.error ? `${a.name} (${a.error})` : a.name}
+          </span>
           <button
             type="button"
             aria-label="Remove attachment"
@@ -325,8 +487,9 @@ export function OrionChat({
           type="button"
           size="icon-sm"
           variant="ghost"
-          aria-label="Upload from disk"
-          title="Upload file"
+          disabled={streaming || stagedAttachments.length >= MAX_ATTACHMENTS_PER_MESSAGE}
+          aria-label="Upload file (.pdf, .docx, .md, .txt)"
+          title="Upload .pdf, .docx, .md, or .txt"
           onClick={() => diskInputRef.current?.click()}
         >
           <Plus strokeWidth={1.6} />
@@ -334,12 +497,13 @@ export function OrionChat({
 
         <DropdownMenu>
           <DropdownMenuTrigger
+            disabled={streaming}
             render={
               <button
                 type="button"
                 aria-label="Attach CRM context"
                 className={cn(
-                  "inline-flex h-8 items-center gap-1.5 rounded-sm border px-2 font-mono text-[11px] transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  "inline-flex h-8 items-center gap-1.5 rounded-sm border px-2 font-mono text-[11px] transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
                   contextItems.length > 0
                     ? "border-primary/35 bg-primary/[0.08] text-foreground hover:bg-primary/12"
                     : "border-border/70 bg-transparent text-muted-foreground hover:border-border hover:bg-accent/60 hover:text-foreground"
@@ -360,33 +524,52 @@ export function OrionChat({
             align="start"
             side="top"
             sideOffset={6}
-            className="w-72 rounded-sm border border-border p-1"
+            className="max-h-80 w-72 overflow-y-auto rounded-sm border border-border p-1"
           >
+            {totalContextItems > 8 && (
+              <div className="px-1.5 pt-1 pb-1.5">
+                <input
+                  type="text"
+                  value={contextSearch}
+                  onChange={(e) => setContextSearch(e.target.value)}
+                  onKeyDown={(e) => e.stopPropagation()}
+                  placeholder="Filter opportunities or resumes…"
+                  className="h-7 w-full rounded-sm border border-border bg-background px-2 text-xs outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                />
+              </div>
+            )}
+
             <DropdownMenuGroup>
               <DropdownMenuLabel className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
                 <Briefcase className="size-3" />
                 Opportunities
               </DropdownMenuLabel>
-              {OPPORTUNITY_CONTEXT_ITEMS.map((item) => {
-                const isSelected = contextItems.some((c) => c.id === item.id);
-                return (
-                  <DropdownMenuCheckboxItem
-                    key={item.id}
-                    checked={isSelected}
-                    onCheckedChange={() => toggleContextItem(item)}
-                    className="rounded-sm py-1.5 text-xs"
-                  >
-                    <div className="flex min-w-0 flex-1 flex-col">
-                      <span className="truncate font-medium text-foreground">
-                        {item.shortLabel}
-                      </span>
-                      <span className="truncate font-mono text-[10px] text-muted-foreground">
-                        {item.meta}
-                      </span>
-                    </div>
-                  </DropdownMenuCheckboxItem>
-                );
-              })}
+              {filteredOpps.length === 0 ? (
+                <p className="px-2 py-1.5 text-xs text-muted-foreground">
+                  No active opportunities yet.
+                </p>
+              ) : (
+                filteredOpps.map((item) => {
+                  const isSelected = contextItems.some((c) => c.id === item.id);
+                  return (
+                    <DropdownMenuCheckboxItem
+                      key={item.id}
+                      checked={isSelected}
+                      onCheckedChange={() => toggleContextItem(item)}
+                      className="rounded-sm py-1.5 text-xs"
+                    >
+                      <div className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate font-medium text-foreground">
+                          {item.shortLabel}
+                        </span>
+                        <span className="truncate font-mono text-[10px] text-muted-foreground">
+                          {item.meta}
+                        </span>
+                      </div>
+                    </DropdownMenuCheckboxItem>
+                  );
+                })
+              )}
             </DropdownMenuGroup>
 
             <DropdownMenuSeparator />
@@ -396,26 +579,32 @@ export function OrionChat({
                 <FileText className="size-3" />
                 Resume Variants
               </DropdownMenuLabel>
-              {RESUME_CONTEXT_ITEMS.map((item) => {
-                const isSelected = contextItems.some((c) => c.id === item.id);
-                return (
-                  <DropdownMenuCheckboxItem
-                    key={item.id}
-                    checked={isSelected}
-                    onCheckedChange={() => toggleContextItem(item)}
-                    className="rounded-sm py-1.5 text-xs"
-                  >
-                    <div className="flex min-w-0 flex-1 flex-col">
-                      <span className="truncate font-medium text-foreground">
-                        {item.label}
-                      </span>
-                      <span className="truncate font-mono text-[10px] text-muted-foreground">
-                        {item.meta}
-                      </span>
-                    </div>
-                  </DropdownMenuCheckboxItem>
-                );
-              })}
+              {filteredResumes.length === 0 ? (
+                <p className="px-2 py-1.5 text-xs text-muted-foreground">
+                  No resume variants uploaded yet.
+                </p>
+              ) : (
+                filteredResumes.map((item) => {
+                  const isSelected = contextItems.some((c) => c.id === item.id);
+                  return (
+                    <DropdownMenuCheckboxItem
+                      key={item.id}
+                      checked={isSelected}
+                      onCheckedChange={() => toggleContextItem(item)}
+                      className="rounded-sm py-1.5 text-xs"
+                    >
+                      <div className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate font-medium text-foreground">
+                          {item.label}
+                        </span>
+                        <span className="truncate font-mono text-[10px] text-muted-foreground">
+                          {item.meta}
+                        </span>
+                      </div>
+                    </DropdownMenuCheckboxItem>
+                  );
+                })
+              )}
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
@@ -425,13 +614,28 @@ export function OrionChat({
         <ModelPicker
           value={modelChoice}
           onChange={setModelChoice}
+          disabled={streaming}
           className="h-9"
         />
-        <SendButton
-          onClick={() => handleSend()}
-          disabled={!canSend}
-          className={ORION_SEND_BUTTON_CLASS}
-        />
+        {streaming ? (
+          <Button
+            type="button"
+            size="icon"
+            variant="destructive"
+            aria-label="Stop generating"
+            title="Stop generating"
+            onClick={onStopStreaming}
+            className="size-9 shrink-0 rounded-full"
+          >
+            <Square className="size-3.5 fill-current" />
+          </Button>
+        ) : (
+          <SendButton
+            onClick={() => handleSend()}
+            disabled={!canSend}
+            className={ORION_SEND_BUTTON_CLASS}
+          />
+        )}
       </div>
     </div>
   );
@@ -440,18 +644,45 @@ export function OrionChat({
     <input
       ref={diskInputRef}
       type="file"
+      accept=".pdf,.docx,.md,.txt"
       multiple
       className="hidden"
       onChange={(e) => {
-        addDiskFiles(e.target.files);
+        void uploadFiles(e.target.files);
         e.target.value = "";
       }}
     />
   );
 
+  const setupNotice = !openRouterConfigured && (
+    <div className="mb-3 flex items-center gap-2 rounded-sm border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-foreground">
+      <AlertCircle className="size-3.5 shrink-0 text-amber-500" />
+      <span>
+        Add <code className="font-mono">OPENROUTER_API_KEY</code> in{" "}
+        <code className="font-mono">.env.local</code> to enable live streaming
+        Orion responses.
+      </span>
+    </div>
+  );
+
+  if (loadingConversation) {
+    return (
+      <div className="relative flex h-full min-h-0 flex-1 items-center justify-center bg-background-surface">
+        <div className="flex items-center gap-2 font-mono text-xs text-muted-foreground">
+          <Loading01 className="size-4 animate-spin text-primary" strokeWidth={1.8} />
+          Loading conversation…
+        </div>
+      </div>
+    );
+  }
+
   if (!hasMessages) {
     return (
-      <div className="relative flex h-full min-h-0 flex-1 flex-col bg-background-surface">
+      <div
+        className="relative flex h-full min-h-0 flex-1 flex-col bg-background-surface"
+        {...dropHandlers}
+      >
+        {dragging && <DropOverlay label="Drop .pdf, .docx, .md, or .txt to attach" />}
         <div className="relative flex flex-1 items-center justify-center overflow-y-auto py-10">
           <div
             aria-hidden
@@ -476,9 +707,10 @@ export function OrionChat({
                 {firstName ? `${greeting}, ${firstName}` : greeting}
               </h1>
               <p className="mt-2 font-mono text-[11px] text-muted-foreground">
-                {CANONICAL_OPPORTUNITIES.length} active roles ·{" "}
-                {CANONICAL_RESUME_VARIANTS.length} resume variants · attach any
-                entity with @ Context
+                {stats.activeRoles} active role{stats.activeRoles === 1 ? "" : "s"} ·{" "}
+                {stats.resumeCount} resume variant{stats.resumeCount === 1 ? "" : "s"} ·{" "}
+                {stats.draftsReady} draft{stats.draftsReady === 1 ? "" : "s"} ready · attach
+                any entity with @ Context
               </p>
             </motion.div>
 
@@ -492,6 +724,7 @@ export function OrionChat({
               }
               className="w-full"
             >
+              {setupNotice}
               <div className={ORION_COMPOSER_SHELL}>
                 {composerAttachments}
                 <textarea
@@ -506,7 +739,7 @@ export function OrionChat({
                     }
                   }}
                   rows={2}
-                  placeholder="Ask Orion to triage jobs, prep an interview, or draft a follow-up…"
+                  placeholder="Ask Orion to triage remote EA roles, prep an executive interview, or draft outbound…"
                   className={ORION_COMPOSER_TEXTAREA}
                 />
                 {composerFooter}
@@ -514,12 +747,13 @@ export function OrionChat({
               </div>
 
               <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {STARTER_PROMPTS.map((item) => (
+                {starterPrompts.map((item) => (
                   <button
                     key={item.prompt}
                     type="button"
+                    disabled={streaming}
                     onClick={() => handleSend(item.prompt)}
-                    className="group flex flex-col items-start gap-1.5 rounded-sm border border-border/75 bg-card/60 px-3.5 py-3 text-left transition-colors hover:border-primary/40 hover:bg-accent/45"
+                    className="group flex flex-col items-start gap-1.5 rounded-sm border border-border/75 bg-card/60 px-3.5 py-3 text-left transition-colors hover:border-primary/40 hover:bg-accent/45 disabled:opacity-50"
                   >
                     <div className="flex w-full items-center justify-between">
                       <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground group-hover:text-primary">
@@ -541,19 +775,29 @@ export function OrionChat({
   }
 
   return (
-    <div className="relative flex h-full min-h-0 flex-1 flex-col bg-background-surface">
+    <div
+      className="relative flex h-full min-h-0 flex-1 flex-col bg-background-surface"
+      {...dropHandlers}
+    >
+      {dragging && <DropOverlay label="Drop .pdf, .docx, .md, or .txt to attach" />}
       <div
         ref={scrollerRef}
         className="min-h-0 flex-1 overflow-y-auto px-4 pt-6 pb-48"
       >
         <div className="mx-auto w-full max-w-3xl">
+          {setupNotice}
           <div ref={contentRef} className="relative flex flex-col gap-6">
-            {messages.map((m) => (
+            {messages.map((m, idx) => (
               <div key={m.id} data-mid={m.id} className="flex flex-col gap-2">
                 <MessageBubble
                   message={m}
+                  isLastAssistant={
+                    m.role === "assistant" && idx === messages.length - 1
+                  }
                   prefersReducedMotion={Boolean(prefersReducedMotion)}
+                  resolvingProposalIds={resolvingProposalIds}
                   onResolveProposal={onResolveProposal}
+                  onRetry={onRetryLast}
                 />
               </div>
             ))}
@@ -589,118 +833,83 @@ export function OrionChat({
   );
 }
 
-function ActionProposalCard({
-  proposal,
-  onResolve,
-}: {
-  proposal: OrionActionProposal;
-  onResolve: (status: ProposalStatus) => void;
-}) {
-  const isApproved = proposal.status === "approved";
-  const isDismissed = proposal.status === "dismissed";
+function ToolActivityStrip({ tools }: { tools: OrionToolCallRecord[] }) {
+  const [expanded, setExpanded] = useState(false);
+  if (tools.length === 0) return null;
+
+  const runningTools = tools.filter((t) => t.status === "running");
+  if (runningTools.length > 0) {
+    return (
+      <div className="mb-2 flex flex-wrap gap-1.5">
+        {runningTools.map((t) => (
+          <span
+            key={t.toolCallId || t.name}
+            className="inline-flex items-center gap-1.5 rounded-sm border border-primary/25 bg-primary/[0.06] px-2 py-0.5 font-mono text-[11px] text-muted-foreground"
+          >
+            <Loading01
+              className="size-3 animate-spin text-primary"
+              strokeWidth={1.8}
+            />
+            {t.label}
+          </span>
+        ))}
+      </div>
+    );
+  }
 
   return (
-    <div
-      className={cn(
-        "mt-2.5 w-full rounded-sm border px-3.5 py-3 transition-colors",
-        isApproved && "border-primary/35 bg-primary/[0.06]",
-        isDismissed && "border-border/55 bg-muted/30 opacity-75",
-        !isApproved && !isDismissed && "border-border/80 bg-card/70"
-      )}
-    >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-          <span
-            className={cn(
-              "size-1.5 rounded-full",
-              isApproved
-                ? "bg-primary"
-                : isDismissed
-                  ? "bg-muted-foreground/50"
-                  : "bg-primary/80"
-            )}
-            aria-hidden
-          />
-          <span>Proposed action</span>
-          <span className="text-border">·</span>
-          <span>{PROPOSAL_KIND_LABEL[proposal.kind]}</span>
+    <div className="mb-1.5">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="inline-flex items-center gap-1.5 rounded-sm border border-border/70 bg-card/50 px-2 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:border-border hover:text-foreground"
+      >
+        <Wrench className="size-2.5 text-primary" />
+        Used {tools.length} tool{tools.length === 1 ? "" : "s"}
+      </button>
+      {expanded && (
+        <div className="mt-1.5 flex flex-wrap gap-1">
+          {tools.map((t) => (
+            <span
+              key={t.toolCallId || t.name}
+              className="rounded-sm border border-border/60 bg-muted/40 px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
+            >
+              {t.name}
+              {t.status === "error" ? " (error)" : ""}
+            </span>
+          ))}
         </div>
-
-        {isApproved && (
-          <span className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-primary">
-            <Check className="size-3" strokeWidth={2.2} />
-            Approved
-          </span>
-        )}
-        {isDismissed && (
-          <span className="font-mono text-[11px] text-muted-foreground">
-            Dismissed
-          </span>
-        )}
-      </div>
-
-      <p className="mt-1.5 text-[13.5px] font-medium text-foreground">
-        {proposal.label}
-      </p>
-      <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-        {proposal.detail}
-      </p>
-
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        {proposal.status === "pending" ? (
-          <>
-            <button
-              type="button"
-              onClick={() => onResolve("approved")}
-              className="inline-flex items-center gap-1.5 rounded-sm bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
-            >
-              <Check className="size-3.5" strokeWidth={2} />
-              Approve
-            </button>
-            <button
-              type="button"
-              onClick={() => onResolve("dismissed")}
-              className="inline-flex items-center rounded-sm border border-border bg-transparent px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            >
-              Dismiss
-            </button>
-          </>
-        ) : (
-          <button
-            type="button"
-            onClick={() => onResolve("pending")}
-            className="font-mono text-[11px] text-muted-foreground underline-offset-2 transition-colors hover:text-foreground hover:underline"
-          >
-            Undo
-          </button>
-        )}
-
-        {proposal.deepLinkHref && proposal.deepLinkLabel && (
-          <Link
-            href={proposal.deepLinkHref}
-            className="ml-auto inline-flex items-center gap-1 font-mono text-[11px] text-primary transition-colors hover:underline"
-          >
-            {proposal.deepLinkLabel}
-            <span aria-hidden>→</span>
-          </Link>
-        )}
-      </div>
+      )}
     </div>
   );
 }
 
 function MessageBubble({
   message,
+  isLastAssistant,
   prefersReducedMotion,
+  resolvingProposalIds,
   onResolveProposal,
+  onRetry,
 }: {
   message: OrionChatMessage;
+  isLastAssistant: boolean;
   prefersReducedMotion: boolean;
-  onResolveProposal: (messageId: string, status: ProposalStatus) => void;
+  resolvingProposalIds: Set<string>;
+  onResolveProposal: (
+    messageId: string,
+    proposalId: string,
+    status: "approved" | "dismissed" | "pending"
+  ) => void;
+  onRetry?: () => void;
 }) {
   const isUser = message.role === "user";
   const attachments = message.attachments ?? [];
   const contextItems = message.contextItems ?? [];
+  const toolCalls = message.toolCalls ?? [];
+  const proposals = message.proposals ?? [];
+  const isStreaming = message.status === "streaming";
+  const isError = message.status === "error";
 
   return (
     <div
@@ -727,9 +936,9 @@ function MessageBubble({
               <span className="max-w-[180px] truncate">{ctx.shortLabel}</span>
             </span>
           ))}
-          {attachments.map((a, i) => (
+          {attachments.map((a) => (
             <span
-              key={i}
+              key={a.id}
               className="ty-caption flex items-center gap-1 rounded-sm border border-border bg-background px-2 py-0.5 text-primary-text"
             >
               <Paperclip
@@ -742,32 +951,91 @@ function MessageBubble({
         </div>
       )}
 
-      {isUser
-        ? message.text && (
-            <div className="max-w-[85%] rounded-lg border border-border/70 bg-background-subtle px-3.5 py-2 text-primary-text">
-              <div className={CHAT_BODY_CLASS}>{message.text}</div>
+      {isUser ? (
+        message.text && (
+          <div className="max-w-[85%] rounded-lg border border-border/70 bg-background-subtle px-3.5 py-2 text-primary-text">
+            <div className="text-[14.5px] leading-relaxed whitespace-pre-wrap">
+              {message.text}
             </div>
-          )
-        : message.text && (
-            <motion.div
-              className="w-full text-primary-text"
-              initial={prefersReducedMotion ? false : { opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={
-                prefersReducedMotion
-                  ? { duration: 0 }
-                  : { duration: 0.2, ease: "easeOut" }
-              }
-            >
-              <div className={CHAT_BODY_CLASS}>{message.text}</div>
-              {message.proposal && (
-                <ActionProposalCard
-                  proposal={message.proposal}
-                  onResolve={(status) => onResolveProposal(message.id, status)}
-                />
-              )}
-            </motion.div>
+          </div>
+        )
+      ) : (
+        <motion.div
+          className="w-full text-primary-text"
+          initial={prefersReducedMotion ? false : { opacity: 0, y: 4 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={
+            prefersReducedMotion
+              ? { duration: 0 }
+              : { duration: 0.2, ease: "easeOut" }
+          }
+        >
+          {toolCalls.length > 0 && <ToolActivityStrip tools={toolCalls} />}
+
+          {message.text ? (
+            <OrionMarkdown content={message.text} />
+          ) : isStreaming ? (
+            <div className="flex items-center gap-2 py-1 font-mono text-xs text-muted-foreground">
+              <Loading01
+                className="size-3.5 animate-spin text-primary"
+                strokeWidth={1.8}
+              />
+              Thinking…
+            </div>
+          ) : null}
+
+          {isStreaming && message.text && (
+            <span
+              aria-hidden
+              className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-xs bg-primary/70 align-middle"
+            />
           )}
+
+          {isError && (
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-sm border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              <div className="flex items-center gap-1.5">
+                <AlertCircle className="size-3.5 shrink-0" />
+                <span>
+                  {message.errorMessage || "Orion encountered an error responding."}
+                </span>
+              </div>
+              {isLastAssistant && onRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-destructive/30 px-2 py-0.5 font-mono text-[11px] hover:bg-destructive/15"
+                >
+                  <RefreshCw className="size-3" />
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
+
+          {proposals.map((proposal) => (
+            <ActionProposalCard
+              key={proposal.id}
+              proposal={proposal}
+              resolving={resolvingProposalIds.has(proposal.id)}
+              onResolve={(status) =>
+                onResolveProposal(message.id, proposal.id, status)
+              }
+            />
+          ))}
+
+          {message.deepLink && (
+            <div className="mt-2.5">
+              <Link
+                href={message.deepLink.href}
+                className="inline-flex items-center gap-1.5 rounded-sm border border-primary/25 bg-primary/[0.06] px-2.5 py-1 font-mono text-[11px] text-primary transition-colors hover:border-primary/45 hover:bg-primary/12"
+              >
+                {message.deepLink.label}
+                <span aria-hidden>→</span>
+              </Link>
+            </div>
+          )}
+        </motion.div>
+      )}
 
       <time
         dateTime={new Date(message.createdAt).toISOString()}
@@ -776,7 +1044,7 @@ function MessageBubble({
         {formatMessageTime(message.createdAt)}
       </time>
 
-      {!isUser && message.text && (
+      {!isUser && message.text && !isStreaming && (
         <div className="flex items-center gap-0.5">
           <CopyButton text={message.text} />
         </div>
@@ -798,20 +1066,21 @@ function CopyButton({ text }: { text: string }) {
     }
   }
 
-  const label = copied ? "Copied" : "Copy";
   return (
-    <button
+    <Button
       type="button"
+      size="icon-sm"
+      variant="ghost"
+      aria-label={copied ? "Copied" : "Copy message"}
+      title={copied ? "Copied" : "Copy"}
       onClick={handleCopy}
-      aria-label={label}
-      title={label}
-      className="flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-tertiary-text transition-colors hover:bg-background-hover hover:text-primary-text"
+      className="size-7 text-muted-foreground hover:text-foreground"
     >
       {copied ? (
-        <Check className="size-3.5 text-data-accent" strokeWidth={1.8} />
+        <Check className="size-3.5 text-primary" strokeWidth={1.8} />
       ) : (
         <Copy01 className="size-3.5" strokeWidth={1.6} />
       )}
-    </button>
+    </Button>
   );
 }

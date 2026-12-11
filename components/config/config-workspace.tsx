@@ -1,25 +1,27 @@
 "use client";
 
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
+  AlertCircleIcon,
   ArrowUpRightIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CopyIcon,
+  Loader2Icon,
+  MailCheckIcon,
   PlusIcon,
   RotateCcwIcon,
   SparklesIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { AffiliationsEditor } from "@/components/config/affiliations-editor";
+import { ApplicationProfileEditor } from "@/components/config/application-profile-editor";
+import { DreamJobCard } from "@/components/config/dream-job-card";
+import { MemoryRulesPanel } from "@/components/config/memory-rules-panel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
@@ -32,98 +34,37 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  bagchaseHref,
-  CANONICAL_RESUME_VARIANTS,
-} from "@/lib/bagchase/canonical";
+import { bagchaseHref } from "@/lib/bagchase/canonical";
 import {
   COMPANY_STAGE_OPTIONS,
   computeConfigReadiness,
   CONFIG_SECTIONS,
-  CONFIG_STORAGE_KEY,
   DISCOVERY_CADENCES,
-  EQUITY_PREFERENCES,
+  EMPLOYMENT_TYPE_OPTIONS,
+  formatHourlyEquivalent,
+  formatUsd,
   INITIAL_SEARCH_CONFIG,
   PROSE_TONES,
   RESUME_EXPORT_FORMATS,
-  SENIORITY_OPTIONS,
+  ROLE_LEVEL_OPTIONS,
   TAILORING_LEVELS,
   WORK_MODE_OPTIONS,
 } from "@/lib/config/data";
 import type {
+  ApplicationProfile,
   ConfigSection,
+  ConfigWorkspaceHydration,
   DealbreakerItem,
+  DreamJobRubric,
+  EmploymentTypeOption,
   ExperienceHighlightItem,
+  MemoryRuleCategory,
   MemoryRuleItem,
+  ProfileAffiliations,
   ScoringWeights,
   SearchConfigState,
 } from "@/lib/config/types";
 import { cn } from "@/lib/utils";
-
-const CONFIG_SYNC_EVENT = "bagchase-search-config-updated";
-
-let cachedRawConfig: string | null = null;
-let cachedParsedConfig: SearchConfigState = INITIAL_SEARCH_CONFIG;
-
-function getConfigSnapshot(): SearchConfigState {
-  if (typeof window === "undefined") return INITIAL_SEARCH_CONFIG;
-  try {
-    const raw = window.localStorage.getItem(CONFIG_STORAGE_KEY);
-    if (raw === cachedRawConfig) {
-      return cachedParsedConfig;
-    }
-    cachedRawConfig = raw;
-    if (!raw) {
-      cachedParsedConfig = INITIAL_SEARCH_CONFIG;
-      return cachedParsedConfig;
-    }
-    const parsed = JSON.parse(raw) as Partial<SearchConfigState>;
-    cachedParsedConfig = {
-      ...INITIAL_SEARCH_CONFIG,
-      ...parsed,
-      scoringWeights: {
-        ...INITIAL_SEARCH_CONFIG.scoringWeights,
-        ...(parsed.scoringWeights ?? {}),
-      },
-    };
-    return cachedParsedConfig;
-  } catch {
-    return INITIAL_SEARCH_CONFIG;
-  }
-}
-
-function getServerConfigSnapshot(): SearchConfigState {
-  return INITIAL_SEARCH_CONFIG;
-}
-
-function subscribeToConfig(callback: () => void): () => void {
-  if (typeof window === "undefined") return () => {};
-  const onStorage = (e: StorageEvent) => {
-    if (e.key === null || e.key === CONFIG_STORAGE_KEY) {
-      callback();
-    }
-  };
-  const onLocalUpdate = () => callback();
-  window.addEventListener("storage", onStorage);
-  window.addEventListener(CONFIG_SYNC_EVENT, onLocalUpdate);
-  return () => {
-    window.removeEventListener("storage", onStorage);
-    window.removeEventListener(CONFIG_SYNC_EVENT, onLocalUpdate);
-  };
-}
-
-function writeStoredConfig(next: SearchConfigState | null) {
-  try {
-    if (next === null) {
-      window.localStorage.removeItem(CONFIG_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(next));
-    }
-  } catch {
-    // Ignore storage quota errors
-  }
-  window.dispatchEvent(new Event(CONFIG_SYNC_EVENT));
-}
 
 function parseConfigSection(raw: string | null): ConfigSection {
   if (
@@ -216,11 +157,13 @@ function MultiSelectChips<T extends string>({
   values,
   onToggle,
   ariaLabel,
+  formatLabel,
 }: {
   options: readonly T[];
   values: readonly T[];
   onToggle: (option: T) => void;
   ariaLabel: string;
+  formatLabel?: (option: T) => string;
 }) {
   return (
     <div
@@ -244,7 +187,7 @@ function MultiSelectChips<T extends string>({
             )}
           >
             {active ? <CheckIcon className="size-3" /> : null}
-            <span>{option}</span>
+            <span>{formatLabel ? formatLabel(option) : option}</span>
           </button>
         );
       })}
@@ -341,7 +284,13 @@ function TagListEditor({
   );
 }
 
-export function ConfigWorkspace() {
+type SaveStatus = "idle" | "saving" | "saved" | "error";
+
+export function ConfigWorkspace({
+  initialData,
+}: {
+  initialData: ConfigWorkspaceHydration;
+}) {
   const router = useRouter();
   const searchParams = useSearchParams();
   const rawUrlSection = searchParams.get("section");
@@ -356,16 +305,24 @@ export function ConfigWorkspace() {
       ? optimisticSection.section
       : urlSection;
 
-  const config = useSyncExternalStore(
-    subscribeToConfig,
-    getConfigSnapshot,
-    getServerConfigSnapshot
+  const [config, setConfig] = useState<SearchConfigState>(initialData.config);
+  const [affiliations, setAffiliations] = useState<ProfileAffiliations>(
+    initialData.affiliations
+  );
+  const [applicationProfile, setApplicationProfile] =
+    useState<ApplicationProfile>(initialData.applicationProfile);
+
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [copiedJson, setCopiedJson] = useState(false);
+  const [dreamCompaniesOpen, setDreamCompaniesOpen] = useState(
+    initialData.config.dreamCompanies.length > 0
   );
 
-  // Quiet "Saved" feedback indicator
-  const [savedVisible, setSavedVisible] = useState(false);
-  const [copiedJson, setCopiedJson] = useState(false);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Pending debounced patch accumulator
+  const pendingPatchRef = useRef<Record<string, unknown>>({});
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statusClearRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Local draft inputs for structured lists
   const [newHighlightTitle, setNewHighlightTitle] = useState("");
@@ -377,52 +334,220 @@ export function ConfigWorkspace() {
     "hard" | "soft"
   >("hard");
 
-  const [newMemorySummary, setNewMemorySummary] = useState("");
-  const [newMemorySentiment, setNewMemorySentiment] = useState<
-    "positive" | "negative"
-  >("positive");
+  const isSupabaseMode = initialData.persistenceMode === "supabase";
 
-  const notifySaved = useCallback(() => {
-    setSavedVisible(true);
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
+  async function flushPatch() {
+    const payload = { ...pendingPatchRef.current };
+    pendingPatchRef.current = {};
+    if (Object.keys(payload).length === 0) return;
+
+    if (!isSupabaseMode) {
+      setSaveStatus("saved");
+      if (statusClearRef.current) clearTimeout(statusClearRef.current);
+      statusClearRef.current = setTimeout(() => setSaveStatus("idle"), 2000);
+      return;
     }
-    saveTimerRef.current = setTimeout(() => {
-      setSavedVisible(false);
-    }, 2000);
-  }, []);
+
+    setSaveStatus("saving");
+    setSaveError(null);
+
+    try {
+      const res = await fetch("/api/config", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        configVersion?: number;
+        error?: string;
+      };
+
+      if (!res.ok) {
+        setSaveStatus("error");
+        setSaveError(data.error || "Could not save changes.");
+        return;
+      }
+
+      if (typeof data.configVersion === "number") {
+        setConfig((prev) => ({
+          ...prev,
+          configVersion: data.configVersion ?? prev.configVersion,
+        }));
+      }
+
+      setSaveStatus("saved");
+      if (statusClearRef.current) clearTimeout(statusClearRef.current);
+      statusClearRef.current = setTimeout(() => setSaveStatus("idle"), 2400);
+    } catch {
+      setSaveStatus("error");
+      setSaveError("Network error while saving.");
+    }
+  }
+
+  function queuePatch(patch: Record<string, unknown>, immediate = false) {
+    pendingPatchRef.current = { ...pendingPatchRef.current, ...patch };
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+    }
+    if (immediate) {
+      void flushPatch();
+    } else {
+      debounceTimerRef.current = setTimeout(() => {
+        void flushPatch();
+      }, 450);
+    }
+  }
 
   useEffect(() => {
     return () => {
-      if (saveTimerRef.current) {
-        clearTimeout(saveTimerRef.current);
-      }
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+      if (statusClearRef.current) clearTimeout(statusClearRef.current);
     };
   }, []);
 
-  const updateConfig = useCallback(
-    (updater: (prev: SearchConfigState) => SearchConfigState) => {
-      const current = getConfigSnapshot();
-      const next = updater(current);
-      writeStoredConfig(next);
-      notifySaved();
-    },
-    [notifySaved]
-  );
+  function updateField<K extends keyof SearchConfigState>(
+    key: K,
+    value: SearchConfigState[K],
+    options: { immediate?: boolean; extraPatch?: Record<string, unknown> } = {}
+  ) {
+    setConfig((prev) => {
+      const next: SearchConfigState = { ...prev, [key]: value };
+      if (key === "roleLevels" && Array.isArray(value)) {
+        next.seniorityLevels = value as SearchConfigState["seniorityLevels"];
+      }
+      if (key === "compFloorUsd" && typeof value === "number") {
+        next.compFloorK = Math.round(value / 1000);
+      }
+      if (key === "compTargetUsd" && typeof value === "number") {
+        next.compTargetK = Math.round(value / 1000);
+      }
+      return next;
+    });
+
+    // Only send DB-persisted columns in PATCH /api/config
+    const patchPayload: Record<string, unknown> = {
+      ...(options.extraPatch ?? {}),
+    };
+    const persistedKeys = new Set<keyof SearchConfigState>([
+      "dreamJobPrompt",
+      "dreamJobRubric",
+      "targetTitles",
+      "roleLevels",
+      "companyStages",
+      "teamSizePreference",
+      "workModes",
+      "preferredLocations",
+      "timezoneWindow",
+      "workAuthorization",
+      "requiresHealthcare",
+      "employmentTypes",
+      "excludeAgencies",
+      "compFloorUsd",
+      "compTargetUsd",
+      "targetIndustries",
+      "dreamCompanies",
+      "excludedCompanies",
+      "primarySkills",
+      "secondarySkills",
+      "careerGoals",
+      "availabilityNote",
+      "recruiterNotes",
+      "resumeExportFormat",
+      "tailoringAggressiveness",
+      "proseTone",
+      "mirroringIntensity",
+      "avoidPhrases",
+      "elevatorPitch",
+      "discoveryCadence",
+      "matchScoreThreshold",
+      "jobSources",
+      "customCareerUrls",
+      "enableTriggerSourcing",
+      "dailySendLimit",
+      "scoringWeights",
+      "autonomySettings",
+      "followUpApplicationDays",
+      "followUpRecruiterDays",
+      "followUpInterviewDays",
+    ]);
+
+    if (persistedKeys.has(key)) {
+      patchPayload[key] = value;
+    }
+
+    if (Object.keys(patchPayload).length > 0) {
+      queuePatch(patchPayload, Boolean(options.immediate));
+    }
+  }
+
+  function handleAffiliationsChange(next: ProfileAffiliations) {
+    setAffiliations(next);
+    queuePatch({ affiliations: next }, true);
+  }
+
+  function handleApplicationProfileChange(next: ApplicationProfile) {
+    setApplicationProfile(next);
+    queuePatch({ applicationProfile: next }, false);
+  }
 
   function handleSectionChange(next: ConfigSection) {
     setOptimisticSection({ from: rawUrlSection, section: next });
     router.replace(bagchaseHref.config(next), { scroll: false });
   }
 
-  function handleResetDefaults() {
-    writeStoredConfig(null);
-    notifySaved();
+  async function handleResetDefaults() {
+    if (!isSupabaseMode) {
+      setConfig((prev) => ({
+        ...INITIAL_SEARCH_CONFIG,
+        dreamJobPrompt: prev.dreamJobPrompt,
+        dreamJobRubric: prev.dreamJobRubric,
+      }));
+      return;
+    }
+
+    setSaveStatus("saving");
+    try {
+      const res = await fetch("/api/config/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ resetDreamJob: false }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        configVersion?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        setSaveStatus("error");
+        setSaveError(data.error || "Reset failed.");
+        return;
+      }
+      setConfig((prev) => ({
+        ...INITIAL_SEARCH_CONFIG,
+        dreamJobPrompt: prev.dreamJobPrompt,
+        dreamJobRubric: prev.dreamJobRubric,
+        dreamJobHasEmbedding: prev.dreamJobHasEmbedding,
+        experienceHighlights: prev.experienceHighlights,
+        dealbreakers: prev.dealbreakers,
+        memoryRules: prev.memoryRules,
+        configVersion: data.configVersion ?? prev.configVersion + 1,
+      }));
+      setSaveStatus("saved");
+    } catch {
+      setSaveStatus("error");
+      setSaveError("Network error during reset.");
+    }
   }
 
   async function handleCopyJson() {
     try {
-      await navigator.clipboard.writeText(JSON.stringify(config, null, 2));
+      const exportBundle = {
+        config,
+        affiliations,
+        applicationProfile,
+      };
+      await navigator.clipboard.writeText(JSON.stringify(exportBundle, null, 2));
       setCopiedJson(true);
       setTimeout(() => setCopiedJson(false), 1800);
     } catch {
@@ -430,19 +555,27 @@ export function ConfigWorkspace() {
     }
   }
 
-  const readiness = useMemo(() => computeConfigReadiness(config), [config]);
+  const readiness = useMemo(
+    () => computeConfigReadiness(config, affiliations, applicationProfile),
+    [config, affiliations, applicationProfile]
+  );
 
   const weightTotal =
-    config.scoringWeights.technicalFit +
+    config.scoringWeights.roleFit +
     config.scoringWeights.compensationFit +
+    config.scoringWeights.benefitsAndHealthcare +
     config.scoringWeights.remoteAndLocation +
-    config.scoringWeights.domainAndStage +
-    config.scoringWeights.warmPaths;
+    config.scoringWeights.cultureAndRedFlags +
+    config.scoringWeights.connectionAndAffinity;
 
-  const selectedResume =
-    CANONICAL_RESUME_VARIANTS.find(
-      (v) => v.id === config.defaultResumeVariantId
-    ) ?? CANONICAL_RESUME_VARIANTS[0];
+  const jobMatchingRules = useMemo(
+    () => config.memoryRules.filter((r) => r.category === "job_matching"),
+    [config.memoryRules]
+  );
+  const outboundVoiceRules = useMemo(
+    () => config.memoryRules.filter((r) => r.category === "outbound_voice"),
+    [config.memoryRules]
+  );
 
   function toggleArrayValue<T extends string>(arr: T[], value: T): T[] {
     return arr.includes(value)
@@ -450,68 +583,363 @@ export function ConfigWorkspace() {
       : [...arr, value];
   }
 
-  function addHighlight() {
+  // Highlights CRUD -> /api/config/highlights
+  async function addHighlight() {
     const title = newHighlightTitle.trim();
     const detail = newHighlightDetail.trim();
+    const impactMetric = newHighlightMetric.trim() || "Verified highlight";
     if (!title) return;
-    const nextItem: ExperienceHighlightItem = {
-      id: `hl-${Date.now()}`,
-      title,
-      detail: detail || title,
-      impactMetric: newHighlightMetric.trim() || "Verified highlight",
-    };
-    updateConfig((prev) => ({
-      ...prev,
-      experienceHighlights: [nextItem, ...prev.experienceHighlights],
-    }));
-    setNewHighlightTitle("");
-    setNewHighlightMetric("");
-    setNewHighlightDetail("");
+
+    if (!isSupabaseMode) {
+      const item: ExperienceHighlightItem = {
+        id: `hl-${Date.now()}`,
+        title,
+        detail: detail || title,
+        impactMetric,
+      };
+      setConfig((prev) => ({
+        ...prev,
+        experienceHighlights: [item, ...prev.experienceHighlights],
+      }));
+      setNewHighlightTitle("");
+      setNewHighlightMetric("");
+      setNewHighlightDetail("");
+      return;
+    }
+
+    setSaveStatus("saving");
+    try {
+      const res = await fetch("/api/config/highlights", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, detail: detail || title, impactMetric }),
+      });
+      const data = (await res.json()) as {
+        item?: ExperienceHighlightItem;
+        configVersion?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.item) {
+        setSaveStatus("error");
+        setSaveError(data.error || "Could not add highlight.");
+        return;
+      }
+      setConfig((prev) => ({
+        ...prev,
+        experienceHighlights: [data.item!, ...prev.experienceHighlights],
+        configVersion: data.configVersion ?? prev.configVersion,
+      }));
+      setNewHighlightTitle("");
+      setNewHighlightMetric("");
+      setNewHighlightDetail("");
+      setSaveStatus("saved");
+    } catch {
+      setSaveStatus("error");
+      setSaveError("Network error while adding highlight.");
+    }
   }
 
-  function addDealbreaker() {
+  async function deleteHighlight(id: string) {
+    setConfig((prev) => ({
+      ...prev,
+      experienceHighlights: prev.experienceHighlights.filter(
+        (h) => h.id !== id
+      ),
+    }));
+    if (!isSupabaseMode) return;
+    setSaveStatus("saving");
+    try {
+      const res = await fetch(`/api/config/highlights/${id}`, {
+        method: "DELETE",
+      });
+      if (res.ok) setSaveStatus("saved");
+    } catch {
+      setSaveStatus("error");
+    }
+  }
+
+  // Dealbreakers CRUD -> /api/config/dealbreakers
+  async function addDealbreaker() {
     const rule = newDealbreakerRule.trim();
     if (!rule) return;
-    const nextItem: DealbreakerItem = {
-      id: `db-${Date.now()}`,
-      rule,
-      severity: newDealbreakerSeverity,
-      active: true,
-    };
-    updateConfig((prev) => ({
-      ...prev,
-      dealbreakers: [nextItem, ...prev.dealbreakers],
-    }));
-    setNewDealbreakerRule("");
+
+    if (!isSupabaseMode) {
+      const item: DealbreakerItem = {
+        id: `db-${Date.now()}`,
+        rule,
+        severity: newDealbreakerSeverity,
+        active: true,
+      };
+      setConfig((prev) => ({
+        ...prev,
+        dealbreakers: [item, ...prev.dealbreakers],
+      }));
+      setNewDealbreakerRule("");
+      return;
+    }
+
+    setSaveStatus("saving");
+    try {
+      const res = await fetch("/api/config/dealbreakers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rule,
+          severity: newDealbreakerSeverity,
+          active: true,
+        }),
+      });
+      const data = (await res.json()) as {
+        item?: DealbreakerItem;
+        configVersion?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.item) {
+        setSaveStatus("error");
+        setSaveError(data.error || "Could not add dealbreaker.");
+        return;
+      }
+      setConfig((prev) => ({
+        ...prev,
+        dealbreakers: [data.item!, ...prev.dealbreakers],
+        configVersion: data.configVersion ?? prev.configVersion,
+      }));
+      setNewDealbreakerRule("");
+      setSaveStatus("saved");
+    } catch {
+      setSaveStatus("error");
+    }
   }
 
-  function addMemoryRule() {
-    const summary = newMemorySummary.trim();
-    if (!summary) return;
-    const nextItem: MemoryRuleItem = {
-      id: `mem-${Date.now()}`,
-      sentiment: newMemorySentiment,
-      summary,
-      source: "Manual config · just now",
-      active: true,
-    };
-    updateConfig((prev) => ({
+  async function patchDealbreaker(
+    id: string,
+    patch: Partial<Pick<DealbreakerItem, "active" | "severity" | "rule">>
+  ) {
+    setConfig((prev) => ({
       ...prev,
-      memoryRules: [nextItem, ...prev.memoryRules],
+      dealbreakers: prev.dealbreakers.map((d) =>
+        d.id === id ? { ...d, ...patch } : d
+      ),
     }));
-    setNewMemorySummary("");
+    if (!isSupabaseMode) return;
+    setSaveStatus("saving");
+    try {
+      const res = await fetch(`/api/config/dealbreakers/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) setSaveStatus("saved");
+    } catch {
+      setSaveStatus("error");
+    }
   }
 
-  function updateWeight(key: keyof ScoringWeights, value: number) {
+  async function deleteDealbreaker(id: string) {
+    setConfig((prev) => ({
+      ...prev,
+      dealbreakers: prev.dealbreakers.filter((d) => d.id !== id),
+    }));
+    if (!isSupabaseMode) return;
+    setSaveStatus("saving");
+    try {
+      const res = await fetch(`/api/config/dealbreakers/${id}`, {
+        method: "DELETE",
+      });
+      if (res.ok) setSaveStatus("saved");
+    } catch {
+      setSaveStatus("error");
+    }
+  }
+
+  // Memory Rules CRUD -> /api/config/memory
+  async function addMemoryRule(input: {
+    category: MemoryRuleCategory;
+    sentiment: "positive" | "negative";
+    summary: string;
+  }) {
+    if (!isSupabaseMode) {
+      const item: MemoryRuleItem = {
+        id: `mem-${Date.now()}`,
+        category: input.category,
+        sentiment: input.sentiment,
+        summary: input.summary,
+        source:
+          input.category === "outbound_voice"
+            ? "Manual voice rule"
+            : "Manual config",
+        origin: "manual",
+        evidenceCount: 1,
+        active: true,
+      };
+      setConfig((prev) => ({
+        ...prev,
+        memoryRules: [item, ...prev.memoryRules],
+      }));
+      return;
+    }
+
+    setSaveStatus("saving");
+    try {
+      const res = await fetch("/api/config/memory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      const data = (await res.json()) as {
+        item?: MemoryRuleItem;
+        configVersion?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.item) {
+        setSaveStatus("error");
+        setSaveError(data.error || "Could not add memory rule.");
+        return;
+      }
+      setConfig((prev) => ({
+        ...prev,
+        memoryRules: [data.item!, ...prev.memoryRules],
+        configVersion: data.configVersion ?? prev.configVersion,
+      }));
+      setSaveStatus("saved");
+    } catch {
+      setSaveStatus("error");
+    }
+  }
+
+  async function toggleMemoryRule(id: string, active: boolean) {
+    setConfig((prev) => ({
+      ...prev,
+      memoryRules: prev.memoryRules.map((m) =>
+        m.id === id ? { ...m, active } : m
+      ),
+    }));
+    if (!isSupabaseMode) return;
+    setSaveStatus("saving");
+    try {
+      const res = await fetch(`/api/config/memory/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ active }),
+      });
+      if (res.ok) setSaveStatus("saved");
+    } catch {
+      setSaveStatus("error");
+    }
+  }
+
+  async function editMemoryRule(id: string, summary: string) {
+    setConfig((prev) => ({
+      ...prev,
+      memoryRules: prev.memoryRules.map((m) =>
+        m.id === id ? { ...m, summary } : m
+      ),
+    }));
+    if (!isSupabaseMode) return;
+    setSaveStatus("saving");
+    try {
+      const res = await fetch(`/api/config/memory/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ summary }),
+      });
+      if (res.ok) setSaveStatus("saved");
+    } catch {
+      setSaveStatus("error");
+    }
+  }
+
+  async function deleteMemoryRule(id: string) {
+    setConfig((prev) => ({
+      ...prev,
+      memoryRules: prev.memoryRules.filter((m) => m.id !== id),
+    }));
+    if (!isSupabaseMode) return;
+    setSaveStatus("saving");
+    try {
+      const res = await fetch(`/api/config/memory/${id}`, {
+        method: "DELETE",
+      });
+      if (res.ok) setSaveStatus("saved");
+    } catch {
+      setSaveStatus("error");
+    }
+  }
+
+  async function promoteMemoryRuleToDealbreaker(id: string) {
+    const rule = config.memoryRules.find((r) => r.id === id);
+    if (!rule) return;
+
+    if (!isSupabaseMode) {
+      setConfig((prev) => ({
+        ...prev,
+        memoryRules: prev.memoryRules.map((m) =>
+          m.id === id ? { ...m, active: false } : m
+        ),
+        dealbreakers: [
+          {
+            id: `db-${Date.now()}`,
+            rule: rule.summary,
+            severity: "hard",
+            active: true,
+          },
+          ...prev.dealbreakers,
+        ],
+      }));
+      return;
+    }
+
+    setSaveStatus("saving");
+    try {
+      const res = await fetch(`/api/config/memory/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ promoteToDealbreaker: true }),
+      });
+      const data = (await res.json()) as {
+        promotedDealbreaker?: DealbreakerItem;
+        configVersion?: number;
+      };
+      if (res.ok && data.promotedDealbreaker) {
+        setConfig((prev) => ({
+          ...prev,
+          memoryRules: prev.memoryRules.map((m) =>
+            m.id === id ? { ...m, active: false } : m
+          ),
+          dealbreakers: [data.promotedDealbreaker!, ...prev.dealbreakers],
+          configVersion: data.configVersion ?? prev.configVersion,
+        }));
+        setSaveStatus("saved");
+      }
+    } catch {
+      setSaveStatus("error");
+    }
+  }
+
+  function updateWeight(
+    key:
+      | "roleFit"
+      | "compensationFit"
+      | "benefitsAndHealthcare"
+      | "remoteAndLocation"
+      | "cultureAndRedFlags"
+      | "connectionAndAffinity",
+    value: number
+  ) {
     const clamped = Math.max(0, Math.min(100, value));
-    updateConfig((prev) => ({
-      ...prev,
-      scoringWeights: {
-        ...prev.scoringWeights,
-        [key]: clamped,
-      },
-    }));
+    const nextWeights: ScoringWeights = {
+      ...config.scoringWeights,
+      [key]: clamped,
+    };
+    nextWeights.rubricAndRoleFit = nextWeights.roleFit;
+    nextWeights.companyAndExecFit = nextWeights.cultureAndRedFlags;
+    updateField("scoringWeights", nextWeights, { immediate: false });
   }
+
+  const selectedResume =
+    initialData.resumeVariants.find(
+      (v) => v.id === config.defaultResumeVariantId
+    ) ?? initialData.resumeVariants[0];
 
   return (
     <div className="flex flex-1 flex-col gap-6 pb-12">
@@ -522,9 +950,9 @@ export function ConfigWorkspace() {
             Search Config
           </h1>
           <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-            Define what roles you are targeting, your candidate context, voice
-            guardrails, and autopilot scoring rules. Orion and overnight
-            discovery read directly from this blueprint.
+            Your Dream Job ICP, EA hard gates, background affiliations,
+            application profile, and learned agent memory. Discovery, outbound
+            drafting, and Orion read directly from Supabase.
           </p>
         </div>
 
@@ -552,7 +980,7 @@ export function ConfigWorkspace() {
             type="button"
             variant="ghost"
             size="sm"
-            onClick={handleResetDefaults}
+            onClick={() => void handleResetDefaults()}
             className="h-8 rounded-[0.15rem] font-mono text-[11px] text-muted-foreground hover:text-foreground"
           >
             <RotateCcwIcon className="mr-1.5 size-3" />
@@ -560,6 +988,42 @@ export function ConfigWorkspace() {
           </Button>
         </div>
       </div>
+
+      {/* Supabase Setup / Demo Persistence Notice */}
+      {!isSupabaseMode ? (
+        <div className="flex items-start gap-2.5 rounded-[0.15rem] border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[12.5px] text-amber-800 dark:text-amber-300">
+          <AlertCircleIcon className="mt-0.5 size-4 shrink-0" />
+          <div>
+            <span className="font-medium">Connect Supabase to persist: </span>
+            <span>
+              {initialData.setupReason ||
+                "Changes shown here are in-memory until Supabase credentials are added to .env.local."}
+            </span>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Prominent Top-of-Page My Dream Job Card */}
+      <DreamJobCard
+        prompt={config.dreamJobPrompt}
+        rubric={config.dreamJobRubric}
+        hasEmbedding={config.dreamJobHasEmbedding}
+        configVersion={config.configVersion}
+        onPromptChange={(nextPrompt) =>
+          updateField("dreamJobPrompt", nextPrompt)
+        }
+        onRubricChange={(nextRubric: DreamJobRubric) =>
+          updateField("dreamJobRubric", nextRubric, { immediate: true })
+        }
+        onDistillComplete={(result) => {
+          setConfig((prev) => ({
+            ...prev,
+            dreamJobRubric: result.rubric,
+            dreamJobHasEmbedding: result.hasEmbedding,
+            configVersion: result.configVersion ?? prev.configVersion,
+          }));
+        }}
+      />
 
       {/* Autopilot Readiness Summary Strip */}
       <div className="rounded-[0.15rem] border border-border/70 bg-card/60 px-4 py-3.5">
@@ -577,8 +1041,8 @@ export function ConfigWorkspace() {
               </div>
               <p className="text-[12px] text-muted-foreground">
                 {readiness.missingItems.length === 0
-                  ? `${readiness.completedChecks}/${readiness.totalChecks} core signals configured · ${config.targetTitles.length} target titles · $${config.compFloorK}k floor · ${config.matchScoreThreshold}% inbox threshold`
-                  : `Missing: ${readiness.missingItems.join(", ")}`}
+                  ? `${readiness.completedChecks}/${readiness.totalChecks} core signals ready · ${config.targetTitles.length} target titles · ${formatUsd(config.compFloorUsd)} floor · ${config.matchScoreThreshold}% inbox threshold`
+                  : `Next to configure: ${readiness.missingItems.join(", ")}`}
               </p>
             </div>
           </div>
@@ -596,7 +1060,7 @@ export function ConfigWorkspace() {
         </div>
       </div>
 
-      {/* Hairline Underline Tabs + Quiet Saved Feedback */}
+      {/* Hairline Underline Tabs + Live Persistence Status */}
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-4 border-b border-border/70">
           <div
@@ -628,150 +1092,210 @@ export function ConfigWorkspace() {
 
           <div
             aria-live="polite"
-            className={cn(
-              "mb-2 inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] font-medium uppercase tracking-widest text-primary transition-opacity duration-200",
-              savedVisible ? "opacity-100" : "opacity-0"
-            )}
+            className="mb-2 inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] font-medium uppercase tracking-widest"
           >
-            <CheckIcon className="size-3" />
-            <span>Saved locally</span>
+            {saveStatus === "saving" ? (
+              <span className="inline-flex items-center gap-1 text-muted-foreground">
+                <Loader2Icon className="size-3 animate-spin" />
+                Saving…
+              </span>
+            ) : saveStatus === "saved" ? (
+              <span className="inline-flex items-center gap-1 text-primary">
+                <CheckIcon className="size-3" />
+                {isSupabaseMode ? `Saved · v${config.configVersion}` : "Updated"}
+              </span>
+            ) : saveStatus === "error" ? (
+              <button
+                type="button"
+                onClick={() => void flushPatch()}
+                className="inline-flex cursor-pointer items-center gap-1 text-destructive hover:underline"
+                title={saveError ?? "Save error"}
+              >
+                <AlertCircleIcon className="size-3" />
+                Error · Retry
+              </button>
+            ) : null}
           </div>
         </div>
 
-        {/* 1. TARGET ROLES TAB */}
+        {/* 1. TARGET ROLES & EA FILTERS TAB */}
         {activeSection === "roles" && (
           <div className="max-w-3xl divide-y divide-border/50 text-[13px]">
             <ConfigRow
               label="Target titles"
-              hint="Role titles used to query ATS boards and score title alignment."
+              hint="Role titles queried across ATS feeds, LinkedIn Jobs, and Exa."
               alignTop
             >
               <TagListEditor
                 items={config.targetTitles}
                 onAdd={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    targetTitles: [...p.targetTitles, val],
-                  }))
+                  updateField("targetTitles", [...config.targetTitles, val], {
+                    immediate: true,
+                  })
                 }
                 onRemove={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    targetTitles: p.targetTitles.filter((t) => t !== val),
-                  }))
+                  updateField(
+                    "targetTitles",
+                    config.targetTitles.filter((t) => t !== val),
+                    { immediate: true }
+                  )
                 }
-                placeholder="e.g. Principal Product Engineer"
+                placeholder="e.g. Executive Assistant, Senior EA, Chief of Staff"
               />
             </ConfigRow>
 
             <ConfigRow
-              label="Seniority levels"
-              hint="Target levels considered a strong fit during match scoring."
-              alignTop
-            >
-              <MultiSelectChips
-                ariaLabel="Seniority levels"
-                options={SENIORITY_OPTIONS}
-                values={config.seniorityLevels}
-                onToggle={(opt) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    seniorityLevels: toggleArrayValue(p.seniorityLevels, opt),
-                  }))
-                }
-              />
-            </ConfigRow>
-
-            <ConfigRow
-              label="Work modes"
-              hint="Accepted remote/hybrid arrangements for job filtering."
-            >
-              <MultiSelectChips
-                ariaLabel="Work modes"
-                options={WORK_MODE_OPTIONS}
-                values={config.workModes}
-                onToggle={(opt) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    workModes: toggleArrayValue(p.workModes, opt),
-                  }))
-                }
-              />
-            </ConfigRow>
-
-            <ConfigRow
-              label="Preferred locations"
-              hint="Regions, metro areas, or remote scopes to prioritize."
-              alignTop
-            >
-              <TagListEditor
-                items={config.preferredLocations}
-                onAdd={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    preferredLocations: [...p.preferredLocations, val],
-                  }))
-                }
-                onRemove={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    preferredLocations: p.preferredLocations.filter(
-                      (l) => l !== val
-                    ),
-                  }))
-                }
-                placeholder="e.g. Austin, TX or US Remote"
-              />
-            </ConfigRow>
-
-            <ConfigRow
-              label="Timezone & relocation"
-              hint="Acceptable collaboration window and whether relocation is on the table."
+              label="EA hard gates"
+              hint="Non-negotiable filters for direct-hire W-2 roles with healthcare benefits."
               alignTop
             >
               <div className="space-y-3">
-                <Input
-                  value={config.timezoneWindow}
-                  onChange={(e) =>
-                    updateConfig((p) => ({
-                      ...p,
-                      timezoneWindow: e.target.value,
-                    }))
-                  }
-                  aria-label="Timezone window"
-                  className="max-w-md rounded-[0.15rem] border-border/70 text-[13px]"
-                />
-                <div className="flex items-center gap-3">
+                <div className="flex items-center justify-between gap-4 rounded-[0.15rem] border border-border/70 px-3 py-2.5">
+                  <div>
+                    <div className="font-medium text-foreground">
+                      Requires Healthcare Benefits
+                    </div>
+                    <div className="text-[12px] text-muted-foreground">
+                      Flag or filter listings without confirmed medical, dental,
+                      and vision coverage.
+                    </div>
+                  </div>
                   <Switch
-                    checked={config.openToRelocation}
+                    checked={config.requiresHealthcare}
                     onCheckedChange={(checked) =>
-                      updateConfig((p) => ({
-                        ...p,
-                        openToRelocation: checked,
-                      }))
+                      updateField("requiresHealthcare", checked, {
+                        immediate: true,
+                      })
                     }
-                    aria-label="Open to relocation"
+                    aria-label="Requires healthcare benefits"
                   />
-                  <span className="text-[13px] text-muted-foreground">
-                    {config.openToRelocation
-                      ? "Open to relocation for the right role"
-                      : "Not open to relocation"}
-                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 rounded-[0.15rem] border border-border/70 px-3 py-2.5">
+                  <div>
+                    <div className="font-medium text-foreground">
+                      Exclude VA &amp; Staffing Agencies
+                    </div>
+                    <div className="text-[12px] text-muted-foreground">
+                      Prioritize direct-hire employers; filter out Belay, Boldly,
+                      Athena, and staffing mills.
+                    </div>
+                  </div>
+                  <Switch
+                    checked={config.excludeAgencies}
+                    onCheckedChange={(checked) =>
+                      updateField("excludeAgencies", checked, {
+                        immediate: true,
+                      })
+                    }
+                    aria-label="Exclude VA and staffing agencies"
+                  />
+                </div>
+
+                <div className="space-y-1.5 pt-1">
+                  <div className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+                    Employment types
+                  </div>
+                  <MultiSelectChips<EmploymentTypeOption>
+                    ariaLabel="Employment types"
+                    options={EMPLOYMENT_TYPE_OPTIONS.map((o) => o.value)}
+                    values={config.employmentTypes}
+                    formatLabel={(val) =>
+                      EMPLOYMENT_TYPE_OPTIONS.find((o) => o.value === val)
+                        ?.label ?? val
+                    }
+                    onToggle={(opt) => {
+                      const next = toggleArrayValue(config.employmentTypes, opt);
+                      if (next.length > 0) {
+                        updateField("employmentTypes", next, {
+                          immediate: true,
+                        });
+                      }
+                    }}
+                  />
                 </div>
               </div>
             </ConfigRow>
 
             <ConfigRow
+              label="Role scope"
+              hint="Executive support scope and partnership level."
+              alignTop
+            >
+              <MultiSelectChips
+                ariaLabel="Role scope"
+                options={ROLE_LEVEL_OPTIONS}
+                values={config.roleLevels}
+                onToggle={(opt) => {
+                  const next = toggleArrayValue(config.roleLevels, opt);
+                  updateField("roleLevels", next, { immediate: true });
+                }}
+              />
+            </ConfigRow>
+
+            <ConfigRow
+              label="Work modes"
+              hint="Accepted remote/hybrid arrangements for discovery filtering."
+            >
+              <MultiSelectChips
+                ariaLabel="Work modes"
+                options={WORK_MODE_OPTIONS}
+                values={config.workModes}
+                onToggle={(opt) => {
+                  const next = toggleArrayValue(config.workModes, opt);
+                  if (next.length > 0) {
+                    updateField("workModes", next, { immediate: true });
+                  }
+                }}
+              />
+            </ConfigRow>
+
+            <ConfigRow
+              label="Preferred locations"
+              hint="Remote scopes or metro regions prioritized during discovery."
+              alignTop
+            >
+              <TagListEditor
+                items={config.preferredLocations}
+                onAdd={(val) =>
+                  updateField(
+                    "preferredLocations",
+                    [...config.preferredLocations, val],
+                    { immediate: true }
+                  )
+                }
+                onRemove={(val) =>
+                  updateField(
+                    "preferredLocations",
+                    config.preferredLocations.filter((l) => l !== val),
+                    { immediate: true }
+                  )
+                }
+                placeholder="e.g. US Remote, Dallas, TX"
+              />
+            </ConfigRow>
+
+            <ConfigRow
+              label="Timezone window"
+              hint="Acceptable collaboration hours with executives."
+            >
+              <Input
+                value={config.timezoneWindow}
+                onChange={(e) => updateField("timezoneWindow", e.target.value)}
+                aria-label="Timezone window"
+                placeholder="e.g. US Central / US Eastern / US Pacific"
+                className="max-w-md rounded-[0.15rem] border-border/70 text-[13px]"
+              />
+            </ConfigRow>
+
+            <ConfigRow
               label="Work authorization"
-              hint="Used to filter visa/sponsorship requirements automatically."
+              hint="Used to filter sponsorship requirements automatically."
             >
               <Input
                 value={config.workAuthorization}
                 onChange={(e) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    workAuthorization: e.target.value,
-                  }))
+                  updateField("workAuthorization", e.target.value)
                 }
                 aria-label="Work authorization"
                 className="max-w-md rounded-[0.15rem] border-border/70 text-[13px]"
@@ -779,65 +1303,117 @@ export function ConfigWorkspace() {
             </ConfigRow>
 
             <ConfigRow
-              label="Compensation targets"
-              hint="Minimum base floor and ideal target annual base (USD, in thousands)."
+              label="Compensation (Full USD)"
+              hint="Minimum annual base floor and ideal target salary ($50,000–$250,000)."
               alignTop
             >
               <div className="space-y-3">
-                <div className="flex flex-wrap items-center gap-4">
-                  <label className="flex items-center gap-2">
-                    <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-                      Floor ($k)
-                    </span>
-                    <Input
-                      type="number"
-                      min={50}
-                      max={1000}
-                      step={5}
-                      value={config.compFloorK}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5 rounded-[0.15rem] border border-border/70 p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+                        Floor (Annual USD)
+                      </span>
+                      <span className="font-mono text-[11px] text-primary">
+                        {formatHourlyEquivalent(config.compFloorUsd)}
+                      </span>
+                    </div>
+                    <div className="relative flex items-center">
+                      <span className="pointer-events-none absolute left-2.5 font-mono text-xs text-muted-foreground">
+                        $
+                      </span>
+                      <Input
+                        type="number"
+                        min={50000}
+                        max={250000}
+                        step={5000}
+                        value={config.compFloorUsd}
+                        onChange={(e) => {
+                          const val = Number.parseInt(e.target.value, 10) || 0;
+                          updateField("compFloorUsd", val);
+                        }}
+                        aria-label="Compensation floor in USD"
+                        className="h-8 rounded-[0.15rem] border-border/70 pl-6 font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      min={50000}
+                      max={250000}
+                      step={5000}
+                      value={Math.min(
+                        250000,
+                        Math.max(50000, config.compFloorUsd)
+                      )}
                       onChange={(e) =>
-                        updateConfig((p) => ({
-                          ...p,
-                          compFloorK: Number.parseInt(e.target.value, 10) || 0,
-                        }))
+                        updateField(
+                          "compFloorUsd",
+                          Number.parseInt(e.target.value, 10)
+                        )
                       }
-                      className="h-8 w-24 rounded-[0.15rem] border-border/70 font-mono text-xs"
+                      aria-label="Compensation floor slider"
+                      className="h-1.5 w-full cursor-pointer accent-primary"
                     />
-                  </label>
-                  <label className="flex items-center gap-2">
-                    <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-                      Target ($k)
-                    </span>
-                    <Input
-                      type="number"
-                      min={50}
-                      max={1000}
-                      step={5}
-                      value={config.compTargetK}
+                  </div>
+
+                  <div className="space-y-1.5 rounded-[0.15rem] border border-border/70 p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+                        Target (Annual USD)
+                      </span>
+                      <span className="font-mono text-[11px] text-primary">
+                        {formatHourlyEquivalent(config.compTargetUsd)}
+                      </span>
+                    </div>
+                    <div className="relative flex items-center">
+                      <span className="pointer-events-none absolute left-2.5 font-mono text-xs text-muted-foreground">
+                        $
+                      </span>
+                      <Input
+                        type="number"
+                        min={50000}
+                        max={250000}
+                        step={5000}
+                        value={config.compTargetUsd}
+                        onChange={(e) => {
+                          const val = Number.parseInt(e.target.value, 10) || 0;
+                          updateField("compTargetUsd", val);
+                        }}
+                        aria-label="Compensation target in USD"
+                        className="h-8 rounded-[0.15rem] border-border/70 pl-6 font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      min={50000}
+                      max={250000}
+                      step={5000}
+                      value={Math.min(
+                        250000,
+                        Math.max(50000, config.compTargetUsd)
+                      )}
                       onChange={(e) =>
-                        updateConfig((p) => ({
-                          ...p,
-                          compTargetK: Number.parseInt(e.target.value, 10) || 0,
-                        }))
+                        updateField(
+                          "compTargetUsd",
+                          Number.parseInt(e.target.value, 10)
+                        )
                       }
-                      className="h-8 w-24 rounded-[0.15rem] border-border/70 font-mono text-xs"
+                      aria-label="Compensation target slider"
+                      className="h-1.5 w-full cursor-pointer accent-primary"
                     />
-                  </label>
+                  </div>
                 </div>
-                <SegmentedChoice
-                  ariaLabel="Equity preference"
-                  options={EQUITY_PREFERENCES}
-                  value={config.equityPreference}
-                  onChange={(next) =>
-                    updateConfig((p) => ({ ...p, equityPreference: next }))
-                  }
-                />
+                <p className="font-mono text-[11px] text-muted-foreground">
+                  Hourly postings (e.g., $48/hr ≈ $99,840/yr) are automatically
+                  normalized at 2,080 hrs/yr against your{" "}
+                  {formatUsd(config.compFloorUsd)} floor.
+                </p>
               </div>
             </ConfigRow>
 
             <ConfigRow
-              label="Company stage & team"
-              hint="Preferred funding stages and engineering org scale."
+              label="Company stage & size"
+              hint="Preferred organization maturity (optional — open across industries)."
               alignTop
             >
               <div className="space-y-3">
@@ -845,22 +1421,17 @@ export function ConfigWorkspace() {
                   ariaLabel="Company stages"
                   options={COMPANY_STAGE_OPTIONS}
                   values={config.companyStages}
-                  onToggle={(opt) =>
-                    updateConfig((p) => ({
-                      ...p,
-                      companyStages: toggleArrayValue(p.companyStages, opt),
-                    }))
-                  }
+                  onToggle={(opt) => {
+                    const next = toggleArrayValue(config.companyStages, opt);
+                    updateField("companyStages", next, { immediate: true });
+                  }}
                 />
                 <Input
                   value={config.teamSizePreference}
                   onChange={(e) =>
-                    updateConfig((p) => ({
-                      ...p,
-                      teamSizePreference: e.target.value,
-                    }))
+                    updateField("teamSizePreference", e.target.value)
                   }
-                  placeholder="e.g. 25–300 engineers, high-ownership pods"
+                  placeholder="e.g. 20–500 employees · founder-led or mission-driven"
                   className="max-w-md rounded-[0.15rem] border-border/70 text-[13px]"
                 />
               </div>
@@ -868,414 +1439,452 @@ export function ConfigWorkspace() {
 
             <ConfigRow
               label="Target industries"
-              hint="Domains that receive a positive relevance boost."
+              hint="Optional sectors you enjoy — leave empty to discover across all industries."
               alignTop
             >
               <TagListEditor
                 items={config.targetIndustries}
                 onAdd={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    targetIndustries: [...p.targetIndustries, val],
-                  }))
+                  updateField(
+                    "targetIndustries",
+                    [...config.targetIndustries, val],
+                    { immediate: true }
+                  )
                 }
                 onRemove={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    targetIndustries: p.targetIndustries.filter(
-                      (i) => i !== val
-                    ),
-                  }))
+                  updateField(
+                    "targetIndustries",
+                    config.targetIndustries.filter((i) => i !== val),
+                    { immediate: true }
+                  )
                 }
-                placeholder="e.g. Cloud Infrastructure"
+                placeholder="e.g. Healthcare, Fintech, Venture Capital, Consumer"
               />
             </ConfigRow>
 
-            <ConfigRow
-              label="Dream companies"
-              hint="Priority watchlist monitored for new openings and warm paths."
-              alignTop
-            >
-              <TagListEditor
-                items={config.dreamCompanies}
-                tone="positive"
-                onAdd={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    dreamCompanies: [...p.dreamCompanies, val],
-                  }))
-                }
-                onRemove={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    dreamCompanies: p.dreamCompanies.filter((c) => c !== val),
-                  }))
-                }
-                placeholder="e.g. Datadog, Figma"
-              />
-            </ConfigRow>
+            {/* Optional Collapsible Dream Companies Watchlist */}
+            <div className="py-4">
+              <button
+                type="button"
+                onClick={() => setDreamCompaniesOpen((prev) => !prev)}
+                className="flex w-full cursor-pointer items-center justify-between text-left"
+              >
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
+                      Dream companies watchlist (Optional)
+                    </span>
+                    <span className="rounded-[0.15rem] border border-border/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                      {config.dreamCompanies.length}
+                    </span>
+                  </div>
+                  <p className="text-[12.5px] text-muted-foreground/85">
+                    Leave empty to search across all industries, or add specific
+                    employers to prioritize.
+                  </p>
+                </div>
+                {dreamCompaniesOpen ? (
+                  <ChevronDownIcon className="size-4 text-muted-foreground" />
+                ) : (
+                  <ChevronRightIcon className="size-4 text-muted-foreground" />
+                )}
+              </button>
+
+              {dreamCompaniesOpen ? (
+                <div className="mt-3 sm:pl-[272px]">
+                  <TagListEditor
+                    items={config.dreamCompanies}
+                    tone="positive"
+                    onAdd={(val) =>
+                      updateField(
+                        "dreamCompanies",
+                        [...config.dreamCompanies, val],
+                        { immediate: true }
+                      )
+                    }
+                    onRemove={(val) =>
+                      updateField(
+                        "dreamCompanies",
+                        config.dreamCompanies.filter((c) => c !== val),
+                        { immediate: true }
+                      )
+                    }
+                    placeholder="Optional: add a specific employer to watch"
+                  />
+                </div>
+              ) : null}
+            </div>
 
             <ConfigRow
               label="Exclusions"
-              hint="Companies or sectors automatically filtered out from discovery."
+              hint="Companies, agencies, or sectors automatically filtered out."
               alignTop
             >
               <TagListEditor
                 items={config.excludedCompanies}
                 tone="negative"
                 onAdd={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    excludedCompanies: [...p.excludedCompanies, val],
-                  }))
+                  updateField(
+                    "excludedCompanies",
+                    [...config.excludedCompanies, val],
+                    { immediate: true }
+                  )
                 }
                 onRemove={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    excludedCompanies: p.excludedCompanies.filter(
-                      (c) => c !== val
-                    ),
-                  }))
+                  updateField(
+                    "excludedCompanies",
+                    config.excludedCompanies.filter((c) => c !== val),
+                    { immediate: true }
+                  )
                 }
-                placeholder="e.g. Crypto exchanges, agencies"
+                placeholder="e.g. Belay, Boldly, VA staffing mills"
               />
             </ConfigRow>
           </div>
         )}
 
-        {/* 2. CANDIDATE CONTEXT TAB */}
+        {/* 2. CANDIDATE CONTEXT, AFFILIATIONS & APPLICATION PROFILE TAB */}
         {activeSection === "context" && (
-          <div className="max-w-3xl divide-y divide-border/50 text-[13px]">
-            <ConfigRow
-              label="Primary stack"
-              hint="Core technologies you want to use day-to-day and highlight first."
-              alignTop
-            >
-              <TagListEditor
-                items={config.primarySkills}
-                tone="positive"
-                onAdd={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    primarySkills: [...p.primarySkills, val],
-                  }))
-                }
-                onRemove={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    primarySkills: p.primarySkills.filter((s) => s !== val),
-                  }))
-                }
-                placeholder="e.g. TypeScript, PostgreSQL"
-              />
-            </ConfigRow>
+          <div className="max-w-3xl space-y-6 pt-3 text-[13px]">
+            {/* Background & Affiliations Card */}
+            <AffiliationsEditor
+              affiliations={affiliations}
+              onChange={handleAffiliationsChange}
+            />
 
-            <ConfigRow
-              label="Secondary skills"
-              hint="Supporting tools and domains you are comfortable working with."
-              alignTop
-            >
-              <TagListEditor
-                items={config.secondarySkills}
-                onAdd={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    secondarySkills: [...p.secondarySkills, val],
-                  }))
-                }
-                onRemove={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    secondarySkills: p.secondarySkills.filter((s) => s !== val),
-                  }))
-                }
-                placeholder="e.g. Terraform, GraphQL"
-              />
-            </ConfigRow>
+            {/* Application Profile Card */}
+            <ApplicationProfileEditor
+              profile={applicationProfile}
+              onChange={handleApplicationProfileChange}
+            />
 
-            <ConfigRow
-              label="Experience highlights"
-              hint="Quantified wins Orion can weave into tailored resumes and cover letters."
-              alignTop
-            >
-              <div className="space-y-3">
-                {config.experienceHighlights.map((item) => (
-                  <div
-                    key={item.id}
-                    className="rounded-[0.15rem] border border-border/70 bg-card/50 p-3"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="space-y-1">
-                        <div className="font-medium text-foreground">
-                          {item.title}
-                        </div>
-                        <div className="font-mono text-[11px] text-primary">
-                          {item.impactMetric}
-                        </div>
-                        <p className="text-[12.5px] leading-relaxed text-muted-foreground">
-                          {item.detail}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        aria-label={`Delete highlight ${item.title}`}
-                        onClick={() =>
-                          updateConfig((p) => ({
-                            ...p,
-                            experienceHighlights: p.experienceHighlights.filter(
-                              (h) => h.id !== item.id
-                            ),
-                          }))
-                        }
-                        className="cursor-pointer p-1 text-muted-foreground transition-colors hover:text-destructive"
+            {/* Context Bank & Skills */}
+            <div className="divide-y divide-border/50 border-t border-border/50">
+              <ConfigRow
+                label="Core skills & tools"
+                hint="Primary executive support competencies and tools to highlight first."
+                alignTop
+              >
+                <TagListEditor
+                  items={config.primarySkills}
+                  tone="positive"
+                  onAdd={(val) =>
+                    updateField("primarySkills", [...config.primarySkills, val], {
+                      immediate: true,
+                    })
+                  }
+                  onRemove={(val) =>
+                    updateField(
+                      "primarySkills",
+                      config.primarySkills.filter((s) => s !== val),
+                      { immediate: true }
+                    )
+                  }
+                  placeholder="e.g. Executive Calendaring, Board Prep, Google Workspace"
+                />
+              </ConfigRow>
+
+              <ConfigRow
+                label="Secondary skills"
+                hint="Supporting operational domains and platforms."
+                alignTop
+              >
+                <TagListEditor
+                  items={config.secondarySkills}
+                  onAdd={(val) =>
+                    updateField(
+                      "secondarySkills",
+                      [...config.secondarySkills, val],
+                      { immediate: true }
+                    )
+                  }
+                  onRemove={(val) =>
+                    updateField(
+                      "secondarySkills",
+                      config.secondarySkills.filter((s) => s !== val),
+                      { immediate: true }
+                    )
+                  }
+                  placeholder="e.g. Expense Ops, Event Logistics, Notion"
+                />
+              </ConfigRow>
+
+              <ConfigRow
+                label="Experience highlights"
+                hint="Quantified wins saved to your unified Context Bank for tailored resumes and outreach."
+                alignTop
+              >
+                <div className="space-y-3">
+                  {config.experienceHighlights.length === 0 ? (
+                    <div className="rounded-[0.15rem] border border-border/60 bg-muted/20 px-3 py-3 text-[12.5px] text-muted-foreground">
+                      No highlights added yet. Add 2–3 concrete wins (e.g.,
+                      managed 3 C-suite calendars, coordinated quarterly board
+                      offsites).
+                    </div>
+                  ) : (
+                    config.experienceHighlights.map((item) => (
+                      <div
+                        key={item.id}
+                        className="rounded-[0.15rem] border border-border/70 bg-card/50 p-3"
                       >
-                        <Trash2Icon className="size-3.5" />
-                      </button>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="space-y-1">
+                            <div className="font-medium text-foreground">
+                              {item.title}
+                            </div>
+                            <div className="font-mono text-[11px] text-primary">
+                              {item.impactMetric}
+                            </div>
+                            <p className="text-[12.5px] leading-relaxed text-muted-foreground">
+                              {item.detail}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            aria-label={`Delete highlight ${item.title}`}
+                            onClick={() => void deleteHighlight(item.id)}
+                            className="cursor-pointer p-1 text-muted-foreground transition-colors hover:text-destructive"
+                          >
+                            <Trash2Icon className="size-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+
+                  <div className="space-y-2 rounded-[0.15rem] border border-dashed border-border/70 p-3">
+                    <div className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+                      Add highlight
                     </div>
-                  </div>
-                ))}
-
-                <div className="space-y-2 rounded-[0.15rem] border border-dashed border-border/70 p-3">
-                  <div className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-                    Add highlight
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <Input
-                      value={newHighlightTitle}
-                      onChange={(e) => setNewHighlightTitle(e.target.value)}
-                      placeholder="Headline (e.g. Zero-downtime billing cutover)"
-                      className="h-8 rounded-[0.15rem] border-border/70 text-[13px]"
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <Input
+                        value={newHighlightTitle}
+                        onChange={(e) => setNewHighlightTitle(e.target.value)}
+                        placeholder="Headline (e.g. Board offsite & travel ops)"
+                        className="h-8 rounded-[0.15rem] border-border/70 text-[13px]"
+                      />
+                      <Input
+                        value={newHighlightMetric}
+                        onChange={(e) => setNewHighlightMetric(e.target.value)}
+                        placeholder="Metric (e.g. Supported 3 C-suite execs)"
+                        className="h-8 rounded-[0.15rem] border-border/70 font-mono text-xs"
+                      />
+                    </div>
+                    <Textarea
+                      value={newHighlightDetail}
+                      onChange={(e) => setNewHighlightDetail(e.target.value)}
+                      rows={2}
+                      placeholder="Brief context on what you owned and delivered..."
+                      className="rounded-[0.15rem] border-border/70 text-[13px]"
                     />
-                    <Input
-                      value={newHighlightMetric}
-                      onChange={(e) => setNewHighlightMetric(e.target.value)}
-                      placeholder="Metric (e.g. 99.99% uptime · $380k saved)"
-                      className="h-8 rounded-[0.15rem] border-border/70 font-mono text-xs"
-                    />
-                  </div>
-                  <Textarea
-                    value={newHighlightDetail}
-                    onChange={(e) => setNewHighlightDetail(e.target.value)}
-                    rows={2}
-                    placeholder="Short context on what you built, owned, and shipped..."
-                    className="rounded-[0.15rem] border-border/70 text-[13px]"
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={addHighlight}
-                    disabled={!newHighlightTitle.trim()}
-                    className="h-8 rounded-[0.15rem] border-border/70 font-mono text-[11px]"
-                  >
-                    <PlusIcon className="mr-1.5 size-3" />
-                    Add highlight
-                  </Button>
-                </div>
-              </div>
-            </ConfigRow>
-
-            <ConfigRow
-              label="Career goals"
-              hint="Your 18–24 month trajectory, ownership scope, and what you want next."
-              alignTop
-            >
-              <Textarea
-                value={config.careerGoals}
-                onChange={(e) =>
-                  updateConfig((p) => ({ ...p, careerGoals: e.target.value }))
-                }
-                rows={4}
-                className="rounded-[0.15rem] border-border/70 text-[13px] leading-relaxed"
-              />
-            </ConfigRow>
-
-            <ConfigRow
-              label="Dealbreakers"
-              hint="Hard filters exclude roles outright; soft rules apply a score penalty."
-              alignTop
-            >
-              <div className="space-y-3">
-                <div className="divide-y divide-border/50 rounded-[0.15rem] border border-border/70">
-                  {config.dealbreakers.map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex items-center justify-between gap-3 px-3 py-2.5"
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void addHighlight()}
+                      disabled={!newHighlightTitle.trim()}
+                      className="h-8 rounded-[0.15rem] border-border/70 font-mono text-[11px]"
                     >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <Switch
-                          checked={item.active}
-                          onCheckedChange={(checked) =>
-                            updateConfig((p) => ({
-                              ...p,
-                              dealbreakers: p.dealbreakers.map((d) =>
-                                d.id === item.id ? { ...d, active: checked } : d
-                              ),
-                            }))
-                          }
-                          aria-label={`Toggle dealbreaker ${item.rule}`}
-                        />
-                        <span
-                          className={cn(
-                            "text-[13px]",
-                            !item.active &&
-                              "text-muted-foreground line-through"
-                          )}
-                        >
-                          {item.rule}
-                        </span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateConfig((p) => ({
-                              ...p,
-                              dealbreakers: p.dealbreakers.map((d) =>
-                                d.id === item.id
-                                  ? {
-                                      ...d,
-                                      severity:
-                                        d.severity === "hard" ? "soft" : "hard",
-                                    }
-                                  : d
-                              ),
-                            }))
-                          }
-                          className={cn(
-                            "cursor-pointer rounded-[0.15rem] border px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider",
-                            item.severity === "hard"
-                              ? "border-destructive/50 bg-destructive/10 text-destructive"
-                              : "border-border/70 bg-muted/40 text-muted-foreground"
-                          )}
-                        >
-                          {item.severity}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Remove dealbreaker ${item.rule}`}
-                          onClick={() =>
-                            updateConfig((p) => ({
-                              ...p,
-                              dealbreakers: p.dealbreakers.filter(
-                                (d) => d.id !== item.id
-                              ),
-                            }))
-                          }
-                          className="cursor-pointer text-muted-foreground hover:text-destructive"
-                        >
-                          <Trash2Icon className="size-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                      <PlusIcon className="mr-1.5 size-3" />
+                      Add highlight
+                    </Button>
+                  </div>
                 </div>
+              </ConfigRow>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <Input
-                    value={newDealbreakerRule}
-                    onChange={(e) => setNewDealbreakerRule(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        addDealbreaker();
-                      }
-                    }}
-                    placeholder="Add a constraint (e.g. No unpaid take-home > 4h)"
-                    className="h-8 min-w-[240px] flex-1 rounded-[0.15rem] border-border/70 text-[13px]"
-                  />
-                  <SegmentedChoice
-                    ariaLabel="Dealbreaker severity"
-                    options={["hard", "soft"] as const}
-                    value={newDealbreakerSeverity}
-                    onChange={setNewDealbreakerSeverity}
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={addDealbreaker}
-                    disabled={!newDealbreakerRule.trim()}
-                    className="h-8 rounded-[0.15rem] border-border/70 font-mono text-[11px]"
-                  >
-                    <PlusIcon className="mr-1 size-3" />
-                    Add
-                  </Button>
+              <ConfigRow
+                label="Career goals"
+                hint="What you want out of your next executive partnership over the next 18–24 months."
+                alignTop
+              >
+                <Textarea
+                  value={config.careerGoals}
+                  onChange={(e) => updateField("careerGoals", e.target.value)}
+                  rows={4}
+                  className="rounded-[0.15rem] border-border/70 text-[13px] leading-relaxed"
+                />
+              </ConfigRow>
+
+              <ConfigRow
+                label="Dealbreakers"
+                hint="Hard filters exclude roles outright; soft rules apply a score penalty."
+                alignTop
+              >
+                <div className="space-y-3">
+                  <div className="divide-y divide-border/50 rounded-[0.15rem] border border-border/70">
+                    {config.dealbreakers.length === 0 ? (
+                      <div className="px-3 py-3 text-[12.5px] text-muted-foreground">
+                        No custom dealbreakers yet.
+                      </div>
+                    ) : (
+                      config.dealbreakers.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-3 px-3 py-2.5"
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <Switch
+                              checked={item.active}
+                              onCheckedChange={(checked) =>
+                                void patchDealbreaker(item.id, {
+                                  active: checked,
+                                })
+                              }
+                              aria-label={`Toggle dealbreaker ${item.rule}`}
+                            />
+                            <span
+                              className={cn(
+                                "text-[13px]",
+                                !item.active &&
+                                  "text-muted-foreground line-through"
+                              )}
+                            >
+                              {item.rule}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void patchDealbreaker(item.id, {
+                                  severity:
+                                    item.severity === "hard" ? "soft" : "hard",
+                                })
+                              }
+                              className={cn(
+                                "cursor-pointer rounded-[0.15rem] border px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider",
+                                item.severity === "hard"
+                                  ? "border-destructive/50 bg-destructive/10 text-destructive"
+                                  : "border-border/70 bg-muted/40 text-muted-foreground"
+                              )}
+                            >
+                              {item.severity}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Remove dealbreaker ${item.rule}`}
+                              onClick={() => void deleteDealbreaker(item.id)}
+                              className="cursor-pointer text-muted-foreground hover:text-destructive"
+                            >
+                              <Trash2Icon className="size-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      value={newDealbreakerRule}
+                      onChange={(e) => setNewDealbreakerRule(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void addDealbreaker();
+                        }
+                      }}
+                      placeholder="Add a constraint (e.g. No mandatory in-office days)"
+                      className="h-8 min-w-[240px] flex-1 rounded-[0.15rem] border-border/70 text-[13px]"
+                    />
+                    <SegmentedChoice
+                      ariaLabel="Dealbreaker severity"
+                      options={["hard", "soft"] as const}
+                      value={newDealbreakerSeverity}
+                      onChange={setNewDealbreakerSeverity}
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void addDealbreaker()}
+                      disabled={!newDealbreakerRule.trim()}
+                      className="h-8 rounded-[0.15rem] border-border/70 font-mono text-[11px]"
+                    >
+                      <PlusIcon className="mr-1 size-3" />
+                      Add
+                    </Button>
+                  </div>
                 </div>
-              </div>
-            </ConfigRow>
+              </ConfigRow>
 
-            <ConfigRow
-              label="Availability & notice"
-              hint="Shared when drafting recruiter replies and scheduling loops."
-            >
-              <Input
-                value={config.availabilityNote}
-                onChange={(e) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    availabilityNote: e.target.value,
-                  }))
-                }
-                className="max-w-lg rounded-[0.15rem] border-border/70 text-[13px]"
-              />
-            </ConfigRow>
+              <ConfigRow
+                label="Availability & notice"
+                hint="Shared when drafting recruiter replies and interview scheduling."
+              >
+                <Input
+                  value={config.availabilityNote}
+                  onChange={(e) =>
+                    updateField("availabilityNote", e.target.value)
+                  }
+                  className="max-w-lg rounded-[0.15rem] border-border/70 text-[13px]"
+                />
+              </ConfigRow>
 
-            <ConfigRow
-              label="Positioning & notes"
-              hint="Extra narrative context, framing angles, or recruiter guidance."
-              alignTop
-            >
-              <Textarea
-                value={config.recruiterNotes}
-                onChange={(e) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    recruiterNotes: e.target.value,
-                  }))
-                }
-                rows={3}
-                className="rounded-[0.15rem] border-border/70 text-[13px] leading-relaxed"
-              />
-            </ConfigRow>
+              <ConfigRow
+                label="Positioning & notes"
+                hint="Extra narrative context, executive strengths, or framing angles."
+                alignTop
+              >
+                <Textarea
+                  value={config.recruiterNotes}
+                  onChange={(e) =>
+                    updateField("recruiterNotes", e.target.value)
+                  }
+                  rows={3}
+                  className="rounded-[0.15rem] border-border/70 text-[13px] leading-relaxed"
+                />
+              </ConfigRow>
+            </div>
           </div>
         )}
 
-        {/* 3. WRITING & VOICE TAB */}
+        {/* 3. WRITING, RESUME & OUTBOUND VOICE TAB */}
         {activeSection === "voice" && (
           <div className="max-w-3xl divide-y divide-border/50 text-[13px]">
             <ConfigRow
               label="Default resume variant"
-              hint="Baseline resume used when scoring newly discovered roles."
+              hint="Base resume pre-selected when scoring roles and generating browser prompts."
             >
               <div className="flex flex-wrap items-center gap-3">
-                <Select
-                  value={config.defaultResumeVariantId}
-                  onValueChange={(val) => {
-                    if (val) {
-                      updateConfig((p) => ({
-                        ...p,
-                        defaultResumeVariantId: val,
-                      }));
-                    }
-                  }}
-                >
-                  <SelectTrigger className="h-8 w-64 rounded-[0.15rem] border-border/70 text-[13px]">
-                    <SelectValue>{selectedResume.name}</SelectValue>
-                  </SelectTrigger>
-                  <SelectContent>
-                    {CANONICAL_RESUME_VARIANTS.map((variant) => (
-                      <SelectItem key={variant.id} value={variant.id}>
-                        {variant.name} ({variant.version})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                {initialData.resumeVariants.length > 0 ? (
+                  <Select
+                    value={config.defaultResumeVariantId}
+                    onValueChange={(val) => {
+                      if (val) {
+                        setConfig((prev) => ({
+                          ...prev,
+                          defaultResumeVariantId: val,
+                        }));
+                        queuePatch({ defaultResumeVariantId: val }, true);
+                      }
+                    }}
+                  >
+                    <SelectTrigger className="h-8 w-64 rounded-[0.15rem] border-border/70 text-[13px]">
+                      <SelectValue>
+                        {selectedResume
+                          ? `${selectedResume.name} (${selectedResume.version})`
+                          : "Select resume"}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {initialData.resumeVariants.map((variant) => (
+                        <SelectItem key={variant.id} value={variant.id}>
+                          {variant.name} ({variant.version})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    No uploaded resumes yet
+                  </span>
+                )}
                 <Link
                   href={bagchaseHref.resumes()}
                   className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-primary hover:underline"
                 >
-                  Manage variants
+                  Manage in Resumes
                   <ArrowUpRightIcon className="size-3" />
                 </Link>
               </div>
@@ -1283,49 +1892,51 @@ export function ConfigWorkspace() {
 
             <ConfigRow
               label="Resume export format"
-              hint="Preferred output format when generating tailored resume versions."
+              hint="Preferred output format when generating tailored resume files."
             >
               <SegmentedChoice
                 ariaLabel="Resume export format"
                 options={RESUME_EXPORT_FORMATS}
                 value={config.resumeExportFormat}
                 onChange={(next) =>
-                  updateConfig((p) => ({ ...p, resumeExportFormat: next }))
+                  updateField("resumeExportFormat", next, { immediate: true })
                 }
               />
             </ConfigRow>
 
             <ConfigRow
               label="Tailoring depth"
-              hint="How aggressively the agent edits bullets when tailoring to a JD."
+              hint="How closely Orion rewrites bullets when tailoring to a specific JD."
             >
               <SegmentedChoice
                 ariaLabel="Tailoring depth"
                 options={TAILORING_LEVELS}
                 value={config.tailoringAggressiveness}
                 onChange={(next) =>
-                  updateConfig((p) => ({ ...p, tailoringAggressiveness: next }))
+                  updateField("tailoringAggressiveness", next, {
+                    immediate: true,
+                  })
                 }
               />
             </ConfigRow>
 
             <ConfigRow
               label="Prose tone"
-              hint="Default voice applied to cover letters and warm-intro outreach."
+              hint="Default voice applied to outbound emails, cover letters, and warm intros."
             >
               <SegmentedChoice
                 ariaLabel="Prose tone"
                 options={PROSE_TONES}
                 value={config.proseTone}
                 onChange={(next) =>
-                  updateConfig((p) => ({ ...p, proseTone: next }))
+                  updateField("proseTone", next, { immediate: true })
                 }
               />
             </ConfigRow>
 
             <ConfigRow
               label="Style mirroring"
-              hint="How closely drafts mirror your uploaded writing samples vs. neutral polish."
+              hint="How strictly drafts mirror your sent emails and voice rules."
             >
               <div className="flex max-w-md items-center gap-3">
                 <input
@@ -1335,58 +1946,58 @@ export function ConfigWorkspace() {
                   step={5}
                   value={config.mirroringIntensity}
                   onChange={(e) =>
-                    updateConfig((p) => ({
-                      ...p,
-                      mirroringIntensity: Number.parseInt(e.target.value, 10),
-                    }))
+                    updateField(
+                      "mirroringIntensity",
+                      Number.parseInt(e.target.value, 10)
+                    )
                   }
                   aria-label="Style mirroring intensity"
                   className="h-1.5 flex-1 cursor-pointer accent-primary"
                 />
-                <span className="w-12 text-right font-mono text-xs font-medium text-foreground">
-                  {config.mirroringIntensity}%
+                <span className="w-24 text-right font-mono text-xs font-medium text-foreground">
+                  {config.mirroringIntensity <= 45
+                    ? "Subtle"
+                    : config.mirroringIntensity >= 85
+                      ? "Strict"
+                      : "Balanced"}{" "}
+                  ({config.mirroringIntensity}%)
                 </span>
               </div>
             </ConfigRow>
 
             <ConfigRow
               label="Phrases to avoid"
-              hint="Clichés and buzzwords banned from generated cover letters and emails."
+              hint="Clichés and openers banned from generated outbound drafts."
               alignTop
             >
               <TagListEditor
                 items={config.avoidPhrases}
                 tone="negative"
                 onAdd={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    avoidPhrases: [...p.avoidPhrases, val],
-                  }))
+                  updateField("avoidPhrases", [...config.avoidPhrases, val], {
+                    immediate: true,
+                  })
                 }
                 onRemove={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    avoidPhrases: p.avoidPhrases.filter((pItem) => pItem !== val),
-                  }))
+                  updateField(
+                    "avoidPhrases",
+                    config.avoidPhrases.filter((pItem) => pItem !== val),
+                    { immediate: true }
+                  )
                 }
-                placeholder="e.g. thought leader, ninja"
+                placeholder="e.g. Hope this email finds you well, synergy"
               />
             </ConfigRow>
 
             <ConfigRow
               label="Elevator pitch / bio"
-              hint="Reusable 2–3 sentence intro used for warm intros and cover letter openers."
+              hint="Reusable 2–3 sentence intro used for warm intros and outbound openers."
               alignTop
             >
               <div className="space-y-2">
                 <Textarea
                   value={config.elevatorPitch}
-                  onChange={(e) =>
-                    updateConfig((p) => ({
-                      ...p,
-                      elevatorPitch: e.target.value,
-                    }))
-                  }
+                  onChange={(e) => updateField("elevatorPitch", e.target.value)}
                   rows={4}
                   className="rounded-[0.15rem] border-border/70 text-[13px] leading-relaxed"
                 />
@@ -1399,22 +2010,51 @@ export function ConfigWorkspace() {
                 </Link>
               </div>
             </ConfigRow>
+
+            {/* Outbound Voice Memory Rules (agent_memory_rules where category = 'outbound_voice') */}
+            <ConfigRow
+              label="Outbound voice rules"
+              hint="Rules automatically learned from your draft edits (plus manual do/don't style preferences)."
+              alignTop
+            >
+              <div className="space-y-3">
+                <div className="inline-flex items-center gap-1.5 rounded-[0.15rem] border border-border/70 bg-muted/30 px-2.5 py-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                  <MailCheckIcon className="size-3 text-primary" />
+                  <span>
+                    {initialData.sentEmailVoiceCount} sent email
+                    {initialData.sentEmailVoiceCount === 1 ? "" : "s"} indexed
+                    for few-shot voice mirroring
+                  </span>
+                </div>
+
+                <MemoryRulesPanel
+                  category="outbound_voice"
+                  rules={outboundVoiceRules}
+                  placeholder="Add voice rule (e.g. Keep cold emails under 85 words, sign off with 'Best,')"
+                  emptyText="No outbound voice rules yet. As you edit AI drafts before sending, BagChase automatically distills your personal style rules here—or add one manually below."
+                  onAdd={addMemoryRule}
+                  onToggle={toggleMemoryRule}
+                  onEdit={editMemoryRule}
+                  onDelete={deleteMemoryRule}
+                />
+              </div>
+            </ConfigRow>
           </div>
         )}
 
-        {/* 4. AUTOPILOT & MEMORY TAB */}
+        {/* 4. AUTOPILOT, SOURCES & JOB-MATCHING MEMORY TAB */}
         {activeSection === "autopilot" && (
           <div className="max-w-3xl divide-y divide-border/50 text-[13px]">
             <ConfigRow
               label="Discovery cadence"
-              hint="How often the background cron worker scans job sources."
+              hint="How often the background worker scans ATS, LinkedIn Jobs, and Exa."
             >
               <SegmentedChoice
                 ariaLabel="Discovery cadence"
                 options={DISCOVERY_CADENCES}
                 value={config.discoveryCadence}
                 onChange={(next) =>
-                  updateConfig((p) => ({ ...p, discoveryCadence: next }))
+                  updateField("discoveryCadence", next, { immediate: true })
                 }
               />
             </ConfigRow>
@@ -1431,10 +2071,10 @@ export function ConfigWorkspace() {
                   step={5}
                   value={config.matchScoreThreshold}
                   onChange={(e) =>
-                    updateConfig((p) => ({
-                      ...p,
-                      matchScoreThreshold: Number.parseInt(e.target.value, 10),
-                    }))
+                    updateField(
+                      "matchScoreThreshold",
+                      Number.parseInt(e.target.value, 10)
+                    )
                   }
                   aria-label="Match score threshold"
                   className="h-1.5 flex-1 cursor-pointer accent-primary"
@@ -1446,61 +2086,110 @@ export function ConfigWorkspace() {
             </ConfigRow>
 
             <ConfigRow
-              label="Job sources"
-              hint="ATS boards and job feeds included in scheduled discovery."
+              label="3-Channel job sources"
+              hint="ATS JSON feeds, Exa ATS index, LinkedIn Jobs (JSearch), and semantic discovery."
               alignTop
             >
-              <div className="divide-y divide-border/50 rounded-[0.15rem] border border-border/70">
-                {config.jobSources.map((src) => (
-                  <div
-                    key={src.id}
-                    className="flex items-center justify-between gap-3 px-3 py-2.5"
-                  >
-                    <div>
-                      <div className="font-medium text-foreground">
-                        {src.name}
+              <div className="space-y-3">
+                <div className="divide-y divide-border/50 rounded-[0.15rem] border border-border/70">
+                  {config.jobSources.map((src) => (
+                    <div
+                      key={src.id}
+                      className="flex items-center justify-between gap-3 px-3 py-2.5"
+                    >
+                      <div>
+                        <div className="font-medium text-foreground">
+                          {src.name}
+                        </div>
+                        <div className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                          {src.kind}
+                        </div>
                       </div>
-                      <div className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                        {src.kind}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={src.enabled}
-                      onCheckedChange={(checked) =>
-                        updateConfig((p) => ({
-                          ...p,
-                          jobSources: p.jobSources.map((s) =>
+                      <Switch
+                        checked={src.enabled}
+                        onCheckedChange={(checked) => {
+                          const next = config.jobSources.map((s) =>
                             s.id === src.id ? { ...s, enabled: checked } : s
-                          ),
-                        }))
-                      }
-                      aria-label={`Enable ${src.name}`}
-                    />
+                          );
+                          updateField("jobSources", next, { immediate: true });
+                        }}
+                        aria-label={`Enable ${src.name}`}
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex items-center justify-between gap-4 rounded-[0.15rem] border border-border/70 px-3 py-2.5">
+                  <div>
+                    <div className="font-medium text-foreground">
+                      Trigger-Based Account Discovery
+                    </div>
+                    <div className="text-[12px] text-muted-foreground">
+                      Surface newly funded Series A–C companies &amp; newly hired
+                      C-suite execs before a public EA listing opens.
+                    </div>
                   </div>
-                ))}
+                  <Switch
+                    checked={config.enableTriggerSourcing}
+                    onCheckedChange={(checked) =>
+                      updateField("enableTriggerSourcing", checked, {
+                        immediate: true,
+                      })
+                    }
+                    aria-label="Enable trigger-based account discovery"
+                  />
+                </div>
+              </div>
+            </ConfigRow>
+
+            <ConfigRow
+              label="Daily outbound send cap"
+              hint="Personal Gmail deliverability guardrail across cold outreach and sequence bumps."
+            >
+              <div className="flex items-center gap-3">
+                <Input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={config.dailySendLimit}
+                  onChange={(e) =>
+                    updateField(
+                      "dailySendLimit",
+                      Math.max(
+                        1,
+                        Math.min(50, Number.parseInt(e.target.value, 10) || 20)
+                      )
+                    )
+                  }
+                  aria-label="Daily outbound send limit"
+                  className="h-8 w-20 rounded-[0.15rem] border-border/70 font-mono text-xs tabular-nums"
+                />
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  emails / day (recommended: 20)
+                </span>
               </div>
             </ConfigRow>
 
             <ConfigRow
               label="Custom career pages"
-              hint="Specific company career URLs monitored directly by the worker."
+              hint="Specific employer career URLs monitored directly during discovery."
               alignTop
             >
               <TagListEditor
                 items={config.customCareerUrls}
                 onAdd={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    customCareerUrls: [...p.customCareerUrls, val],
-                  }))
+                  updateField(
+                    "customCareerUrls",
+                    [...config.customCareerUrls, val],
+                    { immediate: true }
+                  )
                 }
                 onRemove={(val) =>
-                  updateConfig((p) => ({
-                    ...p,
-                    customCareerUrls: p.customCareerUrls.filter(
-                      (u) => u !== val
-                    ),
-                  }))
+                  updateField(
+                    "customCareerUrls",
+                    config.customCareerUrls.filter((u) => u !== val),
+                    { immediate: true }
+                  )
                 }
                 placeholder="https://company.com/careers"
               />
@@ -1508,22 +2197,23 @@ export function ConfigWorkspace() {
 
             <ConfigRow
               label="Scoring weights"
-              hint="Relative importance of each factor when computing 0–100 match scores."
+              hint="Relative weights used to compute dual-axis Job Fit & Conversion scores."
               alignTop
             >
               <div className="space-y-3 rounded-[0.15rem] border border-border/70 p-3.5">
                 {(
                   [
-                    ["technicalFit", "Technical & stack fit"],
+                    ["roleFit", "Dream Job & role fit"],
                     ["compensationFit", "Compensation fit"],
-                    ["remoteAndLocation", "Remote & location fit"],
-                    ["domainAndStage", "Domain & company stage"],
-                    ["warmPaths", "Warm LinkedIn paths"],
+                    ["benefitsAndHealthcare", "Benefits & healthcare"],
+                    ["remoteAndLocation", "True remote & timezone"],
+                    ["cultureAndRedFlags", "Culture & red-flag safety"],
+                    ["connectionAndAffinity", "Connections & affinities"],
                   ] as const
                 ).map(([key, label]) => (
                   <div
                     key={key}
-                    className="grid grid-cols-[170px_1fr_44px] items-center gap-3"
+                    className="grid grid-cols-[180px_1fr_44px] items-center gap-3"
                   >
                     <span className="text-[12.5px] text-muted-foreground">
                       {label}
@@ -1558,7 +2248,8 @@ export function ConfigWorkspace() {
                         : "text-amber-500"
                     )}
                   >
-                    {weightTotal}% {weightTotal === 100 ? "· Balanced" : "· Aim for 100%"}
+                    {weightTotal}%{" "}
+                    {weightTotal === 100 ? "· Balanced" : "· Aim for 100%"}
                   </span>
                 </div>
               </div>
@@ -1579,11 +2270,13 @@ export function ConfigWorkspace() {
                     max={30}
                     value={config.followUpApplicationDays}
                     onChange={(e) =>
-                      updateConfig((p) => ({
-                        ...p,
-                        followUpApplicationDays:
-                          Number.parseInt(e.target.value, 10) || 1,
-                      }))
+                      updateField(
+                        "followUpApplicationDays",
+                        Math.max(
+                          1,
+                          Math.min(30, Number.parseInt(e.target.value, 10) || 1)
+                        )
+                      )
                     }
                     className="h-8 w-16 rounded-[0.15rem] border-border/70 font-mono text-xs"
                   />
@@ -1600,11 +2293,13 @@ export function ConfigWorkspace() {
                     max={30}
                     value={config.followUpRecruiterDays}
                     onChange={(e) =>
-                      updateConfig((p) => ({
-                        ...p,
-                        followUpRecruiterDays:
-                          Number.parseInt(e.target.value, 10) || 1,
-                      }))
+                      updateField(
+                        "followUpRecruiterDays",
+                        Math.max(
+                          1,
+                          Math.min(30, Number.parseInt(e.target.value, 10) || 1)
+                        )
+                      )
                     }
                     className="h-8 w-16 rounded-[0.15rem] border-border/70 font-mono text-xs"
                   />
@@ -1621,11 +2316,13 @@ export function ConfigWorkspace() {
                     max={30}
                     value={config.followUpInterviewDays}
                     onChange={(e) =>
-                      updateConfig((p) => ({
-                        ...p,
-                        followUpInterviewDays:
-                          Number.parseInt(e.target.value, 10) || 1,
-                      }))
+                      updateField(
+                        "followUpInterviewDays",
+                        Math.max(
+                          1,
+                          Math.min(30, Number.parseInt(e.target.value, 10) || 1)
+                        )
+                      )
                     }
                     className="h-8 w-16 rounded-[0.15rem] border-border/70 font-mono text-xs"
                   />
@@ -1634,110 +2331,23 @@ export function ConfigWorkspace() {
               </div>
             </ConfigRow>
 
+            {/* Job Matching Memory Rules (agent_memory_rules where category = 'job_matching') */}
             <ConfigRow
-              label="Agent memory rules"
-              hint="Active preferences learned from your feedback or entered manually."
+              label="Job matching memory"
+              hint="Preferences learned from your job ratings, feedback notes, and manual calibration."
               alignTop
             >
-              <div className="space-y-3">
-                <div className="divide-y divide-border/50 rounded-[0.15rem] border border-border/70">
-                  {config.memoryRules.map((rule) => (
-                    <div
-                      key={rule.id}
-                      className="flex items-start justify-between gap-3 px-3 py-2.5"
-                    >
-                      <div className="flex min-w-0 items-start gap-2.5">
-                        <Switch
-                          checked={rule.active}
-                          onCheckedChange={(checked) =>
-                            updateConfig((p) => ({
-                              ...p,
-                              memoryRules: p.memoryRules.map((m) =>
-                                m.id === rule.id ? { ...m, active: checked } : m
-                              ),
-                            }))
-                          }
-                          aria-label={`Toggle memory rule ${rule.summary}`}
-                          className="mt-0.5"
-                        />
-                        <div className="space-y-0.5">
-                          <div
-                            className={cn(
-                              "text-[13px] leading-snug",
-                              !rule.active &&
-                                "text-muted-foreground line-through"
-                            )}
-                          >
-                            {rule.summary}
-                          </div>
-                          <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                            <span
-                              className={
-                                rule.sentiment === "positive"
-                                  ? "text-primary"
-                                  : "text-destructive"
-                              }
-                            >
-                              {rule.sentiment === "positive"
-                                ? "+ Boost"
-                                : "− Penalty"}
-                            </span>
-                            <span>·</span>
-                            <span>{rule.source}</span>
-                          </div>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        aria-label={`Delete memory rule ${rule.summary}`}
-                        onClick={() =>
-                          updateConfig((p) => ({
-                            ...p,
-                            memoryRules: p.memoryRules.filter(
-                              (m) => m.id !== rule.id
-                            ),
-                          }))
-                        }
-                        className="cursor-pointer p-1 text-muted-foreground hover:text-destructive"
-                      >
-                        <Trash2Icon className="size-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <Input
-                    value={newMemorySummary}
-                    onChange={(e) => setNewMemorySummary(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        addMemoryRule();
-                      }
-                    }}
-                    placeholder="Add a rule (e.g. Boost Series B AI infra teams)"
-                    className="h-8 min-w-[240px] flex-1 rounded-[0.15rem] border-border/70 text-[13px]"
-                  />
-                  <SegmentedChoice
-                    ariaLabel="Memory rule sentiment"
-                    options={["positive", "negative"] as const}
-                    value={newMemorySentiment}
-                    onChange={setNewMemorySentiment}
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={addMemoryRule}
-                    disabled={!newMemorySummary.trim()}
-                    className="h-8 rounded-[0.15rem] border-border/70 font-mono text-[11px]"
-                  >
-                    <PlusIcon className="mr-1 size-3" />
-                    Add rule
-                  </Button>
-                </div>
-              </div>
+              <MemoryRulesPanel
+                category="job_matching"
+                rules={jobMatchingRules}
+                placeholder="Add rule (e.g. Boost healthcare & mission-driven founder-led teams)"
+                emptyText="No job-matching memory rules yet. Rate discovered roles in /jobs or add a rule manually below."
+                onAdd={addMemoryRule}
+                onToggle={toggleMemoryRule}
+                onEdit={editMemoryRule}
+                onDelete={deleteMemoryRule}
+                onPromoteToDealbreaker={promoteMemoryRuleToDealbreaker}
+              />
             </ConfigRow>
           </div>
         )}

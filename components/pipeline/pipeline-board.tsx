@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
   motion,
@@ -16,21 +17,28 @@ import {
 } from "framer-motion";
 import { Plus } from "@untitledui/icons";
 import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+import { computeFractionalPosition } from "@/lib/pipeline/fractional";
 import {
-  INITIAL_PIPELINE_CARDS,
+  DEFAULT_EA_TRACKS,
   PIPELINE_COLUMNS,
-  PIPELINE_TRACKS,
+  type ConnectionTier,
   type KanbanColumnDef,
   type KanbanStage,
+  type PipelineBoardData,
   type PipelineCard,
   type PipelineTrackKey,
-} from "@/lib/pipeline/data";
+  type RemoteStatus,
+  type RemoteVerificationStatus,
+  type SearchTrack,
+} from "@/lib/pipeline/types";
 import { StageMark } from "@/components/pipeline/stage-icons";
 import {
   PipelineCardItem,
   PipelineCardSurface,
 } from "@/components/pipeline/pipeline-card";
 import {
+  COMP_MAX,
   PipelineToolbar,
   type GroupByMode,
   type PipelineFilters,
@@ -51,39 +59,52 @@ interface ActivePointerDrag {
   offsetY: number;
 }
 
-function moveCardInList(
+function moveCardOptimistically(
   list: PipelineCard[],
   cardId: string,
   targetStage: KanbanStage,
   targetTrackKey: PipelineTrackKey | null,
   targetIndexInBucket: number
-): PipelineCard[] {
+): {
+  nextList: PipelineCard[];
+  prevPosition: number | null;
+  nextPosition: number | null;
+  orderedIdsInStage: string[];
+} {
   const existing = list.find((c) => c.id === cardId);
-  if (!existing) return list;
+  if (!existing) {
+    return {
+      nextList: list,
+      prevPosition: null,
+      nextPosition: null,
+      orderedIdsInStage: [],
+    };
+  }
+
+  const without = list.filter((c) => c.id !== cardId);
+  const bucketItems = without.filter(
+    (item) =>
+      item.stage === targetStage &&
+      (targetTrackKey === null || item.trackKey === targetTrackKey)
+  );
+
+  const clampedIdx = Math.max(0, Math.min(targetIndexInBucket, bucketItems.length));
+  const prevNeighbor = clampedIdx > 0 ? bucketItems[clampedIdx - 1] : null;
+  const nextNeighbor =
+    clampedIdx < bucketItems.length ? bucketItems[clampedIdx] : null;
+
+  const prevPosition = prevNeighbor?.boardPosition ?? null;
+  const nextPosition = nextNeighbor?.boardPosition ?? null;
+  const { position } = computeFractionalPosition(prevPosition, nextPosition);
 
   const stageChanged = existing.stage !== targetStage;
-  const trackChanged = targetTrackKey !== null && existing.trackKey !== targetTrackKey;
-
   const updated: PipelineCard = {
     ...existing,
     stage: targetStage,
     trackKey: targetTrackKey ?? existing.trackKey,
-    lastActivityLabel: stageChanged || trackChanged ? "Just now" : existing.lastActivityLabel,
-    activity: stageChanged
-      ? [
-          {
-            id: `move-${Date.now()}`,
-            kind: "stage",
-            actor: "You",
-            message: `Moved from ${existing.stage} → ${targetStage}.`,
-            timestamp: "Just now",
-          },
-          ...existing.activity,
-        ]
-      : existing.activity,
+    boardPosition: position,
+    lastActivityLabel: stageChanged ? "Just now" : existing.lastActivityLabel,
   };
-
-  const without = list.filter((c) => c.id !== cardId);
 
   let seenInBucket = 0;
   let insertAt = without.length;
@@ -93,7 +114,7 @@ function moveCardInList(
       item.stage === targetStage &&
       (targetTrackKey === null || item.trackKey === targetTrackKey);
     if (matchesBucket) {
-      if (seenInBucket === targetIndexInBucket) {
+      if (seenInBucket === clampedIdx) {
         insertAt = i;
         break;
       }
@@ -102,9 +123,14 @@ function moveCardInList(
     }
   }
 
-  const next = [...without];
-  next.splice(insertAt, 0, updated);
-  return next;
+  const nextList = [...without];
+  nextList.splice(insertAt, 0, updated);
+
+  const orderedIdsInStage = nextList
+    .filter((c) => c.stage === targetStage)
+    .map((c) => c.id);
+
+  return { nextList, prevPosition, nextPosition, orderedIdsInStage };
 }
 
 function DropIndicator() {
@@ -116,46 +142,215 @@ function DropIndicator() {
   );
 }
 
-export function PipelineBoard() {
-  const prefersReducedMotion = useReducedMotion() ?? false;
-  const searchParams = useSearchParams();
-  const paramCardId = searchParams.get("card");
+function findCardByParam(cards: PipelineCard[], param: string | null): PipelineCard | null {
+  if (!param) return null;
+  const lower = param.toLowerCase();
+  return (
+    cards.find((c) => c.id === param) ??
+    cards.find((c) => c.code.toLowerCase() === lower) ??
+    null
+  );
+}
 
-  const [cards, setCards] = useState<PipelineCard[]>(INITIAL_PIPELINE_CARDS);
-  const [groupBy, setGroupBy] = useState<GroupByMode>("stage");
-  const [filters, setFilters] = useState<PipelineFilters>({
+const VALID_TIERS: ConnectionTier[] = [
+  "direct_1st",
+  "inferred_2nd_bridge",
+  "shared_affinity",
+  "cold",
+];
+
+function buildInitialFiltersFromParams(
+  tracks: SearchTrack[],
+  params: {
+    stage: string | null;
+    track: string | null;
+    workMode: string | null;
+    tier: string | null;
+  }
+): PipelineFilters {
+  const remotes: RemoteStatus[] = [];
+  const stages: KanbanStage[] = [];
+  const trackKeys: PipelineTrackKey[] = [];
+  const tiers: ConnectionTier[] = [];
+  const remoteVerifications: RemoteVerificationStatus[] = [];
+
+  if (params.stage?.trim()) {
+    const clean = params.stage.trim().toLowerCase();
+    const matched = PIPELINE_COLUMNS.find((c) => c.id.toLowerCase() === clean);
+    if (matched) stages.push(matched.id);
+  }
+
+  if (params.track?.trim()) {
+    const clean = params.track.trim().toLowerCase();
+    const matched = tracks.find(
+      (t) =>
+        t.key.toLowerCase() === clean ||
+        t.name.toLowerCase() === clean ||
+        t.shortName.toLowerCase() === clean
+    );
+    trackKeys.push(matched ? matched.key : params.track.trim());
+  }
+
+  if (params.workMode?.trim()) {
+    const clean = params.workMode.trim().toLowerCase();
+    if (clean === "remote") {
+      remotes.push("Remote");
+    } else if (clean === "hybrid") {
+      remotes.push("Hybrid");
+    } else if (clean === "on-site" || clean === "onsite") {
+      remotes.push("On-site");
+    } else if (clean === "true_remote") {
+      remotes.push("Remote");
+      remoteVerifications.push("true_remote");
+    } else if (
+      clean === "state_restricted" ||
+      clean === "hybrid_disguised" ||
+      clean === "unclear"
+    ) {
+      remoteVerifications.push(clean as RemoteVerificationStatus);
+    }
+  }
+
+  if (params.tier?.trim()) {
+    const clean = params.tier.trim().toLowerCase();
+    const matched = VALID_TIERS.find((t) => t === clean);
+    if (matched) tiers.push(matched);
+  }
+
+  return {
     query: "",
-    remotes: [],
+    remotes,
     priorities: [],
     compRange: null,
     signals: [],
-  });
+    stages,
+    tracks: trackKeys,
+    tiers,
+    remoteVerifications,
+  };
+}
 
-  const [selectionOverride, setSelectionOverride] = useState<{
-    forParam: string | null;
+export function PipelineBoard({
+  initialData,
+}: {
+  initialData: PipelineBoardData;
+}) {
+  const prefersReducedMotion = useReducedMotion() ?? false;
+  const searchParams = useSearchParams();
+  const paramCardId = searchParams.get("card");
+  const paramStage = searchParams.get("stage");
+  const paramTrack = searchParams.get("track");
+  const paramWorkMode = searchParams.get("workMode");
+  const paramTier = searchParams.get("tier");
+
+  const [cards, setCards] = useState<PipelineCard[]>(initialData.cards);
+  const tracks = useMemo(
+    () =>
+      initialData.tracks.length > 0 ? initialData.tracks : DEFAULT_EA_TRACKS,
+    [initialData.tracks]
+  );
+  const resumeVariants = initialData.resumeVariants;
+
+  const filterParamsKey = `${paramStage ?? ""}|${paramTrack ?? ""}|${paramWorkMode ?? ""}|${paramTier ?? ""}`;
+  const urlFilters = useMemo(
+    () =>
+      buildInitialFiltersFromParams(tracks, {
+        stage: paramStage,
+        track: paramTrack,
+        workMode: paramWorkMode,
+        tier: paramTier,
+      }),
+    [tracks, paramStage, paramTrack, paramWorkMode, paramTier]
+  );
+
+  const [groupBy, setGroupBy] = useState<GroupByMode>(() =>
+    paramTrack ? "track" : "stage"
+  );
+  const [filtersState, setFiltersState] = useState<{
+    paramKey: string;
+    value: PipelineFilters;
+  }>(() => ({ paramKey: filterParamsKey, value: urlFilters }));
+  const filters =
+    filtersState.paramKey === filterParamsKey ? filtersState.value : urlFilters;
+  const setFilters = useCallback(
+    (next: PipelineFilters) => {
+      setFiltersState({ paramKey: filterParamsKey, value: next });
+    },
+    [filterParamsKey]
+  );
+  const [boardError, setBoardError] = useState<string | null>(null);
+
+  const [selectionState, setSelectionState] = useState<{
+    paramCardId: string | null;
     cardId: string | null;
-  } | null>(null);
+  }>(() => ({
+    paramCardId,
+    cardId: findCardByParam(initialData.cards, paramCardId)?.id ?? null,
+  }));
+
+  const existingParamCard = useMemo(
+    () => findCardByParam(cards, paramCardId),
+    [cards, paramCardId]
+  );
 
   const selectedCardId =
-    selectionOverride && selectionOverride.forParam === paramCardId
-      ? selectionOverride.cardId
-      : paramCardId && cards.some((c) => c.id === paramCardId)
-        ? paramCardId
-        : null;
+    selectionState.paramCardId === paramCardId
+      ? selectionState.cardId
+      : (existingParamCard?.id ?? null);
+
+  const syncCardParamInUrl = useCallback((cardId: string | null) => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    if (cardId) {
+      url.searchParams.set("card", cardId);
+    } else {
+      url.searchParams.delete("card");
+    }
+    window.history.replaceState(null, "", url.toString());
+  }, []);
 
   const setSelectedCardId = useCallback(
     (cardId: string | null) => {
-      setSelectionOverride({ forParam: paramCardId, cardId });
+      setSelectionState({ paramCardId, cardId });
+      syncCardParamInUrl(cardId);
     },
-    [paramCardId]
+    [paramCardId, syncCardParamInUrl]
   );
 
+  // Resolve deep-linked ?card=<uuid|BC-XXX> if not in initial cards (e.g., freshly promoted)
+  const hasExistingParamCard = Boolean(existingParamCard);
+  useEffect(() => {
+    if (!paramCardId || hasExistingParamCard) return;
+    if (!initialData.configured || !initialData.authenticated) return;
+
+    let cancelled = false;
+    void fetch(`/api/opportunities/${encodeURIComponent(paramCardId)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { card?: PipelineCard } | null) => {
+        if (cancelled || !data?.card) return;
+        const fetched = data.card;
+        setCards((prev) =>
+          prev.some((c) => c.id === fetched.id) ? prev : [fetched, ...prev]
+        );
+        setSelectionState({ paramCardId, cardId: fetched.id });
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    paramCardId,
+    hasExistingParamCard,
+    initialData.configured,
+    initialData.authenticated,
+  ]);
+
   const [focusedCardId, setFocusedCardId] = useState<string | null>(() => {
-    if (paramCardId && INITIAL_PIPELINE_CARDS.some((c) => c.id === paramCardId)) {
-      return paramCardId;
-    }
-    return INITIAL_PIPELINE_CARDS[0]?.id ?? null;
+    const found = findCardByParam(initialData.cards, paramCardId);
+    return found?.id ?? initialData.cards[0]?.id ?? null;
   });
+
   const [keyboardLift, setKeyboardLift] = useState<{
     cardId: string;
     originCards: PipelineCard[];
@@ -197,9 +392,46 @@ export function PipelineBoard() {
     []
   );
 
+  const maxCompBound = useMemo(() => {
+    let maxVal = COMP_MAX;
+    for (const c of cards) {
+      if (c.salaryMaxUsd && c.salaryMaxUsd > maxVal) maxVal = c.salaryMaxUsd;
+      if (c.targetCompUsd && c.targetCompUsd > maxVal) maxVal = c.targetCompUsd;
+    }
+    return maxVal;
+  }, [cards]);
+
   const visibleCards = useMemo(() => {
     const q = filters.query.trim().toLowerCase();
     return cards.filter((card) => {
+      if (
+        filters.stages &&
+        filters.stages.length > 0 &&
+        !filters.stages.includes(card.stage)
+      ) {
+        return false;
+      }
+      if (
+        filters.tracks &&
+        filters.tracks.length > 0 &&
+        !filters.tracks.includes(card.trackKey)
+      ) {
+        return false;
+      }
+      if (
+        filters.tiers &&
+        filters.tiers.length > 0 &&
+        !filters.tiers.includes(card.bestConnectionTier)
+      ) {
+        return false;
+      }
+      if (
+        filters.remoteVerifications &&
+        filters.remoteVerifications.length > 0 &&
+        !filters.remoteVerifications.includes(card.remoteVerification)
+      ) {
+        return false;
+      }
       if (
         filters.remotes.length > 0 &&
         !filters.remotes.includes(card.remoteStatus)
@@ -212,12 +444,11 @@ export function PipelineBoard() {
       ) {
         return false;
       }
-      if (
-        filters.compRange !== null &&
-        (card.targetComp < filters.compRange[0] ||
-          card.targetComp > filters.compRange[1])
-      ) {
-        return false;
+      if (filters.compRange !== null) {
+        const comp = card.targetCompUsd ?? card.salaryMaxUsd ?? card.salaryMinUsd;
+        if (comp === null || comp < filters.compRange[0] || comp > filters.compRange[1]) {
+          return false;
+        }
       }
       if (filters.signals.length > 0) {
         for (const sig of filters.signals) {
@@ -230,12 +461,28 @@ export function PipelineBoard() {
           ) {
             return false;
           }
-          if (sig === "warm-path" && card.warmPaths === 0) return false;
+          if (
+            sig === "warm-path" &&
+            card.bestConnectionTier === "cold" &&
+            card.warmPaths === 0
+          ) {
+            return false;
+          }
           if (sig === "replied" && !card.responded) return false;
+          if (
+            sig === "verified-ea" &&
+            !(
+              card.employmentType === "w2_full_time" &&
+              card.healthcareStatus === "confirmed"
+            )
+          ) {
+            return false;
+          }
         }
       }
       if (q) {
-        const hay = `${card.company} ${card.role} ${card.location} ${card.code} ${card.topConnection}`.toLowerCase();
+        const hay =
+          `${card.company} ${card.role} ${card.location} ${card.code} ${card.topConnection} ${card.tags.join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -252,8 +499,6 @@ export function PipelineBoard() {
     }
     return map;
   }, [visibleCards]);
-
-  const visibleTracks = PIPELINE_TRACKS;
 
   const orderedVisibleCards = useMemo(() => {
     const out: PipelineCard[] = [];
@@ -281,6 +526,12 @@ export function PipelineBoard() {
     return orderedVisibleCards[0].id;
   }, [orderedVisibleCards, focusedCardId]);
 
+  const handleReplaceCard = useCallback((nextCard: PipelineCard) => {
+    setCards((prev) =>
+      prev.map((c) => (c.id === nextCard.id ? nextCard : c))
+    );
+  }, []);
+
   const handleUpdateCard = useCallback(
     (cardId: string, updater: (prev: PipelineCard) => PipelineCard) => {
       setCards((prev) => prev.map((c) => (c.id === cardId ? updater(c) : c)));
@@ -288,13 +539,119 @@ export function PipelineBoard() {
     []
   );
 
+  const persistCardMove = useCallback(
+    async (
+      cardId: string,
+      targetStage: KanbanStage,
+      targetTrackKey: PipelineTrackKey | null,
+      targetIndex: number,
+      snapshot: PipelineCard[],
+      moveMeta: {
+        prevPosition: number | null;
+        nextPosition: number | null;
+        orderedIdsInStage: string[];
+      }
+    ) => {
+      setBoardError(null);
+      try {
+        const res = await fetch(`/api/opportunities/${cardId}/move`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            targetStage,
+            targetTrackKey,
+            prevPosition: moveMeta.prevPosition,
+            nextPosition: moveMeta.nextPosition,
+            orderedIdsInStage: moveMeta.orderedIdsInStage,
+          }),
+        });
+        const data = (await res.json()) as {
+          card?: PipelineCard;
+          reindexed?: boolean;
+          error?: string;
+        };
+
+        if (!res.ok || !data.card) {
+          setCards(snapshot);
+          setBoardError(data.error || "Could not persist card move.");
+          return;
+        }
+
+        if (data.reindexed) {
+          // Reload full board positions when a column was re-indexed
+          const refreshed = await fetch("/api/opportunities");
+          if (refreshed.ok) {
+            const payload = (await refreshed.json()) as {
+              cards?: PipelineCard[];
+            };
+            if (payload.cards) {
+              setCards(payload.cards);
+              return;
+            }
+          }
+        }
+
+        setCards((prev) =>
+          prev.map((c) => (c.id === cardId ? data.card! : c))
+        );
+      } catch {
+        setCards(snapshot);
+        setBoardError("Network error persisting card move.");
+      }
+    },
+    []
+  );
+
+  const executeOptimisticMove = useCallback(
+    (
+      cardId: string,
+      targetStage: KanbanStage,
+      targetTrackKey: PipelineTrackKey | null,
+      targetIndex: number
+    ) => {
+      const snapshot = cards;
+      const move = moveCardOptimistically(
+        cards,
+        cardId,
+        targetStage,
+        targetTrackKey,
+        targetIndex
+      );
+      setCards(move.nextList);
+      void persistCardMove(
+        cardId,
+        targetStage,
+        targetTrackKey,
+        targetIndex,
+        snapshot,
+        move
+      );
+    },
+    [cards, persistCardMove]
+  );
+
   const handleDeleteCard = useCallback(
-    (cardId: string) => {
+    async (cardId: string) => {
+      const snapshot = cards;
       const target = cards.find((c) => c.id === cardId);
       setCards((prev) => prev.filter((c) => c.id !== cardId));
       setSelectedCardId(null);
-      if (target) {
-        announce(`Removed ${target.company} ${target.role} from pipeline`);
+
+      try {
+        const res = await fetch(`/api/opportunities/${cardId}`, {
+          method: "DELETE",
+        });
+        if (!res.ok) {
+          setCards(snapshot);
+          setBoardError("Could not delete opportunity.");
+          return;
+        }
+        if (target) {
+          announce(`Removed ${target.company} ${target.role} from pipeline`);
+        }
+      } catch {
+        setCards(snapshot);
+        setBoardError("Network error deleting opportunity.");
       }
     },
     [cards, announce, setSelectedCardId]
@@ -351,7 +708,7 @@ export function PipelineBoard() {
 
       const stage = matched.dataset.dropStage as KanbanStage;
       const trackAttr = matched.dataset.dropTrack;
-      const trackKey = trackAttr ? (trackAttr as PipelineTrackKey) : null;
+      const trackKey = trackAttr ? trackAttr : null;
 
       const cardNodes = matched.querySelectorAll<HTMLElement>("[data-card-id]");
       let index = 0;
@@ -369,6 +726,11 @@ export function PipelineBoard() {
     },
     []
   );
+
+  const cardsRef = useRef(cards);
+  useEffect(() => {
+    cardsRef.current = cards;
+  }, [cards]);
 
   const handleCardPointerDown = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>, card: PipelineCard) => {
@@ -437,14 +799,22 @@ export function PipelineBoard() {
         if (started) {
           const target = dropTargetRef.current;
           if (target) {
-            setCards((prev) =>
-              moveCardInList(
-                prev,
-                card.id,
-                target.stage,
-                target.trackKey,
-                target.index
-              )
+            const snapshot = cardsRef.current;
+            const move = moveCardOptimistically(
+              snapshot,
+              card.id,
+              target.stage,
+              target.trackKey,
+              target.index
+            );
+            setCards(move.nextList);
+            void persistCardMove(
+              card.id,
+              target.stage,
+              target.trackKey,
+              target.index,
+              snapshot,
+              move
             );
             announce(`Moved ${card.company} ${card.role} to ${target.stage}`);
           }
@@ -479,7 +849,15 @@ export function PipelineBoard() {
       window.addEventListener("pointercancel", onCancel);
       window.addEventListener("keydown", onEsc);
     },
-    [announce, computeDropTarget, prefersReducedMotion, rawTilt, rawX, rawY]
+    [
+      announce,
+      computeDropTarget,
+      persistCardMove,
+      prefersReducedMotion,
+      rawTilt,
+      rawX,
+      rawY,
+    ]
   );
 
   const handleCardClick = useCallback(
@@ -523,7 +901,9 @@ export function PipelineBoard() {
       }
 
       if (!effectiveFocusedCardId) return;
-      const focusedCard = visibleCards.find((c) => c.id === effectiveFocusedCardId);
+      const focusedCard = visibleCards.find(
+        (c) => c.id === effectiveFocusedCardId
+      );
       if (!focusedCard) return;
 
       if (e.key === " ") {
@@ -543,7 +923,9 @@ export function PipelineBoard() {
           e.preventDefault();
           setKeyboardLift(null);
           announce(`Dropped ${focusedCard.company} in ${focusedCard.stage}`);
-        } else if (document.activeElement === cardRefs.current.get(focusedCard.id)) {
+        } else if (
+          document.activeElement === cardRefs.current.get(focusedCard.id)
+        ) {
           e.preventDefault();
           setSelectedCardId(focusedCard.id);
         }
@@ -569,73 +951,84 @@ export function PipelineBoard() {
         if (!activeInsideBoard) return;
 
         e.preventDefault();
-        const colIdx = PIPELINE_COLUMNS.findIndex((c) => c.id === focusedCard.stage);
+        const colIdx = PIPELINE_COLUMNS.findIndex(
+          (c) => c.id === focusedCard.stage
+        );
         const bucketCards = visibleCards.filter(
           (c) =>
             c.stage === focusedCard.stage &&
             (groupBy === "stage" || c.trackKey === focusedCard.trackKey)
         );
-        const posInBucket = bucketCards.findIndex((c) => c.id === focusedCard.id);
+        const posInBucket = bucketCards.findIndex(
+          (c) => c.id === focusedCard.id
+        );
 
         if (keyboardLift) {
-          if (e.shiftKey && groupBy === "track" && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-            const laneIdx = visibleTracks.findIndex((t) => t.key === focusedCard.trackKey);
+          if (
+            e.shiftKey &&
+            groupBy === "track" &&
+            (e.key === "ArrowUp" || e.key === "ArrowDown")
+          ) {
+            const laneIdx = tracks.findIndex(
+              (t) => t.key === focusedCard.trackKey
+            );
             const nextLaneIdx =
               e.key === "ArrowUp"
                 ? Math.max(0, laneIdx - 1)
-                : Math.min(visibleTracks.length - 1, laneIdx + 1);
-            const nextTrack = visibleTracks[nextLaneIdx];
+                : Math.min(tracks.length - 1, laneIdx + 1);
+            const nextTrack = tracks[nextLaneIdx];
             if (nextTrack && nextTrack.key !== focusedCard.trackKey) {
-              setCards((prev) =>
-                moveCardInList(prev, focusedCard.id, focusedCard.stage, nextTrack.key, 0)
+              executeOptimisticMove(
+                focusedCard.id,
+                focusedCard.stage,
+                nextTrack.key,
+                0
               );
-              requestAnimationFrame(() => cardRefs.current.get(focusedCard.id)?.focus());
+              requestAnimationFrame(() =>
+                cardRefs.current.get(focusedCard.id)?.focus()
+              );
             }
             return;
           }
 
           if (e.key === "ArrowUp" && posInBucket > 0) {
-            setCards((prev) =>
-              moveCardInList(
-                prev,
-                focusedCard.id,
-                focusedCard.stage,
-                groupBy === "track" ? focusedCard.trackKey : null,
-                posInBucket - 1
-              )
+            executeOptimisticMove(
+              focusedCard.id,
+              focusedCard.stage,
+              groupBy === "track" ? focusedCard.trackKey : null,
+              posInBucket - 1
             );
-          } else if (e.key === "ArrowDown" && posInBucket < bucketCards.length - 1) {
-            setCards((prev) =>
-              moveCardInList(
-                prev,
-                focusedCard.id,
-                focusedCard.stage,
-                groupBy === "track" ? focusedCard.trackKey : null,
-                posInBucket + 1
-              )
+          } else if (
+            e.key === "ArrowDown" &&
+            posInBucket < bucketCards.length - 1
+          ) {
+            executeOptimisticMove(
+              focusedCard.id,
+              focusedCard.stage,
+              groupBy === "track" ? focusedCard.trackKey : null,
+              posInBucket + 1
             );
           } else if (e.key === "ArrowLeft" && colIdx > 0) {
-            setCards((prev) =>
-              moveCardInList(
-                prev,
-                focusedCard.id,
-                PIPELINE_COLUMNS[colIdx - 1].id,
-                groupBy === "track" ? focusedCard.trackKey : null,
-                0
-              )
+            executeOptimisticMove(
+              focusedCard.id,
+              PIPELINE_COLUMNS[colIdx - 1].id,
+              groupBy === "track" ? focusedCard.trackKey : null,
+              0
             );
-          } else if (e.key === "ArrowRight" && colIdx < PIPELINE_COLUMNS.length - 1) {
-            setCards((prev) =>
-              moveCardInList(
-                prev,
-                focusedCard.id,
-                PIPELINE_COLUMNS[colIdx + 1].id,
-                groupBy === "track" ? focusedCard.trackKey : null,
-                0
-              )
+          } else if (
+            e.key === "ArrowRight" &&
+            colIdx < PIPELINE_COLUMNS.length - 1
+          ) {
+            executeOptimisticMove(
+              focusedCard.id,
+              PIPELINE_COLUMNS[colIdx + 1].id,
+              groupBy === "track" ? focusedCard.trackKey : null,
+              0
             );
           }
-          requestAnimationFrame(() => cardRefs.current.get(focusedCard.id)?.focus());
+          requestAnimationFrame(() =>
+            cardRefs.current.get(focusedCard.id)?.focus()
+          );
           return;
         }
 
@@ -666,7 +1059,9 @@ export function PipelineBoard() {
 
         if (nextCard) {
           setFocusedCardId(nextCard.id);
-          requestAnimationFrame(() => cardRefs.current.get(nextCard!.id)?.focus());
+          requestAnimationFrame(() =>
+            cardRefs.current.get(nextCard!.id)?.focus()
+          );
         }
       }
     }
@@ -678,23 +1073,15 @@ export function PipelineBoard() {
     announce,
     cards,
     effectiveFocusedCardId,
+    executeOptimisticMove,
     groupBy,
     handleCloseDetails,
     keyboardLift,
     selectedCardId,
     setSelectedCardId,
+    tracks,
     visibleCards,
-    visibleTracks,
   ]);
-
-  const nextCodeNumber = useMemo(() => {
-    let maxNum = 114;
-    for (const c of cards) {
-      const m = c.code.match(/(\d+)$/);
-      if (m) maxNum = Math.max(maxNum, Number.parseInt(m[1], 10));
-    }
-    return maxNum + 1;
-  }, [cards]);
 
   function renderColumnHeader(col: KanbanColumnDef, stageCards: PipelineCard[]) {
     const count = stageCards.length;
@@ -816,87 +1203,149 @@ export function PipelineBoard() {
         searchInputRef={searchInputRef}
         onOpenAdd={() => setAddDialogStage("Saved")}
         reducedMotion={prefersReducedMotion}
+        maxCompBound={maxCompBound}
       />
 
+      {!initialData.configured && (
+        <div className="border-b border-amber-500/30 bg-amber-500/8 px-4 py-2 text-xs text-amber-600 dark:text-amber-300 md:px-6">
+          Supabase environment variables are not configured yet. Add{" "}
+          <code className="font-mono">NEXT_PUBLIC_SUPABASE_URL</code> and{" "}
+          <code className="font-mono">NEXT_PUBLIC_SUPABASE_ANON_KEY</code> to{" "}
+          <code className="font-mono">.env.local</code> to persist pipeline cards.
+        </div>
+      )}
+
+      {initialData.configured && !initialData.authenticated && (
+        <div className="flex items-center justify-between border-b border-border bg-muted/40 px-4 py-2 text-xs text-muted-foreground md:px-6">
+          <span>Sign in to view and manage your persisted BagChase pipeline.</span>
+          <Link
+            href="/auth"
+            className="font-medium text-primary hover:underline"
+          >
+            Sign in →
+          </Link>
+        </div>
+      )}
+
+      {boardError && (
+        <div className="flex items-center justify-between border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive md:px-6">
+          <span>{boardError}</span>
+          <button
+            type="button"
+            onClick={() => setBoardError(null)}
+            className="cursor-pointer font-medium hover:underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        <div
-          ref={boardScrollRef}
-          className="quiet-scrollbar flex min-h-0 flex-1 overflow-x-auto overflow-y-hidden"
-        >
-          {groupBy === "stage" ? (
-            /* ── Minimal Open Columns View ─────────────────────────── */
-            <div className="flex h-full min-w-max gap-5 px-4 pt-5 pb-4 md:px-6">
-              {PIPELINE_COLUMNS.map((col) => {
-                const stageCards = cardsByStage.get(col.id) ?? [];
-                return (
-                  <section
-                    key={col.id}
-                    aria-label={`${col.title} stage`}
-                    className="flex h-full w-[288px] shrink-0 flex-col"
-                  >
-                    {renderColumnHeader(col, stageCards)}
-                    <div className="quiet-scrollbar -mx-1 flex min-h-0 flex-1 flex-col overflow-y-auto px-1 pb-6">
-                      {renderCardBucket(col.id, stageCards, null)}
-                    </div>
-                  </section>
-                );
-              })}
+        {initialData.configured &&
+        initialData.authenticated &&
+        cards.length === 0 ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+            <p className="font-heading text-base font-semibold text-foreground">
+              Your pipeline is empty
+            </p>
+            <p className="max-w-sm text-xs text-muted-foreground">
+              Add an opportunity manually by URL or promote high-priority roles
+              from Jobs Discovery to start tracking interviews and outbound
+              sequences.
+            </p>
+            <div className="flex items-center gap-2 pt-1">
+              <Button size="sm" onClick={() => setAddDialogStage("Saved")}>
+                <Plus className="mr-1 size-3.5" />
+                Add opportunity
+              </Button>
+              <Link
+                href="/jobs"
+                className="inline-flex h-8 items-center rounded-md border border-border px-3 text-xs font-medium text-foreground hover:bg-muted/50"
+              >
+                Browse Jobs
+              </Link>
             </div>
-          ) : (
-            /* ── Minimal Track Swimlanes View ──────────────────────── */
-            <div className="quiet-scrollbar flex h-full min-w-max flex-col overflow-y-auto px-4 pt-4 pb-8 md:px-6">
-              <div className="sticky top-0 z-10 mb-2 flex gap-5 border-b border-border/50 bg-background/95 pt-1 pb-1 backdrop-blur-sm">
+          </div>
+        ) : (
+          <div
+            ref={boardScrollRef}
+            className="quiet-scrollbar flex min-h-0 flex-1 overflow-x-auto overflow-y-hidden"
+          >
+            {groupBy === "stage" ? (
+              <div className="flex h-full min-w-max gap-5 px-4 pt-5 pb-4 md:px-6">
                 {PIPELINE_COLUMNS.map((col) => {
                   const stageCards = cardsByStage.get(col.id) ?? [];
                   return (
-                    <div key={col.id} className="w-[276px] shrink-0">
+                    <section
+                      key={col.id}
+                      aria-label={`${col.title} stage`}
+                      className="flex h-full w-[288px] shrink-0 flex-col"
+                    >
                       {renderColumnHeader(col, stageCards)}
-                    </div>
+                      <div className="quiet-scrollbar -mx-1 flex min-h-0 flex-1 flex-col overflow-y-auto px-1 pb-6">
+                        {renderCardBucket(col.id, stageCards, null)}
+                      </div>
+                    </section>
                   );
                 })}
               </div>
-
-              <div className="divide-y divide-border/50">
-                {visibleTracks.map((track) => {
-                  const laneCards = visibleCards.filter(
-                    (c) => c.trackKey === track.key
-                  );
-                  return (
-                    <div key={track.key} className="py-4">
-                      <div className="mb-2.5 flex items-center gap-2 px-1">
-                        <span className="text-xs font-medium text-foreground/85">
-                          {track.name}
-                        </span>
-                        <span className="font-mono text-[11px] text-muted-foreground/70 tabular-nums">
-                          {laneCards.length}
-                        </span>
+            ) : (
+              <div className="quiet-scrollbar flex h-full min-w-max flex-col overflow-y-auto px-4 pt-4 pb-8 md:px-6">
+                <div className="sticky top-0 z-10 mb-2 flex gap-5 border-b border-border/50 bg-background/95 pt-1 pb-1 backdrop-blur-sm">
+                  {PIPELINE_COLUMNS.map((col) => {
+                    const stageCards = cardsByStage.get(col.id) ?? [];
+                    return (
+                      <div key={col.id} className="w-[276px] shrink-0">
+                        {renderColumnHeader(col, stageCards)}
                       </div>
+                    );
+                  })}
+                </div>
 
-                      <div className="flex gap-5">
-                        {PIPELINE_COLUMNS.map((col) => {
-                          const cellCards = laneCards.filter(
-                            (c) => c.stage === col.id
-                          );
-                          return (
-                            <div
-                              key={`${track.key}-${col.id}`}
-                              className="flex w-[276px] shrink-0 flex-col"
-                            >
-                              {renderCardBucket(col.id, cellCards, track.key)}
-                            </div>
-                          );
-                        })}
+                <div className="divide-y divide-border/50">
+                  {tracks.map((track) => {
+                    const laneCards = visibleCards.filter(
+                      (c) => c.trackKey === track.key
+                    );
+                    return (
+                      <div key={track.key} className="py-4">
+                        <div className="mb-2.5 flex items-center gap-2 px-1">
+                          <span className="text-xs font-medium text-foreground/85">
+                            {track.name}
+                          </span>
+                          <span className="font-mono text-[11px] text-muted-foreground/70 tabular-nums">
+                            {laneCards.length}
+                          </span>
+                        </div>
+
+                        <div className="flex gap-5">
+                          {PIPELINE_COLUMNS.map((col) => {
+                            const cellCards = laneCards.filter(
+                              (c) => c.stage === col.id
+                            );
+                            return (
+                              <div
+                                key={`${track.key}-${col.id}`}
+                                className="flex w-[276px] shrink-0 flex-col"
+                              >
+                                {renderCardBucket(col.id, cellCards, track.key)}
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
 
         <OpportunityDetailPanel
           card={selectedCard}
+          tracks={tracks}
+          resumeVariants={resumeVariants}
           onClose={handleCloseDetails}
           onPrev={() => {
             if (selectedVisibleIndex > 0) {
@@ -920,6 +1369,7 @@ export function PipelineBoard() {
             selectedVisibleIndex >= 0 &&
             selectedVisibleIndex < orderedVisibleCards.length - 1
           }
+          onReplaceCard={handleReplaceCard}
           onUpdateCard={handleUpdateCard}
           onDeleteCard={handleDeleteCard}
           onAnnounce={announce}
@@ -951,7 +1401,8 @@ export function PipelineBoard() {
       <AddOpportunityDialog
         open={addDialogStage !== null}
         defaultStage={addDialogStage ?? "Saved"}
-        nextCodeNumber={nextCodeNumber}
+        tracks={tracks}
+        resumeVariants={resumeVariants}
         onClose={() => setAddDialogStage(null)}
         onCreate={handleCreateCard}
         reducedMotion={prefersReducedMotion}

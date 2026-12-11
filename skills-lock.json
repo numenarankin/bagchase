@@ -155,6 +155,12 @@
       "source": "ibelick/skills",
       "sourceType": "github"
     },
+    "composio": {
+      "source": "ComposioHQ/composio",
+      "sourceType": "github",
+      "skillPath": "skills/composio/SKILL.md",
+      "computedHash": "8bf95498776c1220f3efc9cce0fe30e878f614dbc28b65fb8035099cc694b354"
+    },
     "create-canvas": {
       "commit": "d6b14c379c5b5450d2a2584e27ee722a799d30fb",
       "computedHash": "b0d276b1711150ec106060d2f5d88c053246e24057a0d575193079976eb97348",
@@ -351,6 +357,12 @@
       "source": "ibelick/skills",
       "sourceType": "github"
     },
+    "shadcn": {
+      "source": "shadcn/ui",
+      "sourceType": "github",
+      "skillPath": "skills/shadcn/SKILL.md",
+      "computedHash": "ac9d0d69caac7de1d1e5647f3db3bcd2f13af355d6b3a78780fbf7fc80e8dca0"
+    },
     "state-machine": {
       "commit": "672ae44ace6aaed65b86cbb1e2fd6fbea0e79578",
       "computedHash": "36cc762e0b394918deb6785ece94a416996194f1c51df785ccea978fd6321625",
@@ -392,12 +404,6 @@
       "skillPath": "skills/write-swift/SKILL.md",
       "source": "emilkowalski/skills",
       "sourceType": "github"
-    },
-    "shadcn": {
-      "source": "shadcn/ui",
-      "sourceType": "github",
-      "skillPath": "skills/shadcn/SKILL.md",
-      "computedHash": "ac9d0d69caac7de1d1e5647f3db3bcd2f13af355d6b3a78780fbf7fc80e8dca0"
     }
   }
 }

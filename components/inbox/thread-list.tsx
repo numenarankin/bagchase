@@ -16,6 +16,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { SequenceStatusPill } from "@/components/inbox/sequence-status-pill";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -24,7 +25,12 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import type { EmailThread } from "@/lib/inbox/data";
+import {
+  computeSnoozePresetIso,
+  formatInboxListTimestamp,
+  SNOOZE_PRESET_OPTIONS,
+} from "@/lib/gmail/time";
+import type { InboxThreadView } from "@/lib/gmail/types";
 import { cn } from "@/lib/utils";
 
 export type ListQuickFilter =
@@ -42,14 +48,8 @@ const QUICK_FILTERS: { value: ListQuickFilter; label: string }[] = [
   { value: "needs-reply", label: "Needs reply" },
 ];
 
-const SNOOZE_PRESETS = [
-  "Later today, 4:00 PM",
-  "Tomorrow, 9:00 AM",
-  "Next Monday, 9:00 AM",
-];
-
-function threadHasAttachment(t: EmailThread): boolean {
-  return t.messages.some((m) => (m.attachments?.length ?? 0) > 0);
+function threadHasAttachment(t: InboxThreadView): boolean {
+  return t.messages.some((m) => m.attachments.length > 0);
 }
 
 export function ThreadList({
@@ -59,6 +59,7 @@ export function ThreadList({
   query,
   quickFilter,
   allLabels,
+  timezone,
   isTrashFolder,
   syncing,
   lastSyncedLabel,
@@ -81,12 +82,13 @@ export function ThreadList({
   onBulkRestore,
   onEmptyTrash,
 }: {
-  threads: EmailThread[];
+  threads: InboxThreadView[];
   selectedId: string | null;
   checkedIds: Set<string>;
   query: string;
   quickFilter: ListQuickFilter;
   allLabels: string[];
+  timezone: string;
   isTrashFolder: boolean;
   syncing: boolean;
   lastSyncedLabel: string;
@@ -103,7 +105,7 @@ export function ThreadList({
   onQuickTrash: (threadId: string) => void;
   onBulkRead: (unread: boolean) => void;
   onBulkArchive: () => void;
-  onBulkSnooze: (until: string) => void;
+  onBulkSnooze: (untilIso: string, label: string) => void;
   onBulkLabel: (label: string) => void;
   onBulkTrash: () => void;
   onBulkRestore: () => void;
@@ -184,13 +186,18 @@ export function ThreadList({
                       <ClockIcon className="size-3.5" />
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end" className="min-w-44">
-                      {SNOOZE_PRESETS.map((preset) => (
+                      {SNOOZE_PRESET_OPTIONS.map((preset) => (
                         <DropdownMenuItem
-                          key={preset}
+                          key={preset.key}
                           className="cursor-pointer text-xs"
-                          onClick={() => onBulkSnooze(preset)}
+                          onClick={() =>
+                            onBulkSnooze(
+                              computeSnoozePresetIso(preset.key, timezone),
+                              preset.label
+                            )
+                          }
                         >
-                          {preset}
+                          {preset.label}
                         </DropdownMenuItem>
                       ))}
                     </DropdownMenuContent>
@@ -350,6 +357,10 @@ export function ThreadList({
             const selected = thread.id === selectedId;
             const checked = checkedIds.has(thread.id);
             const hasAtt = threadHasAttachment(thread);
+            const formattedTime = formatInboxListTimestamp(
+              thread.lastMessageAt,
+              timezone
+            );
 
             return (
               <div
@@ -359,9 +370,7 @@ export function ThreadList({
                 onClick={() => onSelect(thread.id)}
                 className={cn(
                   "group relative flex cursor-pointer items-start gap-2.5 px-3.5 py-3.5 transition-colors",
-                  selected
-                    ? "bg-muted/50"
-                    : "hover:bg-muted/25"
+                  selected ? "bg-muted/50" : "hover:bg-muted/25"
                 )}
               >
                 {selected ? (
@@ -371,7 +380,7 @@ export function ThreadList({
                   />
                 ) : null}
 
-                {/* Checkbox (subtle at rest unless checked, visible on hover) */}
+                {/* Checkbox */}
                 <button
                   type="button"
                   role="checkbox"
@@ -394,7 +403,7 @@ export function ThreadList({
                 </button>
 
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
-                  {/* Line 1: Unread dot + Sender + Attachment + Timestamp / Hover actions */}
+                  {/* Line 1: Unread dot + Sender + Timestamp / Hover actions */}
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5">
                       {thread.unread ? (
@@ -417,9 +426,11 @@ export function ThreadList({
                           thread.fromName
                         )}
                       </span>
-                      <span className="truncate text-[11px] text-muted-foreground/60">
-                        · {thread.company}
-                      </span>
+                      {thread.company ? (
+                        <span className="truncate text-[11px] text-muted-foreground/60">
+                          · {thread.company}
+                        </span>
+                      ) : null}
                       {thread.messages.length > 1 ? (
                         <span className="font-mono text-[10px] tabular-nums text-muted-foreground/60">
                           ({thread.messages.length})
@@ -427,7 +438,6 @@ export function ThreadList({
                       ) : null}
                     </div>
 
-                    {/* Right: timestamp at rest, quick actions on hover */}
                     <div className="flex shrink-0 items-center gap-1">
                       <div className="flex items-center gap-1.5 group-hover:hidden">
                         {hasAtt ? (
@@ -437,7 +447,7 @@ export function ThreadList({
                           <StarIcon className="size-3 fill-primary text-primary" />
                         ) : null}
                         <span className="font-mono text-[10px] tabular-nums text-muted-foreground/75">
-                          {thread.timestamp}
+                          {formattedTime}
                         </span>
                       </div>
 
@@ -501,20 +511,29 @@ export function ThreadList({
                     {thread.subject || "(no subject)"}
                   </p>
 
-                  {/* Line 3: Quiet snippet + optional snooze/schedule mono tag */}
+                  {/* Line 3: Quiet snippet + sequence/snooze/schedule tag */}
                   <div className="flex items-center justify-between gap-2">
                     <p className="truncate text-xs text-muted-foreground/70">
                       {thread.snippet}
                     </p>
-                    {thread.snoozedUntil ? (
-                      <span className="shrink-0 font-mono text-[10px] text-primary">
-                        {thread.snoozedUntil.split(",")[0]}
-                      </span>
-                    ) : thread.scheduledFor ? (
-                      <span className="shrink-0 font-mono text-[10px] text-primary">
-                        Scheduled
-                      </span>
-                    ) : null}
+                    <div className="flex shrink-0 items-center gap-1">
+                      {thread.enrollment ? (
+                        <SequenceStatusPill
+                          enrollment={thread.enrollment}
+                          timezone={timezone}
+                          compact
+                        />
+                      ) : null}
+                      {thread.snoozedUntil ? (
+                        <span className="shrink-0 font-mono text-[10px] text-primary">
+                          {formatInboxListTimestamp(thread.snoozedUntil, timezone)}
+                        </span>
+                      ) : thread.scheduledFor ? (
+                        <span className="shrink-0 font-mono text-[10px] text-primary">
+                          Scheduled
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
                 </div>
               </div>

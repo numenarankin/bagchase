@@ -11,14 +11,14 @@ import {
 import type {
   ActivitySeriesPoint,
   TrackActivitySeries,
-} from "@/lib/dashboard/data";
+} from "@/lib/dashboard/types";
 import { cn } from "@/lib/utils";
 
 type MetricView =
   | "applications"
+  | "outreach"
   | "responses"
   | "interviews"
-  | "outreach"
   | "avgMatch"
   | "followUpAdherence";
 
@@ -28,9 +28,9 @@ const VIEWS: {
   percent?: boolean;
 }[] = [
   { value: "applications", label: "Applications" },
+  { value: "outreach", label: "Outbound sent" },
   { value: "responses", label: "Responses" },
   { value: "interviews", label: "Interviews" },
-  { value: "outreach", label: "Outreach" },
   { value: "avgMatch", label: "Match score", percent: true },
   { value: "followUpAdherence", label: "Follow-up adherence", percent: true },
 ];
@@ -63,59 +63,55 @@ function parseKeyDate(key: string): Date {
 
 function formatTickDate(key: string): string {
   const d = parseKeyDate(key);
+  if (Number.isNaN(d.getTime())) return key;
   return key.length > 7 ? tickDayFmt.format(d) : tickMonthFmt.format(d);
 }
 
 function buildSeries(
   dailyByTrack: TrackActivitySeries[],
   monthlyAll: ActivitySeriesPoint[],
+  selectedTrackKey: string,
   range: TimeRange
 ): ActivitySeriesPoint[] {
   const spec = TIME_RANGES.find((r) => r.value === range) ?? TIME_RANGES[1];
-  if (spec.bucket === "month") return monthlyAll;
-  if (dailyByTrack.length === 0) return [];
+  const selectedTrack =
+    dailyByTrack.find((t) => t.trackKey === selectedTrackKey) ??
+    dailyByTrack[0];
 
-  const totalDays = dailyByTrack[0].daily.length;
-  const startIdx = Math.max(0, totalDays - spec.days);
-
-  const combinedDaily: ActivitySeriesPoint[] = [];
-  for (let i = startIdx; i < totalDays; i++) {
-    const pts = dailyByTrack.map((t) => t.daily[i]);
-    const date = pts[0].date;
-    const sum = (fn: (p: ActivitySeriesPoint) => number) =>
-      Math.round(pts.reduce((a, p) => a + fn(p), 0) * 10) / 10;
-    const avg = (fn: (p: ActivitySeriesPoint) => number) =>
-      Math.round((pts.reduce((a, p) => a + fn(p), 0) / pts.length) * 10) / 10;
-
-    combinedDaily.push({
-      date,
-      applications: sum((p) => p.applications),
-      responses: sum((p) => p.responses),
-      interviews: sum((p) => p.interviews),
-      outreach: sum((p) => p.outreach),
-      avgMatch: avg((p) => p.avgMatch),
-      followUpAdherence: avg((p) => p.followUpAdherence),
-    });
+  if (spec.bucket === "month") {
+    if (selectedTrackKey === "__all__") {
+      return monthlyAll.length > 0 ? monthlyAll : (selectedTrack?.monthly ?? []);
+    }
+    return selectedTrack?.monthly ?? [];
   }
 
-  if (spec.bucket === "day") return combinedDaily;
+  if (!selectedTrack || selectedTrack.daily.length === 0) return [];
+
+  const daily = selectedTrack.daily;
+  const startIdx = Math.max(0, daily.length - spec.days);
+  const sliced = daily.slice(startIdx);
+
+  if (spec.bucket === "day") return sliced;
 
   const weekly: ActivitySeriesPoint[] = [];
-  for (let i = 0; i < combinedDaily.length; i += 7) {
-    const slice = combinedDaily.slice(i, i + 7);
-    if (slice.length === 0) continue;
+  for (let i = 0; i < sliced.length; i += 7) {
+    const chunk = sliced.slice(i, i + 7);
+    if (chunk.length === 0) continue;
     const sum = (fn: (p: ActivitySeriesPoint) => number) =>
-      Math.round(slice.reduce((a, p) => a + fn(p), 0) * 10) / 10;
-    const avg = (fn: (p: ActivitySeriesPoint) => number) =>
-      Math.round((slice.reduce((a, p) => a + fn(p), 0) / slice.length) * 10) / 10;
+      Math.round(chunk.reduce((a, p) => a + fn(p), 0) * 10) / 10;
+    const avgNonZero = (fn: (p: ActivitySeriesPoint) => number) => {
+      const valid = chunk.map(fn).filter((v) => v > 0);
+      if (valid.length === 0) return 0;
+      return Math.round((valid.reduce((a, v) => a + v, 0) / valid.length) * 10) / 10;
+    };
     weekly.push({
-      date: slice[0].date,
+      date: chunk[0].date,
       applications: sum((p) => p.applications),
       responses: sum((p) => p.responses),
       interviews: sum((p) => p.interviews),
       outreach: sum((p) => p.outreach),
-      avgMatch: avg((p) => p.avgMatch),
-      followUpAdherence: avg((p) => p.followUpAdherence),
+      avgMatch: avgNonZero((p) => p.avgMatch),
+      followUpAdherence: avgNonZero((p) => p.followUpAdherence),
     });
   }
   return weekly;
@@ -123,9 +119,9 @@ function buildSeries(
 
 function buildMonotonePath(points: { x: number; y: number }[]): string {
   if (points.length === 0) return "";
-  if (points.length === 1) return `M ${points[0].x} ${points[0].y}`;
+  if (points.length === 1) return `M ${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)}`;
   if (points.length === 2) {
-    return `M ${points[0].x} ${points[0].y} L ${points[1].x} ${points[1].y}`;
+    return `M ${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)} L ${points[1].x.toFixed(2)} ${points[1].y.toFixed(2)}`;
   }
 
   const n = points.length;
@@ -167,9 +163,12 @@ function buildMonotonePath(points: { x: number; y: number }[]): string {
 
 function niceScale(minVal: number, maxVal: number, isPercent: boolean) {
   if (isPercent) {
+    if (maxVal <= 0) {
+      return { min: 0, max: 100, ticks: [0, 25, 50, 75, 100] };
+    }
     const low = Math.max(0, Math.floor((minVal - 4) / 10) * 10);
-    const high = Math.min(100, Math.ceil((maxVal + 2) / 10) * 10);
-    const step = high - low <= 20 ? 10 : 10;
+    const high = Math.min(100, Math.max(low + 20, Math.ceil((maxVal + 2) / 10) * 10));
+    const step = high - low > 50 ? 25 : 10;
     const ticks: number[] = [];
     for (let v = low; v <= high; v += step) ticks.push(v);
     return { min: low, max: high, ticks };
@@ -192,13 +191,16 @@ function niceScale(minVal: number, maxVal: number, isPercent: boolean) {
 export function SearchActivityChart({
   dailyByTrack,
   monthlyAll,
+  hasActivityData,
   className,
 }: {
   dailyByTrack: TrackActivitySeries[];
   monthlyAll: ActivitySeriesPoint[];
+  hasActivityData: boolean;
   className?: string;
 }) {
   const [view, setView] = useState<MetricView>("applications");
+  const [trackKey, setTrackKey] = useState<string>("__all__");
   const [range, setRange] = useState<TimeRange>("1M");
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -221,13 +223,20 @@ export function SearchActivityChart({
   }, []);
 
   const currentView = VIEWS.find((v) => v.value === view) ?? VIEWS[0];
+  const currentTrack =
+    dailyByTrack.find((t) => t.trackKey === trackKey) ??
+    dailyByTrack[0] ?? { trackKey: "__all__", trackName: "All tracks" };
 
   const series = useMemo(
-    () => buildSeries(dailyByTrack, monthlyAll, range),
-    [dailyByTrack, monthlyAll, range]
+    () => buildSeries(dailyByTrack, monthlyAll, trackKey, range),
+    [dailyByTrack, monthlyAll, trackKey, range]
   );
 
   const values = useMemo(() => series.map((pt) => pt[view]), [series, view]);
+  const hasVisibleSeriesValues = useMemo(
+    () => values.some((v) => v > 0),
+    [values]
+  );
 
   const scale = useMemo(() => {
     if (values.length === 0) return { min: 0, max: 10, ticks: [0, 5, 10] };
@@ -250,7 +259,8 @@ export function SearchActivityChart({
         n <= 1
           ? margin.left + plotW / 2
           : margin.left + (i / (n - 1)) * plotW;
-      const val = pt[view];
+      const rawVal = Number(pt[view] ?? 0);
+      const val = Number.isFinite(rawVal) ? rawVal : 0;
       const y = margin.top + plotH - ((val - scale.min) / spanY) * plotH;
       return { x, y, val, date: pt.date };
     });
@@ -292,24 +302,46 @@ export function SearchActivityChart({
         className
       )}
     >
-      <div className="mb-3 flex items-center justify-between gap-4">
-        <DropdownMenu>
-          <DropdownMenuTrigger className="-mx-1 inline-flex cursor-pointer items-center gap-1 rounded-sm px-1 py-0.5 text-sm font-medium text-foreground outline-none transition-colors hover:bg-muted">
-            {currentView.label}
-            <ChevronDownIcon className="size-3.5 text-muted-foreground" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="min-w-40">
-            {VIEWS.map((o) => (
-              <DropdownMenuItem
-                key={o.value}
-                className="cursor-pointer text-xs"
-                onClick={() => setView(o.value)}
-              >
-                {o.label}
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <DropdownMenu>
+            <DropdownMenuTrigger className="-mx-1 inline-flex cursor-pointer items-center gap-1 rounded-sm px-1 py-0.5 text-sm font-medium text-foreground outline-none transition-colors hover:bg-muted">
+              {currentView.label}
+              <ChevronDownIcon className="size-3.5 text-muted-foreground" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="min-w-44">
+              {VIEWS.map((o) => (
+                <DropdownMenuItem
+                  key={o.value}
+                  className="cursor-pointer text-xs"
+                  onClick={() => setView(o.value)}
+                >
+                  {o.label}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          {dailyByTrack.length > 1 ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger className="inline-flex cursor-pointer items-center gap-1 rounded-sm border border-border/60 px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground outline-none transition-colors hover:border-border hover:text-foreground">
+                {currentTrack.trackName}
+                <ChevronDownIcon className="size-3 opacity-70" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="min-w-44">
+                {dailyByTrack.map((track) => (
+                  <DropdownMenuItem
+                    key={track.trackKey}
+                    className="cursor-pointer text-xs"
+                    onClick={() => setTrackKey(track.trackKey)}
+                  >
+                    {track.trackName}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : null}
+        </div>
 
         <div
           role="group"
@@ -394,7 +426,7 @@ export function SearchActivityChart({
             );
           })}
 
-          {linePath ? (
+          {linePath && hasVisibleSeriesValues ? (
             <path
               d={linePath}
               fill="none"
@@ -405,7 +437,7 @@ export function SearchActivityChart({
             />
           ) : null}
 
-          {hovered ? (
+          {hovered && hasVisibleSeriesValues ? (
             <g pointerEvents="none">
               <line
                 x1={hovered.x}
@@ -427,7 +459,16 @@ export function SearchActivityChart({
           ) : null}
         </svg>
 
-        {hovered ? (
+        {!hasActivityData || !hasVisibleSeriesValues ? (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 text-center">
+            <p className="max-w-xs rounded-sm border border-border/60 bg-background/90 px-3 py-2 text-xs text-muted-foreground backdrop-blur-xs">
+              Activity will chart automatically as you log applications, send
+              outbound emails, and sync Gmail replies.
+            </p>
+          </div>
+        ) : null}
+
+        {hovered && hasVisibleSeriesValues ? (
           <div
             className="pointer-events-none absolute top-1 z-20 flex items-center gap-2 rounded-sm border border-border/70 bg-background/95 px-2 py-1 font-mono text-[11px] backdrop-blur-sm"
             style={{

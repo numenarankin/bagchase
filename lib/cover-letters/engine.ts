@@ -15,6 +15,7 @@ export interface GenerateDraftParams {
   emphasisIds: string[];
   customPoints: string;
   activeSamples: WritingSample[];
+  candidateName?: string;
 }
 
 function getFirstName(fullName: string): string {
@@ -31,7 +32,7 @@ function formatCustomPoints(
     .filter(Boolean);
   if (cleaned.length === 0) return "";
 
-  if (profileId === "technical-memo") {
+  if (profileId === "executive-brief" || profileId === "technical-memo") {
     return cleaned.map((line) => `• Additional context: ${line}`).join("\n");
   }
 
@@ -46,11 +47,8 @@ function formatCustomPoints(
 }
 
 /**
- * Generates a realistic cover letter grounded in:
- * - selected target job
- * - base template or winning example structure
- * - selected prose style profile & mirroring intensity
- * - emphasis toggles & optional user talking points
+ * Deterministic fallback cover letter generator used ONLY when OpenRouter
+ * streaming is unavailable (e.g. before `.env.local` keys are populated).
  */
 export function generateCoverLetter({
   job,
@@ -59,165 +57,64 @@ export function generateCoverLetter({
   intensity,
   emphasisIds,
   customPoints,
+  candidateName = "Your Name",
 }: GenerateDraftParams): string {
-  const firstName = getFirstName(job.hiringManager);
-  const includeMetrics = emphasisIds.includes("metrics");
-  const includeProductHook = emphasisIds.includes("product-hook");
-  const includeReferral = emphasisIds.includes("referral");
-  const includeSystems = emphasisIds.includes("systems-depth");
+  const firstName = getFirstName(job.hiringManager || "Hiring Team");
+  const signOffName = candidateName.trim() || "Your Name";
+  const includeHook = emphasisIds.includes("company-hook");
+  const includeAffinity = emphasisIds.includes("warm-affinity");
   const ultraConcise = emphasisIds.includes("ultra-concise");
 
-  const referralLine =
-    job.referralContext ??
-    `Several engineers in my network who follow ${job.company}'s work pointed me toward the ${job.role} opening on ${job.team}.`;
-
+  const hookLine =
+    job.outreachHooks?.[0] ||
+    job.productObservation ||
+    `I have been following ${job.company}'s growth and was excited to see the ${job.role} opening.`;
+  const affinityLine =
+    job.connectionSummary ||
+    job.referralContext ||
+    `I was excited to come across the ${job.role} role at ${job.company}.`;
   const customNote = formatCustomPoints(customPoints, profile.id);
 
-  // If user selected a custom-added template containing explicit placeholders, hydrate them first
-  const hasPlaceholders = /\{\{[a-z_]+\}\}/.test(template.body);
-  const isCustomTemplate =
-    !template.id.startsWith("tpl-") && !template.id.startsWith("ex-");
-
-  if (isCustomTemplate && hasPlaceholders) {
+  if (/\{\{[a-z_]+\}\}/.test(template.body)) {
     const hydrated = template.body
       .replaceAll("{{hiring_manager}}", firstName)
       .replaceAll("{{company}}", job.company)
       .replaceAll("{{role}}", job.role)
-      .replaceAll("{{team}}", job.team)
-      .replaceAll("{{product_observation}}", job.productObservation)
-      .replaceAll("{{proof_angle}}", job.proofAngle)
-      .replaceAll("{{technical_depth}}", job.technicalDepth)
-      .replaceAll("{{referral_context}}", referralLine);
+      .replaceAll("{{team}}", job.team || "Leadership")
+      .replaceAll("{{company_hook}}", hookLine)
+      .replaceAll("{{affinity_hook}}", affinityLine)
+      .replaceAll("{{proof_paragraph}}", job.proofAngle)
+      .replaceAll("{{candidate_name}}", signOffName);
 
     return customNote ? `${hydrated.trim()}\n\n${customNote}` : hydrated.trim();
   }
 
-  // Technical Memo profile — structured, RFC-grade bullet cadence
-  if (profile.id === "technical-memo") {
-    const opener =
-      template.id === "tpl-warm-referral" || (includeReferral && job.referralContext)
-        ? `${referralLine} Applying for ${job.role} (${job.team}).`
-        : template.id === "tpl-product-story" || includeProductHook
-          ? `Writing regarding ${job.role} on ${job.team}. ${job.productObservation}`
-          : `Reaching out for ${job.role} on ${job.company}'s ${job.team} team.`;
-
-    const bullets: string[] = [];
-    if (includeMetrics || !ultraConcise) {
-      bullets.push(`• Shipped impact: ${job.proofAngle}`);
-    }
-    if (includeSystems || intensity !== "subtle") {
-      bullets.push(`• Systems depth: ${job.technicalDepth}`);
-    }
-    if (template.kind === "example") {
-      bullets.push(
-        `• Execution bar: Focused on ${job.keySignals.slice(0, 2).join(" and ").toLowerCase()} with predictable frame and reliability budgets.`
-      );
-    }
-    if (customNote) {
-      bullets.push(customNote);
-    }
-
-    const close =
-      intensity === "strict"
-        ? `Happy to share architecture notes or take 15 minutes this week to discuss ${job.team}'s roadmap.`
-        : `I'd be glad to send over brief technical notes or jump on a 20-minute call to see where I can help ${job.team} ship faster.`;
-
-    return `Hi ${firstName},\n\n${opener}\n\nRelevant proof points:\n${bullets.join("\n")}\n\n${close}\n\nBest,\nAlex Rivera`;
-  }
-
-  // Warm Craftsman profile — observant, measured rhythm, human touch
-  if (profile.id === "warm-craftsman") {
-    let para1 = "";
-    if (template.id === "tpl-warm-referral" || (includeReferral && job.referralContext)) {
-      para1 = `${referralLine} After digging into the ${job.role} role on ${job.team}, I wanted to write a quick note directly.`;
-    } else if (template.id === "tpl-product-story" || includeProductHook) {
-      para1 = `Spend an hour using ${job.company}'s product and one choice stands out right away: ${job.productObservation} That level of care is what drew me to the ${job.role} role on ${job.team}.`;
-    } else if (template.kind === "example") {
-      para1 = `The software I admire most makes hard engineering tradeoffs invisible to the people using it. ${job.productObservation} That conviction is why I'm reaching out about ${job.role} on ${job.team}.`;
-    } else {
-      para1 = `I'm reaching out about the ${job.role} opening on ${job.company}'s ${job.team} team. ${job.productObservation}`;
-    }
-
-    const para2Parts: string[] = [job.proofAngle];
-    if (includeSystems && !ultraConcise) {
-      para2Parts.push(
-        `Just as important as the surface polish was the foundation beneath it: ${job.technicalDepth.charAt(0).toLowerCase()}${job.technicalDepth.slice(1)}`
-      );
-    }
-    const para2 = para2Parts.join(" ");
-
-    const para3Parts: string[] = [];
-    if (!includeSystems && !ultraConcise) {
-      para3Parts.push(job.technicalDepth);
-    }
-    if (customNote) {
-      para3Parts.push(customNote);
-    }
-    if (includeMetrics && intensity === "strict" && para3Parts.length === 0) {
-      para3Parts.push(
-        `Across my last two teams, I've found the biggest wins come from pairing ${job.keySignals[0].toLowerCase()} with clear measurement from day one.`
-      );
-    }
-
-    const close =
-      intensity === "strict"
-        ? `If ${job.team} is looking for a builder who cares equally about architecture and quiet product polish, I'd enjoy talking.`
-        : `If this overlaps with what ${job.team} is tackling this half, I'd love to set up a short conversation whenever your week opens up.`;
-
-    const sections = [
-      `Hi ${firstName},`,
-      para1,
-      para2,
-      ...(para3Parts.length > 0 ? [para3Parts.join(" ")] : []),
-      close,
-      "Warmly,\nAlex Rivera",
+  if (profile.id === "executive-brief" || profile.id === "technical-memo") {
+    const bullets = [
+      `• Executive leverage: ${job.proofAngle}`,
+      ...(!ultraConcise ? [`• Operational scope: ${job.technicalDepth}`] : []),
+      ...(customNote ? [customNote] : []),
     ];
-
-    return sections.join("\n\n");
+    return `Hi ${firstName},\n\n${includeAffinity ? `${affinityLine} ` : ""}Reaching out regarding the ${job.role} role at ${job.company}.${includeHook ? ` ${hookLine}` : ""}\n\nRelevant highlights:\n${bullets.join("\n")}\n\nI would welcome 15 minutes to discuss how I can help your leadership team stay focused on highest-leverage priorities.\n\nBest,\n${signOffName}`;
   }
 
-  // Crisp Operator profile (Default) — direct, tight, zero-fluff cadence
-  let opener = "";
-  if (template.id === "tpl-warm-referral") {
-    opener = `${referralLine} I took a close look at ${job.role} on ${job.team}—the problem space maps directly to the work I've owned over the last three years.`;
-  } else if (template.id === "tpl-product-story") {
-    opener = `${job.productObservation} That engineering bar is why I'm applying for ${job.role} on ${job.company}'s ${job.team} team.`;
-  } else if (template.kind === "example") {
-    opener = `Most teams treat ${job.keySignals[0].toLowerCase()} as a late-stage polish pass. ${job.company} treats it as core product architecture—which is why I'm writing about ${job.role} on ${job.team}.`;
-  } else {
-    const refPrefix =
-      includeReferral && job.referralContext ? `${job.referralContext} ` : "";
-    opener = `${refPrefix}I'm writing about the ${job.role} role on ${job.company}'s ${job.team} team.${includeProductHook ? ` ${job.productObservation}` : ""}`;
-  }
-
-  const proofParagraph =
-    intensity === "strict" && ultraConcise
-      ? job.proofAngle
-      : `${job.proofAngle}${includeSystems ? ` Under the hood, ${job.technicalDepth.charAt(0).toLowerCase()}${job.technicalDepth.slice(1)}` : ""}`;
-
-  const extraParagraphs: string[] = [];
-  if (!includeSystems && !ultraConcise) {
-    extraParagraphs.push(job.technicalDepth);
-  }
-  if (customNote) {
-    extraParagraphs.push(customNote);
-  }
-
+  const greeting = profile.id === "warm-craftsman" ? `Hi ${firstName},` : `Dear ${firstName},`;
   const closing =
-    intensity === "strict"
-      ? `I'd value 20 minutes to compare notes on ${job.team}'s roadmap and where I can add leverage immediately.`
-      : `I'd appreciate the chance to talk through what ${job.team} is prioritizing this quarter and share how my work translates directly.`;
+    profile.id === "warm-craftsman"
+      ? `Warmly,\n${signOffName}`
+      : `Best regards,\n${signOffName}`;
 
-  const blocks = [
-    `Hi ${firstName},`,
-    opener.trim(),
-    proofParagraph.trim(),
-    ...extraParagraphs,
+  const paragraphs = [
+    greeting,
+    `${includeAffinity ? `${affinityLine} ` : ""}${includeHook ? hookLine : `I'm writing regarding the ${job.role} position at ${job.company}.`}`.trim(),
+    job.proofAngle,
+    ...(!ultraConcise && intensity !== "strict" ? [job.technicalDepth] : []),
+    ...(customNote ? [customNote] : []),
+    `I would welcome the opportunity to discuss how my background can support ${job.company}'s leadership team from day one.`,
     closing,
-    "Best,\nAlex Rivera",
-  ];
+  ].filter(Boolean);
 
-  return blocks.join("\n\n");
+  return paragraphs.join("\n\n");
 }
 
 export function countWords(text: string): number {
@@ -228,8 +125,8 @@ export function countWords(text: string): number {
 
 export function countSentences(text: string): number {
   const cleaned = text
-    .replace(/^Hi [^,\n]+,/gm, "")
-    .replace(/(Best|Warmly|Thanks),?\s*\n+[^\n]+$/gm, "")
+    .replace(/^(Hi|Hello|Dear)\s+[^,\n]+,/gm, "")
+    .replace(/(Best regards|Best|Warmly|Thanks|Sincerely),?\s*\n+[^\n]+$/gm, "")
     .trim();
   if (!cleaned) return 0;
   const parts = cleaned
@@ -276,26 +173,52 @@ export function scrubClichesFromText(
     "fast-paced environment": "high-velocity team",
     "hit the ground running": "contribute immediately",
     "leverage my skillset": "apply my background",
-    rockstar: "engineer",
+    rockstar: "operator",
     unparalleled: "rare",
     tapestry: "mix",
     "dynamic team": "focused team",
-    "esteemed organization": "team",
+    "esteemed organization": "organization",
     "results-driven": "outcome-focused",
-    "self-starter": "autonomous builder",
-    "proven track record": "shipped history",
+    "self-starter": "proactive partner",
+    "proven track record": "consistent history",
     ninja: "specialist",
   };
 
   let output = text;
   for (const cliche of avoidedCliches) {
-    const key = cliche.toLowerCase();
+    const key = cliche.toLowerCase().trim();
+    if (!key) continue;
     const replacement = replacements[key] ?? "";
     const escaped = cliche.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const regex = new RegExp(escaped, "gi");
     output = output.replace(regex, replacement);
   }
-  return output.replace(/\s{2,}/g, " ").replace(/ \./g, ".");
+  return output.replace(/ {2,}/g, " ").replace(/ \./g, ".");
+}
+
+/**
+ * Computes normalized token-level edit distance ratio (0 = identical, 1 = completely rewritten)
+ * used to decide when to run the Edit-to-Learn Voice Style Diff Analyzer.
+ */
+export function computeEditDistanceRatio(
+  original: string,
+  edited: string
+): number {
+  const a = original.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const b = edited.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (a.length === 0 && b.length === 0) return 0;
+  if (a.length === 0 || b.length === 0) return 1;
+
+  const setA = new Set(a);
+  const setB = new Set(b);
+  let shared = 0;
+  for (const token of setA) {
+    if (setB.has(token)) shared++;
+  }
+  const unionSize = new Set([...setA, ...setB]).size;
+  const jaccardDiff = unionSize > 0 ? 1 - shared / unionSize : 0;
+  const lengthDiff = Math.abs(a.length - b.length) / Math.max(a.length, b.length);
+  return Number(Math.min(1, jaccardDiff * 0.75 + lengthDiff * 0.25).toFixed(3));
 }
 
 export function analyzeVoiceAndDraft(
@@ -345,7 +268,6 @@ export function analyzeVoiceAndDraft(
   const draftAvgSentenceWords = computeAvgSentenceWords(draftText);
   const detectedCliches = detectCliches(draftText, avoidedCliches);
 
-  // Voice match blends sentence-length alignment, cliché avoidance, active corpus coverage, and intensity
   const targetSentence =
     corpusAvgSentenceWords * 0.6 + profile.targetSentenceLength * 0.4;
   const sentenceDelta = Math.abs(draftAvgSentenceWords - targetSentence);
@@ -360,7 +282,7 @@ export function analyzeVoiceAndDraft(
       ? 0
       : 94 + corpusBonus + intensityBonus - rhythmPenalty - clichePenalty;
 
-  const voiceMatchPct = Math.max(48, Math.min(99, rawMatch));
+  const voiceMatchPct = wordCount < 20 ? 0 : Math.max(48, Math.min(99, rawMatch));
 
   const mergedPatterns = Array.from(
     new Set([

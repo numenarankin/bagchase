@@ -1,9 +1,16 @@
 import { cn } from "@/lib/utils";
 import type {
+  ConnectionTier,
+  EmailVerificationStatus,
+  EmployerKind,
+  EmploymentTypeKind,
+  HealthcareCoverageStatus,
   KanbanStage,
   PipelineTrackKey,
   PriorityLevel,
-} from "@/lib/pipeline/data";
+  RemoteVerificationStatus,
+  TrackTone,
+} from "@/lib/pipeline/types";
 import { TRACK_MAP } from "@/lib/pipeline/data";
 
 /** Distinct geometric stage glyphs so status is communicated by shape + color. */
@@ -122,14 +129,22 @@ export function PriorityMark({
   );
 }
 
+function resolveTone(tone?: TrackTone, trackKey?: PipelineTrackKey): TrackTone {
+  if (tone) return tone;
+  if (trackKey && TRACK_MAP[trackKey]?.tone) return TRACK_MAP[trackKey].tone;
+  return "emerald";
+}
+
 /** Machined monogram tile for a company name. */
 export function CompanyMonogram({
   company,
   trackKey,
+  tone,
   size = "sm",
 }: {
   company: string;
-  trackKey: PipelineTrackKey;
+  trackKey?: PipelineTrackKey;
+  tone?: TrackTone;
   size?: "sm" | "md";
 }) {
   const initials = company
@@ -141,15 +156,17 @@ export function CompanyMonogram({
     .join("")
     .slice(0, 2);
 
-  const tone = TRACK_MAP[trackKey]?.tone ?? "emerald";
+  const resolved = resolveTone(tone, trackKey);
   const toneClass =
-    tone === "emerald"
+    resolved === "emerald"
       ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-300 border-emerald-500/25"
-      : tone === "sky"
+      : resolved === "sky"
         ? "bg-sky-500/12 text-sky-600 dark:text-sky-300 border-sky-500/25"
-        : tone === "violet"
+        : resolved === "violet"
           ? "bg-violet-500/12 text-violet-600 dark:text-violet-300 border-violet-500/25"
-          : "bg-amber-500/12 text-amber-600 dark:text-amber-300 border-amber-500/25";
+          : resolved === "rose"
+            ? "bg-rose-500/12 text-rose-600 dark:text-rose-300 border-rose-500/25"
+            : "bg-amber-500/12 text-amber-600 dark:text-amber-300 border-amber-500/25";
 
   return (
     <span
@@ -165,8 +182,14 @@ export function CompanyMonogram({
   );
 }
 
-export function trackTonePillClass(trackKey: PipelineTrackKey): string {
-  const tone = TRACK_MAP[trackKey]?.tone ?? "emerald";
+export function trackTonePillClass(
+  trackKeyOrTone: PipelineTrackKey | TrackTone
+): string {
+  const validTones: TrackTone[] = ["emerald", "sky", "violet", "amber", "rose"];
+  const tone: TrackTone = validTones.includes(trackKeyOrTone as TrackTone)
+    ? (trackKeyOrTone as TrackTone)
+    : resolveTone(undefined, trackKeyOrTone);
+
   switch (tone) {
     case "emerald":
       return "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300";
@@ -174,17 +197,161 @@ export function trackTonePillClass(trackKey: PipelineTrackKey): string {
       return "border-sky-500/25 bg-sky-500/10 text-sky-600 dark:text-sky-300";
     case "violet":
       return "border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-300";
+    case "rose":
+      return "border-rose-500/25 bg-rose-500/10 text-rose-600 dark:text-rose-300";
     case "amber":
+    default:
       return "border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-300";
   }
 }
 
 export function matchScoreClass(score: number): string {
-  if (score >= 92) {
+  if (score >= 90) {
     return "border-primary/30 bg-primary/12 text-primary";
   }
-  if (score >= 86) {
+  if (score >= 80) {
     return "border-border bg-secondary/80 text-foreground";
   }
   return "border-border bg-muted/60 text-muted-foreground";
+}
+
+export function ConnectionTierBadge({
+  tier,
+  summary,
+  compact = false,
+}: {
+  tier: ConnectionTier;
+  summary?: string | null;
+  compact?: boolean;
+}) {
+  if (tier === "cold") return null;
+
+  const label =
+    tier === "direct_1st"
+      ? compact
+        ? "1st"
+        : "1st-degree"
+      : tier === "inferred_2nd_bridge"
+        ? compact
+          ? "2nd"
+          : "2nd-degree bridge"
+        : compact
+          ? "Affinity"
+          : "Shared affinity";
+
+  const toneClass =
+    tier === "direct_1st"
+      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300"
+      : tier === "inferred_2nd_bridge"
+        ? "border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-300"
+        : "border-violet-500/30 bg-violet-500/10 text-violet-600 dark:text-violet-300";
+
+  return (
+    <span
+      title={summary ?? label}
+      className={cn(
+        "inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium",
+        toneClass
+      )}
+    >
+      {label}
+    </span>
+  );
+}
+
+export function EaVerificationBadges({
+  remoteVerification,
+  employmentType,
+  healthcareStatus,
+  employerKind,
+}: {
+  remoteVerification: RemoteVerificationStatus;
+  employmentType: EmploymentTypeKind;
+  healthcareStatus: HealthcareCoverageStatus;
+  employerKind?: EmployerKind;
+}) {
+  const isTrueRemote = remoteVerification === "true_remote";
+  const isW2Healthcare =
+    employmentType === "w2_full_time" && healthcareStatus === "confirmed";
+  const isAgency =
+    employerKind === "staffing_agency" || employerKind === "va_agency";
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {isTrueRemote && (
+        <span className="inline-flex items-center rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-600 dark:text-emerald-300">
+          True Remote
+        </span>
+      )}
+      {isW2Healthcare && (
+        <span className="inline-flex items-center rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary">
+          W-2 + Healthcare
+        </span>
+      )}
+      {!isW2Healthcare && employmentType === "w2_full_time" && (
+        <span className="inline-flex items-center rounded border border-border bg-secondary/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+          W-2 FT
+        </span>
+      )}
+      {employmentType === "contract_1099" && (
+        <span className="inline-flex items-center rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-600 dark:text-amber-300">
+          1099 Contract
+        </span>
+      )}
+      {healthcareStatus === "none" && (
+        <span className="inline-flex items-center rounded border border-destructive/30 bg-destructive/10 px-1.5 py-0.5 font-mono text-[10px] text-destructive">
+          No Healthcare
+        </span>
+      )}
+      {isAgency && (
+        <span className="inline-flex items-center rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-600 dark:text-amber-300">
+          {employerKind === "va_agency" ? "VA Agency" : "Agency"}
+        </span>
+      )}
+    </div>
+  );
+}
+
+export function HunterStatusBadge({
+  status,
+  confidence,
+}: {
+  status?: EmailVerificationStatus;
+  confidence?: number | null;
+}) {
+  if (!status || status === "unverified") return null;
+
+  const map: Record<
+    Exclude<EmailVerificationStatus, "unverified">,
+    { label: string; cls: string }
+  > = {
+    valid: {
+      label: confidence ? `Valid ${confidence}%` : "Valid",
+      cls: "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300",
+    },
+    accept_all: {
+      label: "Accept-All",
+      cls: "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-300",
+    },
+    invalid: {
+      label: "Invalid",
+      cls: "border-destructive/35 bg-destructive/10 text-destructive",
+    },
+    bounced: {
+      label: "Bounced",
+      cls: "border-destructive/35 bg-destructive/10 text-destructive",
+    },
+  };
+
+  const info = map[status];
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-medium",
+        info.cls
+      )}
+    >
+      {info.label}
+    </span>
+  );
 }

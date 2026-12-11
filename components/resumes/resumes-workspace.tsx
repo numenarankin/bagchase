@@ -5,19 +5,38 @@ import Link from "next/link";
 import { useSearchParams, type ReadonlyURLSearchParams } from "next/navigation";
 import {
   ArrowLeftIcon,
-  CheckIcon,
   ChevronDownIcon,
-  CopyIcon,
   DownloadIcon,
+  HistoryIcon,
+  Loader2Icon,
   PlusIcon,
   PrinterIcon,
-  XIcon,
+  RefreshCwIcon,
+  SparklesIcon,
+  StarIcon,
+  Trash2Icon,
+  Wand2Icon,
 } from "lucide-react";
+import { BrowserPromptDrawer } from "@/components/applications/browser-prompt-drawer";
+import type {
+  BrowserPromptResumeOption,
+  BrowserPromptTargetOption,
+} from "@/lib/applications/types";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
+  SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -28,14 +47,10 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { Textarea } from "@/components/ui/textarea";
 import {
-  bagchaseHref,
-  CANONICAL_OPPORTUNITIES,
-} from "@/lib/bagchase/canonical";
-import {
-  INITIAL_CONTEXT_ITEMS,
-  INITIAL_RESUME_VARIANTS,
-  TARGET_ROLES,
+  CONTEXT_CATEGORY_META,
+  SUGGESTED_ARCHETYPES,
 } from "@/lib/resumes/data";
 import {
   createTailoredVariant,
@@ -45,11 +60,14 @@ import {
 import type {
   CandidateContextItem,
   ContextCategory,
+  MatchEvaluation,
+  ResumeRevision,
+  ResumeTweak,
   ResumeVariant,
-  TargetRole,
+  ResumesWorkspaceData,
 } from "@/lib/resumes/types";
-import { NewResumeDialog } from "./new-resume-dialog";
 import { cn } from "@/lib/utils";
+import { NewResumeDialog } from "./new-resume-dialog";
 
 type ResumesTab = "variants" | "tailor" | "context";
 type ContextFilter = "all" | ContextCategory;
@@ -63,61 +81,16 @@ const CONTEXT_CATEGORIES: ContextCategory[] = [
   "notes",
 ];
 
-let nextResumeSeq = 1;
-
-function resolveRoleId(param: string | null): string | null {
-  if (!param) return null;
-  const norm = param.trim().toLowerCase();
-  if (!norm) return null;
-
-  const direct = TARGET_ROLES.find((r) => r.id.toLowerCase() === norm);
-  if (direct) return direct.id;
-
-  const opp = CANONICAL_OPPORTUNITIES.find(
-    (o) =>
-      o.id.toLowerCase() === norm ||
-      o.resumeRoleId?.toLowerCase() === norm ||
-      o.coverLetterJobId?.toLowerCase() === norm ||
-      o.company.toLowerCase() === norm
-  );
-  if (opp) {
-    const byOppCompany = TARGET_ROLES.find(
-      (r) => r.company.toLowerCase() === opp.company.toLowerCase()
-    );
-    if (byOppCompany) return byOppCompany.id;
-  }
-
-  const byCompany = TARGET_ROLES.find(
-    (r) =>
-      r.company.toLowerCase() === norm || norm.includes(r.company.toLowerCase())
-  );
-  return byCompany?.id ?? null;
-}
-
-function resolveVariantId(param: string | null): string | null {
-  if (!param) return null;
-  const norm = param.trim().toLowerCase();
-  if (!norm) return null;
-
-  const match = INITIAL_RESUME_VARIANTS.find(
-    (v) => v.id.toLowerCase() === norm || v.name.toLowerCase() === norm
-  );
-  return match?.id ?? null;
-}
-
-function resolveCoverLetterJobParam(role: TargetRole): string {
-  const opp = CANONICAL_OPPORTUNITIES.find(
-    (o) => o.company.toLowerCase() === role.company.toLowerCase()
-  );
-  return opp?.coverLetterJobId ?? opp?.id ?? role.company.toLowerCase();
-}
-
 function resolveInitialTab(searchParams: ReadonlyURLSearchParams): ResumesTab {
   const tab = searchParams.get("tab");
   if (tab === "variants" || tab === "tailor" || tab === "context") {
     return tab;
   }
-  if (searchParams.get("role")) {
+  if (
+    searchParams.get("role") ||
+    searchParams.get("job") ||
+    searchParams.get("opportunity")
+  ) {
     return "tailor";
   }
   return "variants";
@@ -160,787 +133,1556 @@ function TabButton({
   );
 }
 
-function buildInitialCheckedTweaks(
-  roles: TargetRole[]
-): Record<string, string[]> {
-  const initial: Record<string, string[]> = {};
-  for (const role of roles) {
-    initial[role.id] = role.tweaks.slice(0, 2).map((tw) => tw.id);
-  }
-  return initial;
+interface ResumesWorkspaceProps {
+  initialData: ResumesWorkspaceData;
 }
 
-export function ResumesWorkspace() {
+export function ResumesWorkspace({ initialData }: ResumesWorkspaceProps) {
   const searchParams = useSearchParams();
-  return (
-    <ResumesWorkspaceInner
-      key={searchParams.toString()}
-      searchParams={searchParams}
-    />
-  );
-}
+  const { configured, authenticated, profile } = initialData;
+  const canPersist = configured && authenticated;
 
-function ResumesWorkspaceInner({
-  searchParams,
-}: {
-  searchParams: ReadonlyURLSearchParams;
-}) {
-  const [activeTab, setActiveTab] = React.useState<ResumesTab>(() =>
-    resolveInitialTab(searchParams)
-  );
   const [variants, setVariants] = React.useState<ResumeVariant[]>(
-    INITIAL_RESUME_VARIANTS
+    initialData.variants
   );
   const [contextItems, setContextItems] = React.useState<
     CandidateContextItem[]
-  >(INITIAL_CONTEXT_ITEMS);
+  >(initialData.contextItems);
+  const targetRoles = initialData.targetRoles;
 
-  // Selected variant opened in clean full-width reader/editor
-  const [inspectingVariantId, setInspectingVariantId] = React.useState<
+  const searchParamsKey = searchParams.toString();
+  const urlTab = resolveInitialTab(searchParams);
+  const urlVariantParam = searchParams.get("variant");
+  const urlVariantId =
+    urlVariantParam && variants.some((v) => v.id === urlVariantParam)
+      ? urlVariantParam
+      : null;
+  const urlRoleParam =
+    searchParams.get("role") ||
+    searchParams.get("job") ||
+    searchParams.get("opportunity");
+  const urlRoleId = React.useMemo(() => {
+    if (urlRoleParam) {
+      const match = targetRoles.find(
+        (r) =>
+          r.id === urlRoleParam ||
+          r.opportunityId === urlRoleParam ||
+          r.discoveredJobId === urlRoleParam
+      );
+      if (match) return match.id;
+    }
+    return targetRoles[0]?.id ?? "";
+  }, [urlRoleParam, targetRoles]);
+
+  const [tabState, setTabState] = React.useState<{
+    paramKey: string;
+    value: ResumesTab;
+  }>(() => ({ paramKey: searchParamsKey, value: urlTab }));
+  const activeTab: ResumesTab =
+    tabState.paramKey === searchParamsKey ? tabState.value : urlTab;
+  const setActiveTab = React.useCallback(
+    (next: ResumesTab) => {
+      setTabState({ paramKey: searchParamsKey, value: next });
+    },
+    [searchParamsKey]
+  );
+
+  const [savedTweaksByKey, setSavedTweaksByKey] = React.useState<
+    Record<string, ResumeTweak[]>
+  >(initialData.savedTweaksByKey);
+  const [cachedScoresByKey, setCachedScoresByKey] = React.useState<
+    Record<string, MatchEvaluation>
+  >(initialData.cachedScoresByKey);
+
+  // Dialog & Drawer state
+  const [newDialogOpen, setNewDialogOpen] = React.useState(false);
+  const [browserDrawerOpen, setBrowserDrawerOpen] = React.useState(false);
+  const [browserDrawerVariantId, setBrowserDrawerVariantId] = React.useState<
     string | null
-  >(() => resolveVariantId(searchParams.get("variant")));
-  const [copiedId, setCopiedId] = React.useState<string | null>(null);
-  const [newResumeOpen, setNewResumeOpen] = React.useState(false);
+  >(null);
 
-  // Inline viewer edit states
-  const [editingBullet, setEditingBullet] = React.useState<{
-    expId: string;
-    idx: number;
-  } | null>(null);
-  const [editingBulletText, setEditingBulletText] = React.useState("");
-  const [editingSkills, setEditingSkills] = React.useState(false);
-  const [editingSkillsText, setEditingSkillsText] = React.useState("");
+  // Inspecting / editing variant
+  const [inspectingState, setInspectingState] = React.useState<{
+    paramKey: string;
+    value: string | null;
+  }>(() => ({ paramKey: searchParamsKey, value: urlVariantId }));
+  const inspectingId =
+    inspectingState.paramKey === searchParamsKey
+      ? inspectingState.value
+      : urlVariantId;
+  const setInspectingId = React.useCallback(
+    (next: string | null) => {
+      setInspectingState({ paramKey: searchParamsKey, value: next });
+    },
+    [searchParamsKey]
+  );
+
+  const inspectingVariant = React.useMemo(
+    () => variants.find((v) => v.id === inspectingId) ?? null,
+    [variants, inspectingId]
+  );
+
+  const [editDraftState, setEditDraftState] = React.useState<{
+    source: ResumeVariant | null;
+    draft: ResumeVariant | null;
+  }>({ source: null, draft: null });
+  const editDraft: ResumeVariant | null = !inspectingVariant
+    ? null
+    : editDraftState.source === inspectingVariant
+      ? editDraftState.draft
+      : inspectingVariant;
+  const setEditDraft = React.useCallback(
+    (next: ResumeVariant | null) => {
+      setEditDraftState({ source: inspectingVariant, draft: next });
+    },
+    [inspectingVariant]
+  );
+
+  const [savingEdit, setSavingEdit] = React.useState(false);
+  const [revisionsState, setRevisionsState] = React.useState<{
+    variantId: string | null;
+    open: boolean;
+    items: ResumeRevision[];
+  }>({ variantId: null, open: false, items: [] });
+  const revisionsOpen =
+    revisionsState.variantId === inspectingId ? revisionsState.open : false;
+  const revisions =
+    revisionsState.variantId === inspectingId ? revisionsState.items : [];
+  const setRevisionsOpen = React.useCallback(
+    (open: boolean) => {
+      setRevisionsState((prev) => ({
+        variantId: inspectingId,
+        open,
+        items: prev.variantId === inspectingId ? prev.items : [],
+      }));
+    },
+    [inspectingId]
+  );
+  const setRevisions = React.useCallback(
+    (items: ResumeRevision[]) => {
+      setRevisionsState((prev) => ({
+        variantId: inspectingId,
+        open: prev.variantId === inspectingId ? prev.open : false,
+        items,
+      }));
+    },
+    [inspectingId]
+  );
+  const [loadingRevisions, setLoadingRevisions] = React.useState(false);
 
   // Tailor tab state
-  const [selectedRoleId, setSelectedRoleId] = React.useState<string>(
-    () => resolveRoleId(searchParams.get("role")) ?? TARGET_ROLES[0].id
+  const [selectedRoleState, setSelectedRoleState] = React.useState<{
+    paramKey: string;
+    value: string;
+  }>(() => ({ paramKey: searchParamsKey, value: urlRoleId }));
+  const selectedRoleId =
+    selectedRoleState.paramKey === searchParamsKey
+      ? selectedRoleState.value
+      : urlRoleId;
+  const setSelectedRoleId = React.useCallback(
+    (next: string) => {
+      setSelectedRoleState({ paramKey: searchParamsKey, value: next });
+    },
+    [searchParamsKey]
   );
-  const [selectedBaseId, setSelectedBaseId] = React.useState<string | null>(
-    null
-  );
-  const [checkedByRole, setCheckedByRole] = React.useState<
-    Record<string, string[]>
-  >(() => buildInitialCheckedTweaks(TARGET_ROLES));
+
+  const [selectedBaseVariantId, setSelectedBaseVariantId] =
+    React.useState<string>(
+      variants.find((v) => v.isDefault)?.id ?? variants[0]?.id ?? ""
+    );
   const [expandedTweakId, setExpandedTweakId] = React.useState<string | null>(
     null
   );
-  const [justGenerated, setJustGenerated] =
+  const [generatingTweaks, setGeneratingTweaks] = React.useState(false);
+  const [scoringAi, setScoringAi] = React.useState(false);
+  const [applyingTweaks, setApplyingTweaks] = React.useState(false);
+  const [justTailoredVariant, setJustTailoredVariant] =
     React.useState<ResumeVariant | null>(null);
 
-  // Context tab state (filter, add, inline edit)
+  // Context tab state
   const [contextFilter, setContextFilter] =
     React.useState<ContextFilter>("all");
   const [addingContext, setAddingContext] = React.useState(false);
-  const [draftCtxTitle, setDraftCtxTitle] = React.useState("");
-  const [draftCtxDetail, setDraftCtxDetail] = React.useState("");
-  const [draftCtxCategory, setDraftCtxCategory] =
+  const [newCtxCategory, setNewCtxCategory] =
     React.useState<ContextCategory>("highlights");
-  const [editingCtxId, setEditingCtxId] = React.useState<string | null>(null);
-  const [editCtxTitle, setEditCtxTitle] = React.useState("");
-  const [editCtxDetail, setEditCtxDetail] = React.useState("");
-  const [editCtxCategory, setEditCtxCategory] =
-    React.useState<ContextCategory>("highlights");
+  const [newCtxTitle, setNewCtxTitle] = React.useState("");
+  const [newCtxDetail, setNewCtxDetail] = React.useState("");
+  const [newCtxTags, setNewCtxTags] = React.useState("");
+  const [newCtxWeight, setNewCtxWeight] = React.useState(3);
+  const [newCtxSeverity, setNewCtxSeverity] = React.useState<"hard" | "soft">(
+    "soft"
+  );
+  const [savingCtx, setSavingCtx] = React.useState(false);
 
-  const inspectingVariant =
-    variants.find((v) => v.id === inspectingVariantId) ?? null;
+  // Feedback banners
+  const [copiedId, setCopiedId] = React.useState<string | null>(null);
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
 
   const selectedRole =
-    TARGET_ROLES.find((r) => r.id === selectedRoleId) ?? TARGET_ROLES[0];
+    targetRoles.find((r) => r.id === selectedRoleId) ?? targetRoles[0] ?? null;
 
-  const rankedVariants = React.useMemo(
-    () => rankVariantsForRole(variants, selectedRole, contextItems),
-    [variants, selectedRole, contextItems]
+  const rankedForRole = React.useMemo(() => {
+    if (!selectedRole || variants.length === 0) return [];
+    return rankVariantsForRole(
+      variants,
+      selectedRole,
+      contextItems,
+      cachedScoresByKey
+    );
+  }, [variants, selectedRole, contextItems, cachedScoresByKey]);
+
+  const activeBaseVariant =
+    variants.find((v) => v.id === selectedBaseVariantId) ??
+    rankedForRole[0]?.variant ??
+    variants[0] ??
+    null;
+
+  const activeEvaluation =
+    rankedForRole.find((r) => r.variant.id === activeBaseVariant?.id)
+      ?.evaluation ?? null;
+
+  const tweakKey =
+    activeBaseVariant && selectedRole
+      ? `${activeBaseVariant.id}::${selectedRole.id}`
+      : "";
+  const activeTweaks = React.useMemo(
+    () => (tweakKey ? (savedTweaksByKey[tweakKey] ?? []) : []),
+    [tweakKey, savedTweaksByKey]
   );
 
-  const recommendedEntry = rankedVariants[0];
-  const activeEntry =
-    rankedVariants.find((e) => e.variant.id === selectedBaseId) ??
-    recommendedEntry;
+  const activeTweakIdsKey = React.useMemo(
+    () => `${tweakKey}::${activeTweaks.map((t) => t.id).join(",")}`,
+    [tweakKey, activeTweaks]
+  );
 
-  const checkedIds = checkedByRole[selectedRole.id] ?? [];
-  const checkedTweaks = selectedRole.tweaks.filter((tw) =>
-    checkedIds.includes(tw.id)
+  const [checkedTweaksState, setCheckedTweaksState] = React.useState<{
+    key: string;
+    ids: string[];
+  }>({ key: "", ids: [] });
+
+  const checkedTweakIds = React.useMemo(
+    () =>
+      checkedTweaksState.key === activeTweakIdsKey
+        ? checkedTweaksState.ids
+        : activeTweaks.map((t) => t.id),
+    [checkedTweaksState, activeTweakIdsKey, activeTweaks]
   );
-  const rawLift = checkedTweaks.reduce((sum, tw) => sum + tw.scoreLift, 0);
-  const projectedScore = Math.min(
-    99,
-    activeEntry.evaluation.overallScore + rawLift
+
+  const setCheckedTweakIds = React.useCallback(
+    (next: string[] | ((prev: string[]) => string[])) => {
+      setCheckedTweaksState((prev) => {
+        const currentIds =
+          prev.key === activeTweakIdsKey
+            ? prev.ids
+            : activeTweaks.map((t) => t.id);
+        const nextIds =
+          typeof next === "function" ? next(currentIds) : next;
+        return { key: activeTweakIdsKey, ids: nextIds };
+      });
+    },
+    [activeTweakIdsKey, activeTweaks]
   );
+
+  const existingArchetypes = React.useMemo(
+    () => Array.from(new Set(variants.map((v) => v.archetype).filter(Boolean))),
+    [variants]
+  );
+
+  const browserResumeOptions: BrowserPromptResumeOption[] = React.useMemo(
+    () =>
+      variants.map((v) => ({
+        id: v.id,
+        name: v.name,
+        version: v.version,
+        archetype: v.archetype,
+        isDefault: Boolean(v.isDefault),
+        exportFilename: `${(v.candidateName || "Candidate").replace(/[^a-zA-Z0-9]+/g, "_")}_${v.name.replace(/[^a-zA-Z0-9]+/g, "_")}.docx`,
+      })),
+    [variants]
+  );
+
+  const browserTargetOptions: BrowserPromptTargetOption[] = React.useMemo(
+    () =>
+      targetRoles.map((r) => ({
+        id: r.id,
+        opportunityId: r.opportunityId ?? null,
+        discoveredJobId: r.discoveredJobId ?? null,
+        company: r.company,
+        role: r.title,
+        stage: r.stage,
+        sourceUrl: r.jobUrl ?? "",
+        resumeVariantId: r.tailoredResumeId ?? r.preferredVariantId ?? null,
+        salaryMinUsd: r.salaryMinUsd ?? null,
+        salaryMaxUsd: r.salaryMaxUsd ?? null,
+      })),
+    [targetRoles]
+  );
+
+  async function handleCopyMarkdown(variant: ResumeVariant) {
+    try {
+      await navigator.clipboard.writeText(resumeToMarkdown(variant));
+      setCopiedId(variant.id);
+      setTimeout(() => setCopiedId((c) => (c === variant.id ? null : c)), 1800);
+    } catch {
+      setError("Could not copy to clipboard.");
+    }
+  }
+
+  async function handleSetDefault(variantId: string) {
+    setError(null);
+    if (!canPersist) {
+      setVariants((prev) =>
+        prev.map((v) => ({ ...v, isDefault: v.id === variantId }))
+      );
+      return;
+    }
+    try {
+      const res = await fetch(`/api/resumes/${variantId}/default`, {
+        method: "PATCH",
+      });
+      const json = (await res.json()) as {
+        variant?: ResumeVariant;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(json.error || "Failed to set default");
+      setVariants((prev) =>
+        prev.map((v) => ({ ...v, isDefault: v.id === variantId }))
+      );
+      setNotice("Default resume updated.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to set default");
+    }
+  }
+
+  async function handleDeleteVariant(variantId: string) {
+    setError(null);
+    if (!canPersist) {
+      setVariants((prev) => prev.filter((v) => v.id !== variantId));
+      if (inspectingId === variantId) setInspectingId(null);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/resumes/${variantId}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const j = await res.json();
+        throw new Error(j.error || "Failed to delete variant");
+      }
+      setVariants((prev) => prev.filter((v) => v.id !== variantId));
+      if (inspectingId === variantId) setInspectingId(null);
+      setNotice("Resume variant deleted.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete");
+    }
+  }
+
+  async function handleSaveInlineEdit(createRevision: boolean) {
+    if (!editDraft) return;
+    setError(null);
+    setNotice(null);
+
+    if (!canPersist) {
+      setVariants((prev) =>
+        prev.map((v) =>
+          v.id === editDraft.id ? { ...editDraft, updatedAt: "Just now" } : v
+        )
+      );
+      setNotice("Changes saved locally (preview mode).");
+      return;
+    }
+
+    setSavingEdit(true);
+    try {
+      const res = await fetch(`/api/resumes/${editDraft.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: editDraft.name,
+          version: editDraft.version,
+          archetype: editDraft.archetype,
+          candidateName: editDraft.candidateName,
+          headline: editDraft.headline,
+          contactLine: editDraft.contactLine,
+          summary: editDraft.summary,
+          skills: editDraft.skills,
+          highlights: editDraft.highlights,
+          experience: editDraft.experience,
+          education: editDraft.education,
+          createRevision,
+          changeSummary: createRevision ? "Manual revision snapshot" : "Inline edit",
+        }),
+      });
+      const json = (await res.json()) as {
+        variant?: ResumeVariant;
+        error?: string;
+      };
+      if (!res.ok || !json.variant) {
+        throw new Error(json.error || "Failed to save resume changes");
+      }
+      setVariants((prev) =>
+        prev.map((v) => (v.id === json.variant!.id ? json.variant! : v))
+      );
+      setNotice(
+        createRevision
+          ? `Saved revision #${json.variant.revisionNumber ?? ""}.`
+          : "Resume edits saved."
+      );
+      if (revisionsOpen) {
+        void loadRevisions(json.variant.id);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save edits");
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function loadRevisions(variantId: string) {
+    if (!canPersist) return;
+    setLoadingRevisions(true);
+    try {
+      const res = await fetch(`/api/resumes/${variantId}/revisions`);
+      const json = (await res.json()) as { revisions?: ResumeRevision[] };
+      if (res.ok && json.revisions) {
+        setRevisions(json.revisions);
+      }
+    } finally {
+      setLoadingRevisions(false);
+    }
+  }
+
+  async function handleRestoreRevision(variantId: string, revisionId: string) {
+    if (!canPersist) return;
+    setError(null);
+    try {
+      const res = await fetch(`/api/resumes/${variantId}/revisions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ revisionId }),
+      });
+      const json = (await res.json()) as {
+        variant?: ResumeVariant;
+        error?: string;
+      };
+      if (!res.ok || !json.variant) {
+        throw new Error(json.error || "Failed to restore revision");
+      }
+      setVariants((prev) =>
+        prev.map((v) => (v.id === json.variant!.id ? json.variant! : v))
+      );
+      setNotice("Revision restored.");
+      void loadRevisions(variantId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to restore");
+    }
+  }
+
+  async function handleRefreshAiScore() {
+    if (!activeBaseVariant || !selectedRole || !canPersist) return;
+    setScoringAi(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/resumes/score", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          variantId: activeBaseVariant.id,
+          opportunityId: selectedRole.opportunityId ?? null,
+          discoveredJobId: selectedRole.opportunityId
+            ? null
+            : selectedRole.discoveredJobId ?? null,
+          useAi: true,
+        }),
+      });
+      const json = (await res.json()) as {
+        evaluation?: MatchEvaluation;
+        error?: string;
+      };
+      if (!res.ok || !json.evaluation) {
+        throw new Error(json.error || "Failed to compute AI match score");
+      }
+      const key = `${activeBaseVariant.id}::${selectedRole.id}`;
+      setCachedScoresByKey((prev) => ({ ...prev, [key]: json.evaluation! }));
+      setNotice("Resume match rubric refreshed.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Scoring failed");
+    } finally {
+      setScoringAi(false);
+    }
+  }
+
+  async function handleGenerateAiTweaks(forceRegenerate = false) {
+    if (!activeBaseVariant || !selectedRole) return;
+    setError(null);
+    setNotice(null);
+    if (!canPersist) {
+      setError(
+        "Connect Supabase & OPENROUTER_API_KEY in .env.local to generate grounded AI resume tweaks."
+      );
+      return;
+    }
+
+    setGeneratingTweaks(true);
+    try {
+      const res = await fetch("/api/resumes/tailor/suggest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          baseVariantId: activeBaseVariant.id,
+          opportunityId: selectedRole.opportunityId ?? null,
+          discoveredJobId: selectedRole.opportunityId
+            ? null
+            : selectedRole.discoveredJobId ?? null,
+          forceRegenerate,
+        }),
+      });
+      const json = (await res.json()) as {
+        tweaks?: ResumeTweak[];
+        evaluation?: MatchEvaluation;
+        error?: string;
+      };
+      if (!res.ok || !json.tweaks) {
+        throw new Error(json.error || "Failed to generate AI tailoring tweaks");
+      }
+      const key = `${activeBaseVariant.id}::${selectedRole.id}`;
+      setSavedTweaksByKey((prev) => ({ ...prev, [key]: json.tweaks! }));
+      if (json.evaluation) {
+        setCachedScoresByKey((prev) => ({ ...prev, [key]: json.evaluation! }));
+      }
+      setCheckedTweakIds(json.tweaks.map((t) => t.id));
+      setExpandedTweakId(json.tweaks[0]?.id ?? null);
+      setNotice(
+        `Generated ${json.tweaks.length} grounded edits citing only your verified resume & active context notes.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Tailoring failed");
+    } finally {
+      setGeneratingTweaks(false);
+    }
+  }
+
+  async function handleApplySelectedTweaks() {
+    if (!activeBaseVariant || !selectedRole || checkedTweakIds.length === 0) {
+      return;
+    }
+    setError(null);
+    setNotice(null);
+
+    const selectedTweaks = activeTweaks.filter((t) =>
+      checkedTweakIds.includes(t.id)
+    );
+    if (selectedTweaks.length === 0) return;
+
+    if (!canPersist) {
+      const cloned = createTailoredVariant({
+        baseVariant: activeBaseVariant,
+        role: selectedRole,
+        tweaks: selectedTweaks,
+        projectedScore: Math.min(
+          98,
+          (activeEvaluation?.overallScore ?? 80) +
+            selectedTweaks.reduce((s, t) => s + t.scoreLift, 0)
+        ),
+        existingVariants: variants,
+        createdLabel: "Just now",
+        uniqueId: `preview-tailored-${Date.now()}`,
+      });
+      setVariants((prev) => [cloned, ...prev]);
+      setJustTailoredVariant(cloned);
+      return;
+    }
+
+    setApplyingTweaks(true);
+    try {
+      const res = await fetch("/api/resumes/tailor/apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          baseVariantId: activeBaseVariant.id,
+          opportunityId: selectedRole.opportunityId ?? null,
+          discoveredJobId: selectedRole.opportunityId
+            ? null
+            : selectedRole.discoveredJobId ?? null,
+          tweakIds: checkedTweakIds,
+        }),
+      });
+      const json = (await res.json()) as {
+        variant?: ResumeVariant;
+        error?: string;
+      };
+      if (!res.ok || !json.variant) {
+        throw new Error(json.error || "Failed to apply tweaks");
+      }
+      setVariants((prev) => [json.variant!, ...prev]);
+      setJustTailoredVariant(json.variant);
+      setNotice(
+        `Created tailored resume "${json.variant.name}" (${json.variant.version}) and linked it to ${selectedRole.company}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to apply tweaks");
+    } finally {
+      setApplyingTweaks(false);
+    }
+  }
+
+  // Context note CRUD
+  async function handleToggleContext(item: CandidateContextItem) {
+    const nextActive = !item.active;
+    setContextItems((prev) =>
+      prev.map((c) => (c.id === item.id ? { ...c, active: nextActive } : c))
+    );
+    if (!canPersist) return;
+    try {
+      await fetch(`/api/resumes/context/${item.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ active: nextActive }),
+      });
+    } catch {
+      // revert on failure
+      setContextItems((prev) =>
+        prev.map((c) => (c.id === item.id ? { ...c, active: item.active } : c))
+      );
+    }
+  }
+
+  async function handleCreateContextNote(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newCtxTitle.trim()) return;
+    const tags = newCtxTags
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    if (!canPersist) {
+      const localItem: CandidateContextItem = {
+        id: `ctx-preview-${Date.now()}`,
+        category: newCtxCategory,
+        title: newCtxTitle.trim(),
+        detail: newCtxDetail.trim(),
+        tags,
+        active: true,
+        matchKeywords: tags.map((t) => t.toLowerCase()),
+        impactWeight: newCtxWeight,
+        severity: newCtxSeverity,
+        updatedAt: "Just now",
+      };
+      setContextItems((prev) => [localItem, ...prev]);
+      setNewCtxTitle("");
+      setNewCtxDetail("");
+      setNewCtxTags("");
+      setAddingContext(false);
+      return;
+    }
+
+    setSavingCtx(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/resumes/context", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          category: newCtxCategory,
+          title: newCtxTitle.trim(),
+          detail: newCtxDetail.trim(),
+          tags,
+          impactWeight: newCtxWeight,
+          severity: newCtxSeverity,
+          active: true,
+        }),
+      });
+      const json = (await res.json()) as {
+        item?: CandidateContextItem;
+        error?: string;
+      };
+      if (!res.ok || !json.item) {
+        throw new Error(json.error || "Failed to add context note");
+      }
+      setContextItems((prev) => [json.item!, ...prev]);
+      setNewCtxTitle("");
+      setNewCtxDetail("");
+      setNewCtxTags("");
+      setAddingContext(false);
+      setNotice("Context note added and synced with Config & Job Scoring.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save note");
+    } finally {
+      setSavingCtx(false);
+    }
+  }
+
+  async function handleDeleteContextNote(id: string) {
+    setContextItems((prev) => prev.filter((c) => c.id !== id));
+    if (!canPersist) return;
+    await fetch(`/api/resumes/context/${id}`, { method: "DELETE" });
+  }
+
+  const filteredContextItems =
+    contextFilter === "all"
+      ? contextItems
+      : contextItems.filter((c) => c.category === contextFilter);
   const activeContextCount = contextItems.filter((c) => c.active).length;
 
-  const visibleContextItems = React.useMemo(
-    () =>
-      contextFilter === "all"
-        ? contextItems
-        : contextItems.filter((item) => item.category === contextFilter),
-    [contextItems, contextFilter]
-  );
-
-  function updateInspectingVariant(
-    updater: (variant: ResumeVariant) => ResumeVariant
-  ) {
-    if (!inspectingVariant) return;
-    const targetId = inspectingVariant.id;
-    setVariants((prev) =>
-      prev.map((v) =>
-        v.id === targetId ? { ...updater(v), updatedAt: "Just now" } : v
-      )
-    );
-  }
-
-  function commitBulletEdit(expId: string, idx: number) {
-    const trimmed = editingBulletText.trim();
-    updateInspectingVariant((v) => ({
-      ...v,
-      experience: v.experience.map((exp) => {
-        if (exp.id !== expId) return exp;
-        const nextBullets = [...exp.bullets];
-        if (!trimmed) {
-          nextBullets.splice(idx, 1);
-        } else {
-          nextBullets[idx] = trimmed;
-        }
-        return { ...exp, bullets: nextBullets };
-      }),
-    }));
-    setEditingBullet(null);
-    setEditingBulletText("");
-  }
-
-  function handleAddBullet(expId: string) {
-    if (!inspectingVariant) return;
-    const exp = inspectingVariant.experience.find((e) => e.id === expId);
-    if (!exp) return;
-    const nextIdx = exp.bullets.length;
-    updateInspectingVariant((v) => ({
-      ...v,
-      experience: v.experience.map((e) =>
-        e.id === expId ? { ...e, bullets: [...e.bullets, ""] } : e
-      ),
-    }));
-    setEditingBullet({ expId, idx: nextIdx });
-    setEditingBulletText("");
-  }
-
-  function handleRemoveBullet(expId: string, idx: number) {
-    updateInspectingVariant((v) => ({
-      ...v,
-      experience: v.experience.map((e) =>
-        e.id === expId
-          ? { ...e, bullets: e.bullets.filter((_, i) => i !== idx) }
-          : e
-      ),
-    }));
-    if (editingBullet?.expId === expId && editingBullet.idx === idx) {
-      setEditingBullet(null);
-      setEditingBulletText("");
-    }
-  }
-
-  function commitSkillsEdit() {
-    const parsed = editingSkillsText
-      .split(/[·,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (parsed.length > 0) {
-      updateInspectingVariant((v) => ({ ...v, skills: parsed }));
-    }
-    setEditingSkills(false);
-  }
-
-  function handleCopy(variant: ResumeVariant) {
-    const md = resumeToMarkdown(variant);
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(md);
-    }
-    setCopiedId(variant.id);
-    window.setTimeout(() => setCopiedId(null), 1600);
-  }
-
-  function handleDownload(variant: ResumeVariant) {
-    const md = resumeToMarkdown(variant);
-    const slug = `${variant.name}-${variant.version}`
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/(^-|-$)/g, "");
-    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${slug}.md`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-  }
-
-  function handleToggleTweak(tweakId: string) {
-    setCheckedByRole((prev) => {
-      const current = prev[selectedRole.id] ?? [];
-      const next = current.includes(tweakId)
-        ? current.filter((id) => id !== tweakId)
-        : [...current, tweakId];
-      return { ...prev, [selectedRole.id]: next };
-    });
-  }
-
-  function handleGenerateTailored() {
-    if (checkedTweaks.length === 0) return;
-    const seq = nextResumeSeq++;
-    const tailored = createTailoredVariant({
-      baseVariant: activeEntry.variant,
-      role: selectedRole,
-      tweaks: checkedTweaks,
-      projectedScore,
-      existingVariants: variants,
-      createdLabel: "Just now",
-      uniqueId: `var-tailored-${seq}`,
-    });
-    setVariants((prev) => [tailored, ...prev]);
-    setJustGenerated(tailored);
-  }
-
-  function handleDeleteVariant(id: string) {
-    setVariants((prev) => {
-      if (prev.length <= 1) return prev;
-      return prev.filter((v) => v.id !== id);
-    });
-    if (inspectingVariantId === id) setInspectingVariantId(null);
-  }
-
-  function handleAddContext(e: React.FormEvent) {
-    e.preventDefault();
-    const title = draftCtxTitle.trim();
-    if (!title) return;
-    const seq = nextResumeSeq++;
-    const item: CandidateContextItem = {
-      id: `ctx-custom-${seq}`,
-      category: draftCtxCategory,
-      title,
-      detail: draftCtxDetail.trim() || "Personal candidate context note.",
-      tags: [],
-      active: true,
-      matchKeywords: title
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((w) => w.length > 3),
-      impactWeight: 2,
-      updatedAt: "Just now",
-    };
-    setContextItems((prev) => [item, ...prev]);
-    setDraftCtxTitle("");
-    setDraftCtxDetail("");
-    setAddingContext(false);
-  }
-
-  function startEditingContext(item: CandidateContextItem) {
-    setEditingCtxId(item.id);
-    setEditCtxTitle(item.title);
-    setEditCtxDetail(item.detail);
-    setEditCtxCategory(item.category);
-  }
-
-  function handleSaveContextEdit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!editingCtxId) return;
-    const title = editCtxTitle.trim();
-    if (!title) return;
-    setContextItems((prev) =>
-      prev.map((c) =>
-        c.id === editingCtxId
-          ? {
-              ...c,
-              title,
-              detail: editCtxDetail.trim() || c.detail,
-              category: editCtxCategory,
-              updatedAt: "Just now",
-            }
-          : c
-      )
-    );
-    setEditingCtxId(null);
-  }
-
-  // Clean distraction-free document reader & inline editor when inspecting a resume variant
-  if (inspectingVariant) {
-    return (
-      <div className="flex flex-1 flex-col gap-6 pb-10">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 pb-3 pt-1 print:hidden">
-          <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={() => {
-                setInspectingVariantId(null);
-                setEditingBullet(null);
-                setEditingSkills(false);
-              }}
-              className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <ArrowLeftIcon className="size-3.5" />
-              All resumes
-            </button>
-            <span className="hidden font-mono text-[11px] text-muted-foreground/65 sm:inline">
-              Click any section to edit
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedBaseId(inspectingVariant.id);
-                setInspectingVariantId(null);
-                setActiveTab("tailor");
-              }}
-              className="cursor-pointer font-mono text-[11px] uppercase tracking-wider text-primary hover:underline"
-            >
-              Tailor for role
-            </button>
-            <button
-              type="button"
-              onClick={() => handleCopy(inspectingVariant)}
-              className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
-            >
-              {copiedId === inspectingVariant.id ? (
-                <CheckIcon className="size-3 text-primary" />
-              ) : (
-                <CopyIcon className="size-3" />
-              )}
-              {copiedId === inspectingVariant.id ? "Copied" : "Copy"}
-            </button>
-            <button
-              type="button"
-              onClick={() => handleDownload(inspectingVariant)}
-              className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
-            >
-              <DownloadIcon className="size-3" />
-              Export .md
-            </button>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
-            >
-              <PrinterIcon className="size-3" />
-              Print / PDF
-            </button>
-          </div>
-        </div>
-
-        <article className="mx-auto flex w-full max-w-3xl flex-col gap-6">
-          <header className="space-y-1.5 border-b border-border/60 pb-5">
-            <div className="flex items-baseline justify-between gap-4">
-              <h1 className="font-heading text-xl font-semibold tracking-tight text-foreground">
-                {inspectingVariant.name}
-              </h1>
-              <span className="font-mono text-xs text-muted-foreground">
-                {inspectingVariant.version} · {inspectingVariant.updatedAt}
-              </span>
-            </div>
-            <input
-              type="text"
-              value={inspectingVariant.headline}
-              onChange={(e) => {
-                const next = e.target.value;
-                updateInspectingVariant((v) => ({ ...v, headline: next }));
-              }}
-              aria-label="Resume headline"
-              className="w-full border-b border-transparent bg-transparent pb-0.5 text-sm text-muted-foreground transition-colors hover:border-border/60 focus:border-primary/50 focus:text-foreground focus:outline-none"
-            />
-            <p className="font-mono text-[11px] text-muted-foreground/80">
-              {inspectingVariant.candidateName} ·{" "}
-              {inspectingVariant.contactLine}
-            </p>
-          </header>
-
-          <section className="space-y-2">
-            <h2 className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
-              Summary
-            </h2>
-            <textarea
-              value={inspectingVariant.summary}
-              onChange={(e) => {
-                const next = e.target.value;
-                updateInspectingVariant((v) => ({ ...v, summary: next }));
-              }}
-              rows={3}
-              aria-label="Resume summary"
-              className="w-full resize-none border-b border-transparent bg-transparent text-sm leading-relaxed text-foreground/90 transition-colors hover:border-border/50 focus:border-primary/40 focus:outline-none"
-            />
-          </section>
-
-          <section className="space-y-4">
-            <h2 className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
-              Experience
-            </h2>
-            <div className="space-y-5">
-              {inspectingVariant.experience.map((exp) => (
-                <div key={exp.id} className="space-y-2">
-                  <div className="flex items-baseline justify-between gap-4">
-                    <span className="text-sm font-medium text-foreground">
-                      {exp.role}{" "}
-                      <span className="font-normal text-muted-foreground">
-                        · {exp.company}
-                      </span>
-                    </span>
-                    <span className="font-mono text-[11px] text-muted-foreground">
-                      {exp.period}
-                    </span>
-                  </div>
-                  <ul className="list-disc space-y-1.5 pl-4 text-[13px] leading-relaxed text-muted-foreground">
-                    {exp.bullets.map((bullet, idx) => {
-                      const isEditing =
-                        editingBullet?.expId === exp.id &&
-                        editingBullet.idx === idx;
-                      return (
-                        <li
-                          key={`${exp.id}-b-${idx}`}
-                          className="group/bullet pr-5"
-                        >
-                          {isEditing ? (
-                            <textarea
-                              autoFocus
-                              rows={2}
-                              value={editingBulletText}
-                              onChange={(e) =>
-                                setEditingBulletText(e.target.value)
-                              }
-                              onBlur={() => commitBulletEdit(exp.id, idx)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" && !e.shiftKey) {
-                                  e.preventDefault();
-                                  commitBulletEdit(exp.id, idx);
-                                } else if (e.key === "Escape") {
-                                  setEditingBullet(null);
-                                  if (!bullet.trim()) {
-                                    handleRemoveBullet(exp.id, idx);
-                                  }
-                                }
-                              }}
-                              aria-label="Edit experience bullet"
-                              placeholder="Describe measurable impact…"
-                              className="w-full resize-none border-b border-primary/50 bg-transparent text-[13px] leading-relaxed text-foreground focus:outline-none"
-                            />
-                          ) : (
-                            <div className="flex items-start justify-between gap-2">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingBullet({ expId: exp.id, idx });
-                                  setEditingBulletText(bullet);
-                                }}
-                                className="flex-1 cursor-text text-left transition-colors hover:text-foreground"
-                              >
-                                {bullet}
-                              </button>
-                              <button
-                                type="button"
-                                aria-label="Remove bullet"
-                                onClick={() => handleRemoveBullet(exp.id, idx)}
-                                className="mt-0.5 shrink-0 cursor-pointer text-muted-foreground/45 opacity-0 transition-opacity hover:text-foreground group-hover/bullet:opacity-100 focus-visible:opacity-100 print:hidden"
-                              >
-                                <XIcon className="size-3" />
-                              </button>
-                            </div>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                  <button
-                    type="button"
-                    onClick={() => handleAddBullet(exp.id)}
-                    className="inline-flex cursor-pointer items-center gap-1 pl-4 font-mono text-[10px] uppercase tracking-wider text-muted-foreground/70 transition-colors hover:text-primary print:hidden"
-                  >
-                    <PlusIcon className="size-2.5" />
-                    Add bullet
-                  </button>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <section className="space-y-2 border-t border-border/60 pt-5">
-            <h2 className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
-              Skills
-            </h2>
-            {editingSkills ? (
-              <input
-                autoFocus
-                type="text"
-                value={editingSkillsText}
-                onChange={(e) => setEditingSkillsText(e.target.value)}
-                onBlur={commitSkillsEdit}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    commitSkillsEdit();
-                  } else if (e.key === "Escape") {
-                    setEditingSkills(false);
-                  }
-                }}
-                aria-label="Edit skills"
-                placeholder="Comma or dot separated skills…"
-                className="w-full border-b border-primary/50 bg-transparent pb-0.5 font-mono text-xs leading-relaxed text-foreground focus:outline-none"
-              />
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingSkillsText(inspectingVariant.skills.join(" · "));
-                  setEditingSkills(true);
-                }}
-                className="w-full cursor-text text-left font-mono text-xs leading-relaxed text-muted-foreground transition-colors hover:text-foreground"
-              >
-                {inspectingVariant.skills.join(" · ")}
-              </button>
-            )}
-          </section>
-        </article>
-      </div>
-    );
-  }
-
   return (
-    <div className="flex flex-1 flex-col gap-6 pb-8">
+    <div className="mx-auto w-full max-w-6xl space-y-6 px-4 py-6 sm:px-6">
       {/* Header */}
-      <div className="pt-2">
-        <h1 className="font-heading text-xl font-semibold tracking-tight text-foreground">
-          Resumes
-        </h1>
-        <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-          Keep base resume variants clean, tailor targeted edits for a role, and
-          manage the personal context behind your match scores.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">
+            Resumes
+          </h1>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            Upload real PDF/DOCX resumes, organize freeform archetypes, tailor truthfully per opportunity, and export ATS-clean files.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button size="sm" onClick={() => setNewDialogOpen(true)}>
+            <PlusIcon className="mr-1.5 size-3.5" />
+            Upload / New Resume
+          </Button>
+        </div>
       </div>
 
-      {/* Tab Bar */}
-      <div className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-3 border-b border-border/70">
-          <div role="tablist" className="flex items-center gap-6">
-            <TabButton
-              active={activeTab === "variants"}
-              count={variants.length}
-              onClick={() => setActiveTab("variants")}
-            >
-              Variants
-            </TabButton>
-            <TabButton
-              active={activeTab === "tailor"}
-              count={checkedTweaks.length}
-              onClick={() => setActiveTab("tailor")}
-            >
-              Tailor
-            </TabButton>
-            <TabButton
-              active={activeTab === "context"}
-              count={activeContextCount}
-              onClick={() => setActiveTab("context")}
-            >
-              Context
-            </TabButton>
-          </div>
-
-          {activeTab === "variants" ? (
-            <button
-              type="button"
-              onClick={() => setNewResumeOpen(true)}
-              className="mb-1.5 inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <PlusIcon className="size-3" />
-              New resume
-            </button>
-          ) : activeTab === "context" ? (
-            <div className="mb-1.5 flex items-center gap-3">
-              <Select
-                value={contextFilter}
-                onValueChange={(v) => {
-                  if (v) setContextFilter(v as ContextFilter);
-                }}
-              >
-                <SelectTrigger
-                  size="sm"
-                  aria-label="Filter context by category"
-                  className="h-6 w-32 border-border/60 font-mono text-[10px] uppercase tracking-wider"
-                >
-                  <span>
-                    {contextFilter === "all" ? "All types" : contextFilter}
-                  </span>
-                </SelectTrigger>
-                <SelectContent align="end">
-                  <SelectItem value="all">All</SelectItem>
-                  {CONTEXT_CATEGORIES.map((cat) => (
-                    <SelectItem key={cat} value={cat}>
-                      <span className="capitalize">{cat}</span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <button
-                type="button"
-                onClick={() => setAddingContext(true)}
-                className="inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground transition-colors hover:text-foreground"
-              >
-                <PlusIcon className="size-3" />
-                Add context
-              </button>
-            </div>
-          ) : null}
+      {!configured && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+          Preview mode — Supabase environment variables are not configured yet. Add keys to <code className="font-mono">.env.local</code> to enable PDF/DOCX uploads, database persistence, and AI tailoring.
         </div>
+      )}
 
-        {/* VARIANTS TAB */}
-        {activeTab === "variants" && (
-          <Table className="text-[13px]">
-            <TableHeader className="[&_tr]:border-border/60 [&_th]:h-10 [&_th]:px-0 [&_th]:font-mono [&_th]:text-[10px] [&_th]:font-medium [&_th]:uppercase [&_th]:tracking-widest [&_th]:text-muted-foreground/80">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Resume</TableHead>
-                <TableHead className="w-48 pl-4">Focus</TableHead>
-                <TableHead className="w-24 text-right">Version</TableHead>
-                <TableHead className="w-28 text-right">Updated</TableHead>
-                <TableHead className="w-28 text-right" aria-label="Actions" />
-              </TableRow>
-            </TableHeader>
-            <TableBody className="[&_tr]:border-border/50">
-              {variants.map((variant) => (
-                <TableRow
-                  key={variant.id}
-                  className="group hover:bg-muted/25 [&>td]:py-4"
+      {configured && !authenticated && (
+        <div className="rounded-lg border border-border bg-muted/40 px-4 py-3 text-xs text-muted-foreground flex items-center justify-between gap-3">
+          <span>Sign in to access and manage your saved resume library.</span>
+          <Link
+            href="/auth"
+            className="font-medium text-foreground underline underline-offset-2"
+          >
+            Sign in →
+          </Link>
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs font-medium text-destructive">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200">
+          {notice}
+        </div>
+      )}
+
+      {/* Tabs */}
+      <div
+        role="tablist"
+        className="flex items-center gap-6 border-b border-border"
+      >
+        <TabButton
+          active={activeTab === "variants"}
+          count={variants.length}
+          onClick={() => {
+            setActiveTab("variants");
+            setInspectingId(null);
+          }}
+        >
+          Variants
+        </TabButton>
+        <TabButton
+          active={activeTab === "tailor"}
+          count={targetRoles.length}
+          onClick={() => {
+            setActiveTab("tailor");
+            setInspectingId(null);
+          }}
+        >
+          Tailor
+        </TabButton>
+        <TabButton
+          active={activeTab === "context"}
+          count={activeContextCount}
+          onClick={() => {
+            setActiveTab("context");
+            setInspectingId(null);
+          }}
+        >
+          Context Bank
+        </TabButton>
+      </div>
+
+      {/* TAB 1: VARIANTS (Table or Distraction-Free Inline Editor) */}
+      {activeTab === "variants" &&
+        (editDraft ? (
+          <div className="space-y-4">
+            {/* Editor Action Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3">
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setInspectingId(null)}
                 >
-                  <TableCell className="px-0">
-                    <button
-                      type="button"
-                      onClick={() => setInspectingVariantId(variant.id)}
-                      className="inline-flex cursor-pointer items-center gap-2 text-left font-medium text-foreground hover:text-primary"
-                    >
-                      <span>{variant.name}</span>
-                      {variant.isDefault ? (
-                        <span
-                          title="Default resume"
-                          className="inline-block size-1.5 shrink-0 rounded-full bg-primary"
-                        />
-                      ) : null}
-                    </button>
-                  </TableCell>
+                  <ArrowLeftIcon className="mr-1.5 size-3.5" />
+                  All variants
+                </Button>
+                <Badge variant="outline" className="font-mono text-[11px]">
+                  {editDraft.version}
+                </Badge>
+                {editDraft.isDefault && (
+                  <Badge variant="secondary" className="text-[11px]">
+                    Default
+                  </Badge>
+                )}
+              </div>
 
-                  <TableCell className="pl-4 pr-0 text-xs text-muted-foreground">
-                    {variant.lineage
-                      ? `Tailored · ${variant.lineage.targetCompany}`
-                      : variant.archetype}
-                  </TableCell>
+              <div className="flex flex-wrap items-center gap-2">
+                {canPersist && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      const next = !revisionsOpen;
+                      setRevisionsOpen(next);
+                      if (next) void loadRevisions(editDraft.id);
+                    }}
+                  >
+                    <HistoryIcon className="mr-1.5 size-3.5" />
+                    Revisions
+                  </Button>
+                )}
 
-                  <TableCell className="px-0 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                    {variant.version}
-                  </TableCell>
-
-                  <TableCell className="px-0 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                    {variant.updatedAt}
-                  </TableCell>
-
-                  <TableCell className="px-0 text-right">
-                    <span className="inline-flex items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedBaseId(variant.id);
-                          setActiveTab("tailor");
-                        }}
-                        className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-muted-foreground transition-colors hover:text-primary"
-                      >
-                        Tailor
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Copy ${variant.name}`}
-                        title="Copy markdown"
-                        onClick={() => handleCopy(variant)}
-                        className="cursor-pointer text-muted-foreground/70 hover:text-foreground"
-                      >
-                        {copiedId === variant.id ? (
-                          <CheckIcon className="size-3.5 text-primary" />
-                        ) : (
-                          <CopyIcon className="size-3.5" />
-                        )}
-                      </button>
-                      {variants.length > 1 ? (
-                        <button
-                          type="button"
-                          aria-label={`Delete ${variant.name}`}
-                          onClick={() => handleDeleteVariant(variant.id)}
-                          className="cursor-pointer text-muted-foreground/50 opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    render={<Button type="button" size="sm" variant="outline" />}
+                  >
+                    <DownloadIcon className="mr-1.5 size-3.5" />
+                    Export
+                    <ChevronDownIcon className="ml-1 size-3" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    {canPersist ? (
+                      <>
+                        <DropdownMenuItem
+                          render={
+                            <a
+                              href={`/api/resumes/${editDraft.id}/export?format=docx`}
+                            />
+                          }
                         >
-                          <XIcon className="size-3.5" />
-                        </button>
-                      ) : null}
-                    </span>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        )}
+                          Download Word (.docx)
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          render={
+                            <a
+                              href={`/api/resumes/${editDraft.id}/export?format=md`}
+                            />
+                          }
+                        >
+                          Download Markdown (.md)
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          render={
+                            <a
+                              href={`/api/resumes/${editDraft.id}/export?format=pdf&print=1`}
+                              target="_blank"
+                              rel="noreferrer"
+                            />
+                          }
+                        >
+                          <PrinterIcon className="mr-1.5 size-3.5" />
+                          Printable PDF
+                        </DropdownMenuItem>
+                      </>
+                    ) : (
+                      <DropdownMenuItem
+                        onClick={() => handleCopyMarkdown(editDraft)}
+                      >
+                        Copy Markdown
+                      </DropdownMenuItem>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
 
-        {/* TAILOR TAB */}
-        {activeTab === "tailor" && (
-          <div className="flex flex-col gap-5 pt-2">
-            {/* Calm horizontal selection bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[0.15rem] border border-border/70 px-4 py-3">
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-                    Role
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={savingEdit}
+                  onClick={() => handleSaveInlineEdit(true)}
+                >
+                  Save revision
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={savingEdit}
+                  onClick={() => handleSaveInlineEdit(false)}
+                >
+                  {savingEdit && (
+                    <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
+                  )}
+                  Save changes
+                </Button>
+              </div>
+            </div>
+
+            {/* Revision History Panel */}
+            {revisionsOpen && (
+              <div className="rounded-xl border border-border bg-muted/20 p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Revision History
+                  </h3>
+                  {loadingRevisions && (
+                    <Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
+                  )}
+                </div>
+                {revisions.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    No saved revisions yet. Click &ldquo;Save revision&rdquo; to snapshot this resume.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-border rounded-lg border border-border bg-card">
+                    {revisions.map((rev) => (
+                      <div
+                        key={rev.id}
+                        className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
+                      >
+                        <div>
+                          <span className="font-mono font-medium">
+                            Rev #{rev.revisionNumber}
+                          </span>{" "}
+                          <span className="text-muted-foreground">
+                            · {rev.changeSummary} · {rev.createdAt}
+                          </span>
+                        </div>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() =>
+                            handleRestoreRevision(editDraft.id, rev.id)
+                          }
+                        >
+                          Restore
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Full Inline Structured Editor */}
+            <div className="rounded-xl border border-border bg-card p-5 space-y-5">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Variant Name
+                  </span>
+                  <Input
+                    value={editDraft.name}
+                    onChange={(e) =>
+                      setEditDraft({ ...editDraft, name: e.target.value })
+                    }
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Archetype (freeform)
+                  </span>
+                  <Input
+                    list="editor-archetypes"
+                    value={editDraft.archetype}
+                    onChange={(e) =>
+                      setEditDraft({ ...editDraft, archetype: e.target.value })
+                    }
+                  />
+                  <datalist id="editor-archetypes">
+                    {Array.from(
+                      new Set([...SUGGESTED_ARCHETYPES, ...existingArchetypes])
+                    ).map((a) => (
+                      <option key={a} value={a} />
+                    ))}
+                  </datalist>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Version
+                  </span>
+                  <Input
+                    className="font-mono"
+                    value={editDraft.version}
+                    onChange={(e) =>
+                      setEditDraft({ ...editDraft, version: e.target.value })
+                    }
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Candidate Name
+                  </span>
+                  <Input
+                    value={editDraft.candidateName}
+                    onChange={(e) =>
+                      setEditDraft({
+                        ...editDraft,
+                        candidateName: e.target.value,
+                      })
+                    }
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Contact Line
+                  </span>
+                  <Input
+                    value={editDraft.contactLine}
+                    onChange={(e) =>
+                      setEditDraft({
+                        ...editDraft,
+                        contactLine: e.target.value,
+                      })
+                    }
+                  />
+                </label>
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Headline
+                  </span>
+                  <Input
+                    value={editDraft.headline}
+                    onChange={(e) =>
+                      setEditDraft({ ...editDraft, headline: e.target.value })
+                    }
+                  />
+                </label>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  Summary
+                </span>
+                <Textarea
+                  rows={3}
+                  value={editDraft.summary}
+                  onChange={(e) =>
+                    setEditDraft({ ...editDraft, summary: e.target.value })
+                  }
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  Core Skills (comma-separated)
+                </span>
+                <Input
+                  value={editDraft.skills.join(", ")}
+                  onChange={(e) =>
+                    setEditDraft({
+                      ...editDraft,
+                      skills: e.target.value
+                        .split(",")
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                />
+              </label>
+
+              {/* Experience Blocks */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Experience
+                  </h3>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() =>
+                      setEditDraft({
+                        ...editDraft,
+                        experience: [
+                          ...editDraft.experience,
+                          {
+                            id: `exp-${Date.now()}`,
+                            company: "",
+                            role: "",
+                            period: "",
+                            location: "",
+                            bullets: [""],
+                          },
+                        ],
+                      })
+                    }
+                  >
+                    <PlusIcon className="mr-1 size-3" />
+                    Add role
+                  </Button>
+                </div>
+
+                {editDraft.experience.map((exp) => (
+                  <div
+                    key={exp.id}
+                    className="rounded-lg border border-border bg-muted/20 p-3.5 space-y-2.5"
+                  >
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                      <Input
+                        value={exp.role}
+                        placeholder="Role title"
+                        onChange={(e) =>
+                          setEditDraft({
+                            ...editDraft,
+                            experience: editDraft.experience.map((item) =>
+                              item.id === exp.id
+                                ? { ...item, role: e.target.value }
+                                : item
+                            ),
+                          })
+                        }
+                      />
+                      <Input
+                        value={exp.company}
+                        placeholder="Company"
+                        onChange={(e) =>
+                          setEditDraft({
+                            ...editDraft,
+                            experience: editDraft.experience.map((item) =>
+                              item.id === exp.id
+                                ? { ...item, company: e.target.value }
+                                : item
+                            ),
+                          })
+                        }
+                      />
+                      <Input
+                        value={exp.period}
+                        placeholder="Period"
+                        onChange={(e) =>
+                          setEditDraft({
+                            ...editDraft,
+                            experience: editDraft.experience.map((item) =>
+                              item.id === exp.id
+                                ? { ...item, period: e.target.value }
+                                : item
+                            ),
+                          })
+                        }
+                      />
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          value={exp.location}
+                          placeholder="Location"
+                          onChange={(e) =>
+                            setEditDraft({
+                              ...editDraft,
+                              experience: editDraft.experience.map((item) =>
+                                item.id === exp.id
+                                  ? { ...item, location: e.target.value }
+                                  : item
+                              ),
+                            })
+                          }
+                        />
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          onClick={() =>
+                            setEditDraft({
+                              ...editDraft,
+                              experience: editDraft.experience.filter(
+                                (item) => item.id !== exp.id
+                              ),
+                            })
+                          }
+                        >
+                          <Trash2Icon className="size-3.5 text-muted-foreground" />
+                        </Button>
+                      </div>
+                    </div>
+                    <Textarea
+                      rows={Math.max(3, exp.bullets.length + 1)}
+                      value={exp.bullets.join("\n")}
+                      onChange={(e) =>
+                        setEditDraft({
+                          ...editDraft,
+                          experience: editDraft.experience.map((item) =>
+                            item.id === exp.id
+                              ? {
+                                  ...item,
+                                  bullets: e.target.value.split(/\r?\n/),
+                                }
+                              : item
+                          ),
+                        })
+                      }
+                      placeholder="One bullet per line…"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              {/* Education */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Education
+                  </h3>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() =>
+                      setEditDraft({
+                        ...editDraft,
+                        education: [
+                          ...editDraft.education,
+                          {
+                            id: `edu-${Date.now()}`,
+                            school: "",
+                            degree: "",
+                            year: "",
+                          },
+                        ],
+                      })
+                    }
+                  >
+                    <PlusIcon className="mr-1 size-3" />
+                    Add education
+                  </Button>
+                </div>
+                {editDraft.education.map((edu, idx) => (
+                  <div
+                    key={edu.id ?? idx}
+                    className="grid grid-cols-1 gap-2 sm:grid-cols-6 items-center"
+                  >
+                    <Input
+                      className="sm:col-span-2"
+                      value={edu.school}
+                      placeholder="School"
+                      onChange={(e) =>
+                        setEditDraft({
+                          ...editDraft,
+                          education: editDraft.education.map((item, i) =>
+                            i === idx
+                              ? { ...item, school: e.target.value }
+                              : item
+                          ),
+                        })
+                      }
+                    />
+                    <Input
+                      className="sm:col-span-3"
+                      value={edu.degree}
+                      placeholder="Degree"
+                      onChange={(e) =>
+                        setEditDraft({
+                          ...editDraft,
+                          education: editDraft.education.map((item, i) =>
+                            i === idx
+                              ? { ...item, degree: e.target.value }
+                              : item
+                          ),
+                        })
+                      }
+                    />
+                    <div className="flex items-center gap-1">
+                      <Input
+                        value={edu.year}
+                        placeholder="Year"
+                        onChange={(e) =>
+                          setEditDraft({
+                            ...editDraft,
+                            education: editDraft.education.map((item, i) =>
+                              i === idx
+                                ? { ...item, year: e.target.value }
+                                : item
+                            ),
+                          })
+                        }
+                      />
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        onClick={() =>
+                          setEditDraft({
+                            ...editDraft,
+                            education: editDraft.education.filter(
+                              (_, i) => i !== idx
+                            ),
+                          })
+                        }
+                      >
+                        <Trash2Icon className="size-3.5 text-muted-foreground" />
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : variants.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-border bg-card p-10 text-center space-y-3">
+            <h2 className="text-sm font-semibold text-foreground">
+              Upload your first resume to get started
+            </h2>
+            <p className="mx-auto max-w-md text-xs text-muted-foreground">
+              Drop a .pdf or .docx resume and BagChase extracts your experience, skills, and education cleanly so you can tailor versions for every opportunity.
+            </p>
+            <Button size="sm" onClick={() => setNewDialogOpen(true)}>
+              <PlusIcon className="mr-1.5 size-3.5" />
+              Upload resume (PDF / DOCX)
+            </Button>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-border bg-card overflow-hidden">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Resume Variant</TableHead>
+                  <TableHead>Archetype / Target</TableHead>
+                  <TableHead className="w-28">Version</TableHead>
+                  <TableHead className="w-32">Updated</TableHead>
+                  <TableHead className="text-right">Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {variants.map((variant) => (
+                  <TableRow key={variant.id}>
+                    <TableCell>
+                      <button
+                        type="button"
+                        onClick={() => setInspectingId(variant.id)}
+                        className="cursor-pointer text-left group"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-foreground group-hover:text-primary transition-colors">
+                            {variant.name}
+                          </span>
+                          {variant.isDefault && (
+                            <Badge variant="secondary" className="text-[10px]">
+                              Default
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-muted-foreground truncate max-w-sm">
+                          {variant.headline || variant.summary.slice(0, 80)}
+                        </p>
+                      </button>
+                    </TableCell>
+                    <TableCell>
+                      <div className="space-y-0.5">
+                        <span className="text-xs text-foreground">
+                          {variant.archetype}
+                        </span>
+                        {variant.lineage?.targetCompany && (
+                          <p className="text-[11px] text-muted-foreground">
+                            Tailored for{" "}
+                            {variant.targetOpportunityId ? (
+                              <Link
+                                href={`/pipeline?card=${encodeURIComponent(variant.targetOpportunityId)}`}
+                                className="underline underline-offset-2 hover:text-foreground"
+                              >
+                                {variant.lineage.targetCompany}
+                              </Link>
+                            ) : (
+                              variant.lineage.targetCompany
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">
+                      {variant.version}
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {variant.updatedAt}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="inline-flex items-center gap-1">
+                        {!variant.isDefault && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            title="Set as default resume"
+                            onClick={() => handleSetDefault(variant.id)}
+                          >
+                            <StarIcon className="size-3.5" />
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => {
+                            setSelectedBaseVariantId(variant.id);
+                            setActiveTab("tailor");
+                          }}
+                        >
+                          Tailor
+                        </Button>
+                        <DropdownMenu>
+                          <DropdownMenuTrigger
+                            render={
+                              <Button type="button" size="xs" variant="outline" />
+                            }
+                          >
+                            Export
+                            <ChevronDownIcon className="ml-1 size-3" />
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            {canPersist && (
+                              <>
+                                <DropdownMenuItem
+                                  render={
+                                    <a
+                                      href={`/api/resumes/${variant.id}/export?format=docx`}
+                                    />
+                                  }
+                                >
+                                  Word (.docx)
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  render={
+                                    <a
+                                      href={`/api/resumes/${variant.id}/export?format=md`}
+                                    />
+                                  }
+                                >
+                                  Markdown (.md)
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  render={
+                                    <a
+                                      href={`/api/resumes/${variant.id}/export?format=pdf&print=1`}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                    />
+                                  }
+                                >
+                                  Printable PDF
+                                </DropdownMenuItem>
+                              </>
+                            )}
+                            <DropdownMenuItem
+                              onClick={() => handleCopyMarkdown(variant)}
+                            >
+                              {copiedId === variant.id
+                                ? "Copied!"
+                                : "Copy Markdown"}
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label="Delete variant"
+                          onClick={() => handleDeleteVariant(variant.id)}
+                        >
+                          <Trash2Icon className="size-3.5 text-muted-foreground" />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        ))}
+
+      {/* TAB 2: TAILOR (Grounded OpenRouter Diffs & Score) */}
+      {activeTab === "tailor" && (
+        <div className="space-y-5">
+          {variants.length === 0 || !selectedRole ? (
+            <div className="rounded-xl border border-dashed border-border bg-card p-8 text-center space-y-2">
+              <p className="text-sm font-medium text-foreground">
+                {variants.length === 0
+                  ? "Upload a base resume variant first to unlock AI tailoring."
+                  : "Save an opportunity in Pipeline or discover jobs to tailor your resume."}
+              </p>
+              <div className="flex justify-center gap-2 pt-1">
+                {variants.length === 0 ? (
+                  <Button size="sm" onClick={() => setNewDialogOpen(true)}>
+                    Upload resume
+                  </Button>
+                ) : (
+                  <Link
+                    href="/jobs"
+                    className="inline-flex h-8 items-center rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground"
+                  >
+                    Browse Jobs →
+                  </Link>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Selectors */}
+              <div className="grid grid-cols-1 gap-3 rounded-xl border border-border bg-card p-4 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    Target Opportunity / Inbox Job
                   </span>
                   <Select
                     value={selectedRole.id}
                     onValueChange={(v) => {
                       if (v) {
                         setSelectedRoleId(v);
-                        setSelectedBaseId(null);
-                        setJustGenerated(null);
-                        setExpandedTweakId(null);
+                        setJustTailoredVariant(null);
                       }
                     }}
                   >
-                    <SelectTrigger size="sm" className="w-60 text-xs">
-                      <span className="truncate">
-                        {selectedRole.company} · {selectedRole.title}
-                      </span>
+                    <SelectTrigger className="w-full">
+                      <SelectValue>
+                        {selectedRole.company} — {selectedRole.title}
+                      </SelectValue>
                     </SelectTrigger>
-                    <SelectContent align="start">
-                      {TARGET_ROLES.map((r) => (
+                    <SelectContent>
+                      {targetRoles.map((r) => (
                         <SelectItem key={r.id} value={r.id}>
-                          {r.company} · {r.title}
+                          {r.company} — {r.title} ({r.isInboxJob ? "Inbox" : r.stage})
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-                    Resume
+                <div className="space-y-1.5">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    Base Resume Variant
                   </span>
                   <Select
-                    value={activeEntry.variant.id}
+                    value={activeBaseVariant?.id ?? ""}
                     onValueChange={(v) => {
-                      if (v) setSelectedBaseId(v);
+                      if (v) {
+                        setSelectedBaseVariantId(v);
+                        setJustTailoredVariant(null);
+                      }
                     }}
                   >
-                    <SelectTrigger size="sm" className="w-52 text-xs">
-                      <span className="truncate">
-                        {activeEntry.variant.name}
-                        {activeEntry.variant.id === recommendedEntry.variant.id
-                          ? " (Best)"
-                          : ""}
-                      </span>
+                    <SelectTrigger className="w-full">
+                      <SelectValue>
+                        {activeBaseVariant
+                          ? `${activeBaseVariant.name} (${activeBaseVariant.version})`
+                          : "Select resume"}
+                      </SelectValue>
                     </SelectTrigger>
-                    <SelectContent align="start">
-                      {rankedVariants.map((entry, idx) => (
-                        <SelectItem
-                          key={entry.variant.id}
-                          value={entry.variant.id}
-                        >
-                          {entry.variant.name} ({entry.evaluation.overallScore}%
-                          {idx === 0 ? " · Best" : ""})
+                    <SelectContent>
+                      {rankedForRole.map(({ variant, evaluation }) => (
+                        <SelectItem key={variant.id} value={variant.id}>
+                          {variant.name} ({variant.version}) ·{" "}
+                          {evaluation.overallScore}%
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -948,495 +1690,571 @@ function ResumesWorkspaceInner({
                 </div>
               </div>
 
-              <div className="flex items-center gap-4">
-                <div className="flex items-baseline gap-1.5 font-mono text-xs tabular-nums">
-                  <span className="text-muted-foreground">
-                    {activeEntry.evaluation.overallScore}%
-                  </span>
-                  {projectedScore > activeEntry.evaluation.overallScore ? (
-                    <>
-                      <span className="text-muted-foreground/50">→</span>
-                      <span className="font-medium text-primary">
-                        {projectedScore}%
-                      </span>
-                    </>
-                  ) : null}
+              {/* Role-Agnostic Evaluation Strip */}
+              {activeEvaluation && (
+                <div className="rounded-xl border border-border bg-card p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-semibold text-foreground">
+                        {selectedRole.company} · {selectedRole.title}
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {selectedRole.remoteMode} · {selectedRole.location} ·{" "}
+                        {selectedRole.compRange}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Badge variant="outline" className="text-[11px]">
+                        {activeEvaluation.evaluatorKind === "llm"
+                          ? "AI Rubric Score"
+                          : "Live Preview Score"}
+                      </Badge>
+                      {canPersist && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={scoringAi}
+                          onClick={handleRefreshAiScore}
+                        >
+                          {scoringAi ? (
+                            <Loader2Icon className="mr-1 size-3 animate-spin" />
+                          ) : (
+                            <RefreshCwIcon className="mr-1 size-3" />
+                          )}
+                          AI Score
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    {[
+                      ["Overall Fit", activeEvaluation.overallScore],
+                      ["Skills & Domain", activeEvaluation.skillsScore],
+                      ["Scope & Impact", activeEvaluation.scopeScore],
+                      ["Context Fit", activeEvaluation.contextScore],
+                    ].map(([label, score]) => (
+                      <div
+                        key={String(label)}
+                        className="rounded-lg border border-border bg-muted/20 px-3 py-2"
+                      >
+                        <p className="text-[11px] text-muted-foreground">
+                          {label}
+                        </p>
+                        <p className="font-mono text-lg font-semibold text-foreground tabular-nums">
+                          {score}%
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
+                    <div className="space-y-1.5">
+                      <p className="font-medium text-emerald-700 dark:text-emerald-300">
+                        Verified Strengths
+                      </p>
+                      {activeEvaluation.strengths.map((s) => (
+                        <div
+                          key={s.id}
+                          className="rounded-md bg-emerald-500/5 px-2.5 py-1.5"
+                        >
+                          <p className="font-medium text-foreground">{s.title}</p>
+                          <p className="text-[11px] text-muted-foreground">
+                            {s.detail}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="space-y-1.5">
+                      <p className="font-medium text-amber-700 dark:text-amber-300">
+                        Gaps to Surface
+                      </p>
+                      {activeEvaluation.gaps.map((g) => (
+                        <div
+                          key={g.id}
+                          className="rounded-md bg-amber-500/5 px-2.5 py-1.5"
+                        >
+                          <p className="font-medium text-foreground">{g.title}</p>
+                          <p className="text-[11px] text-muted-foreground">
+                            {g.detail}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Post-Tailor Confirmation Strip */}
+              {justTailoredVariant && (
+                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-semibold text-emerald-900 dark:text-emerald-100">
+                      Tailored variant ready: {justTailoredVariant.name} (
+                      {justTailoredVariant.version})
+                    </p>
+                    <p className="text-[11px] text-emerald-800/80 dark:text-emerald-200/80">
+                      Linked to {selectedRole.company}. Ready to export, write a cover letter, or generate an AI Browser Application Prompt.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        setInspectingId(justTailoredVariant.id);
+                        setActiveTab("variants");
+                      }}
+                    >
+                      Open resume
+                    </Button>
+                    {canPersist && (
+                      <a
+                        href={`/api/resumes/${justTailoredVariant.id}/export?format=docx`}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-xs font-medium"
+                      >
+                        <DownloadIcon className="size-3" />
+                        Download DOCX
+                      </a>
+                    )}
+                    <Link
+                      href={`/cover-letters?opportunity=${encodeURIComponent(selectedRole.opportunityId ?? selectedRole.id)}`}
+                      className="inline-flex h-7 items-center rounded-md border border-border bg-background px-2.5 text-xs font-medium"
+                    >
+                      Write cover letter →
+                    </Link>
+                    <Button
+                      type="button"
+                      size="xs"
+                      onClick={() => {
+                        setBrowserDrawerVariantId(justTailoredVariant.id);
+                        setBrowserDrawerOpen(true);
+                      }}
+                    >
+                      <SparklesIcon className="mr-1 size-3" />
+                      AI Browser Prompt
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* Grounded AI Tweaks Studio */}
+              <div className="rounded-xl border border-border bg-card overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-muted/30 px-4 py-3">
+                  <div>
+                    <h3 className="text-xs font-semibold text-foreground">
+                      Grounded AI Tailoring Suggestions
+                    </h3>
+                    <p className="text-[11px] text-muted-foreground">
+                      Mode:{" "}
+                      <span className="capitalize font-medium text-foreground">
+                        {initialData.tailoringAggressiveness}
+                      </span>{" "}
+                      · Grounded in {activeContextCount} active context notes (zero fabricated claims).
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={generatingTweaks}
+                      onClick={() =>
+                        handleGenerateAiTweaks(activeTweaks.length > 0)
+                      }
+                    >
+                      {generatingTweaks ? (
+                        <>
+                          <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
+                          Generating…
+                        </>
+                      ) : (
+                        <>
+                          <Wand2Icon className="mr-1.5 size-3.5" />
+                          {activeTweaks.length > 0
+                            ? "Regenerate tweaks"
+                            : "Generate AI tweaks"}
+                        </>
+                      )}
+                    </Button>
+                    {activeTweaks.length > 0 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={
+                          applyingTweaks || checkedTweakIds.length === 0
+                        }
+                        onClick={handleApplySelectedTweaks}
+                      >
+                        {applyingTweaks && (
+                          <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
+                        )}
+                        Create tailored version ({checkedTweakIds.length})
+                      </Button>
+                    )}
+                  </div>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={checkedTweaks.length === 0}
-                  onClick={handleGenerateTailored}
-                  className="h-7 cursor-pointer rounded-sm bg-primary px-3 font-mono text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  Generate ({checkedTweaks.length})
-                </button>
+                {activeTweaks.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-muted-foreground">
+                    Click <strong className="text-foreground">Generate AI tweaks</strong> to compare{" "}
+                    <strong className="text-foreground">{activeBaseVariant?.name}</strong>{" "}
+                    against {selectedRole.company}&apos;s job description and your active Context Bank.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-border">
+                    {activeTweaks.map((tweak) => {
+                      const checked = checkedTweakIds.includes(tweak.id);
+                      const expanded = expandedTweakId === tweak.id;
+                      return (
+                        <div key={tweak.id} className="p-4 space-y-2.5">
+                          <div className="flex items-start justify-between gap-3">
+                            <label className="flex items-start gap-2.5 cursor-pointer flex-1">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  setCheckedTweakIds((prev) =>
+                                    e.target.checked
+                                      ? [...prev, tweak.id]
+                                      : prev.filter((id) => id !== tweak.id)
+                                  );
+                                }}
+                                className="mt-1 rounded border-border"
+                              />
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-xs font-semibold text-foreground">
+                                    {tweak.title}
+                                  </span>
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[10px]"
+                                  >
+                                    {tweak.sectionLabel}
+                                  </Badge>
+                                  <Badge
+                                    variant="secondary"
+                                    className="font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
+                                  >
+                                    +{tweak.scoreLift}%
+                                  </Badge>
+                                </div>
+                                <p className="text-[11px] text-muted-foreground">
+                                  {tweak.rationale}
+                                </p>
+                                <p className="text-[11px] text-primary">
+                                  Grounded in: {tweak.groundedIn}
+                                </p>
+                              </div>
+                            </label>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              onClick={() =>
+                                setExpandedTweakId(expanded ? null : tweak.id)
+                              }
+                            >
+                              {expanded ? "Hide diff" : "View diff"}
+                            </Button>
+                          </div>
+
+                          {expanded && (
+                            <div className="grid grid-cols-1 gap-2.5 pl-6 sm:grid-cols-2 text-xs">
+                              <div className="rounded-md border border-border bg-muted/30 p-2.5">
+                                <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground mb-1">
+                                  Before
+                                </p>
+                                <p className="text-muted-foreground whitespace-pre-wrap">
+                                  {tweak.before}
+                                </p>
+                              </div>
+                              <div className="rounded-md border border-emerald-500/30 bg-emerald-500/5 p-2.5">
+                                <p className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300 mb-1">
+                                  Proposed (Truthful)
+                                </p>
+                                <p className="text-foreground whitespace-pre-wrap">
+                                  {tweak.after}
+                                </p>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: CONTEXT BANK (Unified candidate_context_notes) */}
+      {activeTab === "context" && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setContextFilter("all")}
+                className={cn(
+                  "cursor-pointer rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                  contextFilter === "all"
+                    ? "border-primary bg-primary/10 text-foreground"
+                    : "border-border text-muted-foreground hover:text-foreground"
+                )}
+              >
+                All ({contextItems.length})
+              </button>
+              {CONTEXT_CATEGORIES.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setContextFilter(cat)}
+                  className={cn(
+                    "cursor-pointer rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                    contextFilter === cat
+                      ? "border-primary bg-primary/10 text-foreground"
+                      : "border-border text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  {CONTEXT_CATEGORY_META[cat].shortLabel}
+                </button>
+              ))}
             </div>
 
-            {justGenerated ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-primary/30 pb-2.5 text-xs">
-                <span className="text-foreground">
-                  Saved{" "}
-                  <strong className="font-medium text-primary">
-                    {justGenerated.name}
-                  </strong>{" "}
-                  ({justGenerated.version}) to your variants.
-                </span>
-                <div className="flex items-center gap-4">
-                  <Link
-                    href={bagchaseHref.coverLetters({
-                      job: resolveCoverLetterJobParam(selectedRole),
-                    })}
-                    className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground transition-colors hover:text-primary"
-                  >
-                    Write cover letter →
-                  </Link>
-                  <button
-                    type="button"
-                    onClick={() => setInspectingVariantId(justGenerated.id)}
-                    className="cursor-pointer font-mono text-[11px] uppercase tracking-wider text-primary hover:underline"
-                  >
-                    Open
-                  </button>
-                </div>
-              </div>
-            ) : null}
+            <div className="flex items-center gap-2">
+              <Link
+                href="/config?section=context"
+                className="text-xs text-muted-foreground hover:text-foreground underline underline-offset-2"
+              >
+                Synced with Config →
+              </Link>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setAddingContext((v) => !v)}
+              >
+                <PlusIcon className="mr-1.5 size-3.5" />
+                Add note
+              </Button>
+            </div>
+          </div>
 
-            {/* Compact, calm 2-column hairline Strengths & Gaps strip */}
-            <div className="rounded-[0.15rem] border border-border/60 px-4 py-3.5">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-border/50 pb-2.5">
-                <span className="font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
-                  Strengths &amp; Gaps
-                </span>
-                <div className="flex items-center gap-2.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-                  <span>
-                    Technical{" "}
-                    <strong className="font-medium text-foreground">
-                      {activeEntry.evaluation.technicalScore}%
-                    </strong>
-                  </span>
-                  <span className="opacity-35">·</span>
-                  <span>
-                    Scope{" "}
-                    <strong className="font-medium text-foreground">
-                      {activeEntry.evaluation.scopeScore}%
-                    </strong>
-                  </span>
-                  <span className="opacity-35">·</span>
-                  <span>
-                    Context{" "}
-                    <strong className="font-medium text-foreground">
-                      {activeEntry.evaluation.contextScore}%
-                    </strong>
-                  </span>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 md:gap-6">
-                <div className="space-y-1.5">
-                  <span className="block font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground/80">
-                    Strengths
-                  </span>
-                  <ul className="space-y-1.5">
-                    {activeEntry.evaluation.strengths.slice(0, 3).map((item) => (
-                      <li
-                        key={item.id}
-                        className="flex items-start gap-2 text-xs leading-relaxed text-foreground/90"
-                      >
-                        <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-primary" />
-                        <span>{item.title}</span>
-                      </li>
+          {addingContext && (
+            <form
+              onSubmit={handleCreateContextNote}
+              className="rounded-xl border border-border bg-card p-4 space-y-3"
+            >
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <Select
+                  value={newCtxCategory}
+                  onValueChange={(v) =>
+                    v && setNewCtxCategory(v as ContextCategory)
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue>
+                      {CONTEXT_CATEGORY_META[newCtxCategory].label}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {CONTEXT_CATEGORIES.map((cat) => (
+                      <SelectItem key={cat} value={cat}>
+                        {CONTEXT_CATEGORY_META[cat].label}
+                      </SelectItem>
                     ))}
-                  </ul>
-                </div>
-
-                <div className="space-y-1.5 md:border-l md:border-border/50 md:pl-6">
-                  <span className="block font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground/80">
-                    Gaps
-                  </span>
-                  {activeEntry.evaluation.gaps.length === 0 ? (
-                    <p className="text-xs text-muted-foreground">
-                      No critical gaps detected for this role.
-                    </p>
-                  ) : (
-                    <ul className="space-y-1.5">
-                      {activeEntry.evaluation.gaps.slice(0, 3).map((item) => (
-                        <li
-                          key={item.id}
-                          className="flex items-start gap-2 text-xs leading-relaxed text-muted-foreground"
-                        >
-                          <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-amber-500/80" />
-                          <span>{item.title}</span>
-                        </li>
-                      ))}
-                    </ul>
+                  </SelectContent>
+                </Select>
+                <Input
+                  className="sm:col-span-2"
+                  placeholder="Title (e.g. Managed quarterly Board of Directors meetings)"
+                  value={newCtxTitle}
+                  onChange={(e) => setNewCtxTitle(e.target.value)}
+                  required
+                />
+              </div>
+              <Textarea
+                rows={2}
+                placeholder="Verified facts, metrics, tools, or constraints…"
+                value={newCtxDetail}
+                onChange={(e) => setNewCtxDetail(e.target.value)}
+              />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 items-center">
+                <Input
+                  placeholder="Tags (comma-separated)"
+                  value={newCtxTags}
+                  onChange={(e) => setNewCtxTags(e.target.value)}
+                />
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <span>Weight:</span>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={4}
+                    className="w-16"
+                    value={newCtxWeight}
+                    onChange={(e) => setNewCtxWeight(Number(e.target.value) || 2)}
+                  />
+                  {newCtxCategory === "dealbreakers" && (
+                    <Select
+                      value={newCtxSeverity}
+                      onValueChange={(v) =>
+                        v && setNewCtxSeverity(v as "hard" | "soft")
+                      }
+                    >
+                      <SelectTrigger className="w-24">
+                        <SelectValue>{newCtxSeverity}</SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="hard">Hard</SelectItem>
+                        <SelectItem value="soft">Soft</SelectItem>
+                      </SelectContent>
+                    </Select>
                   )}
                 </div>
+                <div className="flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setAddingContext(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button type="submit" size="sm" disabled={savingCtx}>
+                    {savingCtx && (
+                      <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
+                    )}
+                    Save note
+                  </Button>
+                </div>
               </div>
-            </div>
+            </form>
+          )}
 
-            {/* Clean expandable checklist of tweaks */}
-            <Table className="text-[13px]">
-              <TableHeader className="[&_tr]:border-border/60 [&_th]:h-10 [&_th]:px-0 [&_th]:font-mono [&_th]:text-[10px] [&_th]:font-medium [&_th]:uppercase [&_th]:tracking-widest [&_th]:text-muted-foreground/80">
-                <TableRow className="hover:bg-transparent">
-                  <TableHead className="w-8" aria-label="Include" />
-                  <TableHead>
-                    <div className="flex items-center gap-3">
-                      <span>Suggested edit</span>
-                      <span className="inline-flex items-center gap-2 font-mono text-[10px] font-normal tracking-wider">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCheckedByRole((prev) => ({
-                              ...prev,
-                              [selectedRole.id]: selectedRole.tweaks.map(
-                                (tw) => tw.id
-                              ),
-                            }))
-                          }
-                          className="cursor-pointer text-muted-foreground/80 transition-colors hover:text-primary"
-                        >
-                          Select all
-                        </button>
-                        <span className="opacity-35">·</span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCheckedByRole((prev) => ({
-                              ...prev,
-                              [selectedRole.id]: [],
-                            }))
-                          }
-                          className="cursor-pointer text-muted-foreground/80 transition-colors hover:text-foreground"
-                        >
-                          Clear
-                        </button>
-                      </span>
-                    </div>
-                  </TableHead>
-                  <TableHead className="w-32 pl-4">Section</TableHead>
-                  <TableHead className="w-16 text-right">Lift</TableHead>
-                  <TableHead className="w-14 text-right" aria-label="Diff" />
+          <div className="rounded-xl border border-border bg-card overflow-hidden">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-16">Active</TableHead>
+                  <TableHead>Context Note</TableHead>
+                  <TableHead className="w-32">Category</TableHead>
+                  <TableHead className="w-20 text-right">Weight</TableHead>
+                  <TableHead className="w-14" />
                 </TableRow>
               </TableHeader>
-              <TableBody className="[&_tr]:border-border/50">
-                {selectedRole.tweaks.map((tw) => {
-                  const checked = checkedIds.includes(tw.id);
-                  const expanded = expandedTweakId === tw.id;
-                  return (
-                    <React.Fragment key={tw.id}>
-                      <TableRow className="hover:bg-muted/25 [&>td]:py-4">
-                        <TableCell className="px-0">
-                          <button
-                            type="button"
-                            role="checkbox"
-                            aria-checked={checked}
-                            aria-label={`Include ${tw.title}`}
-                            onClick={() => handleToggleTweak(tw.id)}
-                            className={cn(
-                              "flex size-3.5 cursor-pointer items-center justify-center rounded-[3px] border transition-colors",
-                              checked
-                                ? "border-primary bg-primary text-primary-foreground"
-                                : "border-input bg-transparent hover:border-primary"
-                            )}
-                          >
-                            {checked ? (
-                              <CheckIcon className="size-2.5 stroke-[2.75]" />
-                            ) : null}
-                          </button>
-                        </TableCell>
-
-                        <TableCell className="px-0">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedTweakId(expanded ? null : tw.id)
-                            }
-                            className="cursor-pointer text-left font-medium text-foreground/95 hover:text-foreground"
-                          >
-                            {tw.title}
-                          </button>
-                        </TableCell>
-
-                        <TableCell className="pl-4 pr-0 font-mono text-[11px] text-muted-foreground">
-                          {tw.sectionLabel}
-                        </TableCell>
-
-                        <TableCell className="px-0 text-right font-mono text-xs tabular-nums text-primary">
-                          +{tw.scoreLift}%
-                        </TableCell>
-
-                        <TableCell className="px-0 text-right">
-                          <button
-                            type="button"
-                            aria-label={expanded ? "Hide diff" : "Preview diff"}
-                            onClick={() =>
-                              setExpandedTweakId(expanded ? null : tw.id)
-                            }
-                            className="inline-flex cursor-pointer items-center gap-0.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
-                          >
-                            Diff
-                            <ChevronDownIcon
-                              className={cn(
-                                "size-3 transition-transform",
-                                expanded && "rotate-180"
-                              )}
-                            />
-                          </button>
-                        </TableCell>
-                      </TableRow>
-
-                      {expanded ? (
-                        <TableRow className="hover:bg-transparent">
-                          <TableCell />
-                          <TableCell colSpan={4} className="px-0 pt-0 pb-4">
-                            <div className="space-y-2 border-l-2 border-primary/40 pl-3.5 text-xs leading-relaxed">
-                              <p className="text-muted-foreground line-through decoration-muted-foreground/50">
-                                {tw.before}
-                              </p>
-                              <p className="text-foreground">{tw.after}</p>
-                            </div>
-                          </TableCell>
-                        </TableRow>
-                      ) : null}
-                    </React.Fragment>
-                  );
-                })}
+              <TableBody>
+                {filteredContextItems.length === 0 ? (
+                  <TableRow>
+                    <TableCell
+                      colSpan={5}
+                      className="py-8 text-center text-xs text-muted-foreground"
+                    >
+                      No context notes in this category yet.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  filteredContextItems.map((item) => (
+                    <TableRow key={item.id}>
+                      <TableCell>
+                        <Switch
+                          checked={item.active}
+                          onCheckedChange={() => handleToggleContext(item)}
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <p className="text-xs font-medium text-foreground">
+                          {item.title}
+                        </p>
+                        {item.detail && (
+                          <p className="text-[11px] text-muted-foreground mt-0.5">
+                            {item.detail}
+                          </p>
+                        )}
+                        {item.tags.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1.5">
+                            {item.tags.map((tag) => (
+                              <Badge
+                                key={tag}
+                                variant="secondary"
+                                className="text-[10px]"
+                              >
+                                {tag}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="outline" className="text-[10px]">
+                          {CONTEXT_CATEGORY_META[item.category].shortLabel}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-xs text-muted-foreground">
+                        {item.impactWeight}/4
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          onClick={() => handleDeleteContextNote(item.id)}
+                          aria-label="Delete context note"
+                        >
+                          <Trash2Icon className="size-3.5 text-muted-foreground" />
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
               </TableBody>
             </Table>
           </div>
-        )}
+        </div>
+      )}
 
-        {/* CONTEXT TAB */}
-        {activeTab === "context" && (
-          <Table className="text-[13px]">
-            <TableHeader className="[&_tr]:border-border/60 [&_th]:h-10 [&_th]:px-0 [&_th]:font-mono [&_th]:text-[10px] [&_th]:font-medium [&_th]:uppercase [&_th]:tracking-widest [&_th]:text-muted-foreground/80">
-              <TableRow className="hover:bg-transparent">
-                <TableHead className="w-12" aria-label="Active" />
-                <TableHead>Context</TableHead>
-                <TableHead className="w-28 text-right">Type</TableHead>
-                <TableHead className="w-8 text-right" aria-label="Remove" />
-              </TableRow>
-            </TableHeader>
-            <TableBody className="[&_tr]:border-border/50">
-              {addingContext ? (
-                <TableRow className="hover:bg-transparent">
-                  <TableCell colSpan={4} className="px-0 py-3">
-                    <form
-                      onSubmit={handleAddContext}
-                      className="flex flex-wrap items-center gap-3"
-                    >
-                      <input
-                        autoFocus
-                        type="text"
-                        value={draftCtxTitle}
-                        onChange={(e) => setDraftCtxTitle(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape") setAddingContext(false);
-                        }}
-                        placeholder="Title (e.g. Prefer remote-first teams)"
-                        className="h-7 min-w-44 flex-1 bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        value={draftCtxDetail}
-                        onChange={(e) => setDraftCtxDetail(e.target.value)}
-                        placeholder="Short note (optional)"
-                        className="h-7 min-w-48 flex-1 bg-transparent text-xs text-muted-foreground placeholder:text-muted-foreground/60 focus:outline-none"
-                      />
-                      <Select
-                        value={draftCtxCategory}
-                        onValueChange={(v) => {
-                          if (v) setDraftCtxCategory(v as ContextCategory);
-                        }}
-                      >
-                        <SelectTrigger size="sm" className="w-28 text-xs">
-                          <span className="capitalize">{draftCtxCategory}</span>
-                        </SelectTrigger>
-                        <SelectContent align="end">
-                          {CONTEXT_CATEGORIES.map((cat) => (
-                            <SelectItem key={cat} value={cat}>
-                              <span className="capitalize">{cat}</span>
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <button
-                        type="submit"
-                        disabled={!draftCtxTitle.trim()}
-                        className="cursor-pointer font-mono text-[11px] font-medium uppercase tracking-wider text-primary hover:underline disabled:opacity-40"
-                      >
-                        Save
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setAddingContext(false)}
-                        className="cursor-pointer font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
-                      >
-                        Cancel
-                      </button>
-                    </form>
-                  </TableCell>
-                </TableRow>
-              ) : null}
-
-              {visibleContextItems.length === 0 ? (
-                <TableRow className="hover:bg-transparent">
-                  <TableCell
-                    colSpan={4}
-                    className="h-20 text-center text-xs text-muted-foreground"
-                  >
-                    No context items in this category.
-                  </TableCell>
-                </TableRow>
-              ) : (
-                visibleContextItems.map((item) => {
-                  const isEditing = editingCtxId === item.id;
-                  return (
-                    <TableRow
-                      key={item.id}
-                      className={cn(
-                        "group hover:bg-muted/25 [&>td]:py-4",
-                        !item.active && !isEditing && "opacity-55"
-                      )}
-                    >
-                      {isEditing ? (
-                        <TableCell colSpan={4} className="px-0 py-3">
-                          <form
-                            onSubmit={handleSaveContextEdit}
-                            className="flex flex-wrap items-center gap-3"
-                          >
-                            <input
-                              autoFocus
-                              type="text"
-                              value={editCtxTitle}
-                              onChange={(e) => setEditCtxTitle(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Escape") setEditingCtxId(null);
-                              }}
-                              aria-label="Edit context title"
-                              className="h-7 min-w-44 flex-1 border-b border-primary/40 bg-transparent text-[13px] font-medium text-foreground focus:outline-none"
-                            />
-                            <input
-                              type="text"
-                              value={editCtxDetail}
-                              onChange={(e) => setEditCtxDetail(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Escape") setEditingCtxId(null);
-                              }}
-                              aria-label="Edit context detail"
-                              className="h-7 min-w-52 flex-1 border-b border-border/60 bg-transparent text-xs text-muted-foreground focus:border-primary/40 focus:text-foreground focus:outline-none"
-                            />
-                            <Select
-                              value={editCtxCategory}
-                              onValueChange={(v) => {
-                                if (v) setEditCtxCategory(v as ContextCategory);
-                              }}
-                            >
-                              <SelectTrigger size="sm" className="w-28 text-xs">
-                                <span className="capitalize">
-                                  {editCtxCategory}
-                                </span>
-                              </SelectTrigger>
-                              <SelectContent align="end">
-                                {CONTEXT_CATEGORIES.map((cat) => (
-                                  <SelectItem key={cat} value={cat}>
-                                    <span className="capitalize">{cat}</span>
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                            <button
-                              type="submit"
-                              disabled={!editCtxTitle.trim()}
-                              className="cursor-pointer font-mono text-[11px] font-medium uppercase tracking-wider text-primary hover:underline disabled:opacity-40"
-                            >
-                              Save
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setEditingCtxId(null)}
-                              className="cursor-pointer font-mono text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
-                            >
-                              Cancel
-                            </button>
-                          </form>
-                        </TableCell>
-                      ) : (
-                        <>
-                          <TableCell className="px-0">
-                            <Switch
-                              checked={item.active}
-                              onCheckedChange={(checked) =>
-                                setContextItems((prev) =>
-                                  prev.map((c) =>
-                                    c.id === item.id
-                                      ? { ...c, active: checked }
-                                      : c
-                                  )
-                                )
-                              }
-                              aria-label={`Toggle ${item.title}`}
-                            />
-                          </TableCell>
-                          <TableCell className="max-w-0 truncate px-0">
-                            <button
-                              type="button"
-                              onClick={() => startEditingContext(item)}
-                              title="Click to edit"
-                              className="flex w-full cursor-pointer flex-col gap-0.5 text-left"
-                            >
-                              <span className="truncate font-medium text-foreground transition-colors hover:text-primary">
-                                {item.title}
-                              </span>
-                              <span className="truncate text-xs text-muted-foreground">
-                                {item.detail}
-                              </span>
-                            </button>
-                          </TableCell>
-                          <TableCell
-                            className={cn(
-                              "px-0 text-right font-mono text-[10px] uppercase tracking-wider",
-                              item.category === "dealbreakers"
-                                ? "text-destructive"
-                                : "text-muted-foreground"
-                            )}
-                          >
-                            {item.category}
-                          </TableCell>
-                          <TableCell className="px-0 text-right">
-                            <button
-                              type="button"
-                              aria-label={`Remove ${item.title}`}
-                              onClick={() =>
-                                setContextItems((prev) =>
-                                  prev.filter((c) => c.id !== item.id)
-                                )
-                              }
-                              className="cursor-pointer text-muted-foreground/50 opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
-                            >
-                              <XIcon className="size-3.5" />
-                            </button>
-                          </TableCell>
-                        </>
-                      )}
-                    </TableRow>
-                  );
-                })
-              )}
-            </TableBody>
-          </Table>
-        )}
-      </div>
-
+      {/* New / Upload Resume Dialog */}
       <NewResumeDialog
-        open={newResumeOpen}
-        onOpenChange={setNewResumeOpen}
+        open={newDialogOpen}
+        onOpenChange={setNewDialogOpen}
+        profile={profile}
+        existingArchetypes={existingArchetypes}
+        configured={configured}
+        authenticated={authenticated}
         onCreate={(created) => {
           setVariants((prev) => [created, ...prev]);
-          setInspectingVariantId(created.id);
+          setSelectedBaseVariantId(created.id);
+          setNotice(`Saved resume variant "${created.name}".`);
         }}
+      />
+
+      {/* Reusable AI Browser Application Prompt Drawer */}
+      <BrowserPromptDrawer
+        open={browserDrawerOpen}
+        onOpenChange={setBrowserDrawerOpen}
+        opportunityId={selectedRole?.opportunityId ?? null}
+        discoveredJobId={selectedRole?.discoveredJobId ?? null}
+        sourceUrl={selectedRole?.jobUrl ?? ""}
+        company={selectedRole?.company ?? ""}
+        role={selectedRole?.title ?? ""}
+        resumeVariantId={
+          browserDrawerVariantId ??
+          justTailoredVariant?.id ??
+          activeBaseVariant?.id ??
+          null
+        }
+        candidateName={profile.fullName}
+        candidateEmail={profile.replyToEmail}
+        resumeOptions={browserResumeOptions}
+        targetOptions={browserTargetOptions}
+        configured={configured}
+        authenticated={authenticated}
       />
     </div>
   );

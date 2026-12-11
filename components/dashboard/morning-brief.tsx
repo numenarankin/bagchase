@@ -1,14 +1,12 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { DashboardSnapshot } from "@/lib/dashboard/data";
+import Link from "next/link";
+import { AlertTriangleIcon } from "lucide-react";
+import type { BriefSegment, MorningBriefPayload } from "@/lib/dashboard/types";
+import { cn } from "@/lib/utils";
 
 const MIN_REVEAL_CPS = 360;
-
-interface TextSegment {
-  text: string;
-  strong?: boolean;
-}
 
 function getGreetingForHour(hour: number): string {
   if (hour < 12) return "Good morning.";
@@ -45,12 +43,43 @@ function usePrefersReducedMotion(): boolean {
   );
 }
 
-function renderRevealedSegments(segments: TextSegment[], visibleChars: number) {
+function formatGeneratedTime(iso: string | null, timezone: string): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      hour: "numeric",
+      minute: "2-digit",
+      timeZone: timezone,
+    }).format(d);
+  } catch {
+    return null;
+  }
+}
+
+function renderRevealedSegments(segments: BriefSegment[], visibleChars: number) {
   let remaining = visibleChars;
   return segments.map((seg, i) => {
     if (remaining <= 0) return null;
     const slice = seg.text.slice(0, remaining);
     remaining -= slice.length;
+
+    if (seg.href) {
+      return (
+        <Link
+          key={i}
+          href={seg.href}
+          className={cn(
+            "transition-colors hover:text-primary hover:underline underline-offset-4",
+            seg.strong ? "font-medium text-foreground" : "text-muted-foreground"
+          )}
+        >
+          {slice}
+        </Link>
+      );
+    }
+
     if (seg.strong) {
       return (
         <strong key={i} className="font-medium text-foreground">
@@ -58,42 +87,25 @@ function renderRevealedSegments(segments: TextSegment[], visibleChars: number) {
         </strong>
       );
     }
+
     return <span key={i}>{slice}</span>;
   });
 }
 
 export function MorningBrief({
-  summary,
+  brief,
+  timezone,
 }: {
-  summary: DashboardSnapshot["briefSummary"];
+  brief: MorningBriefPayload;
+  timezone: string;
 }) {
   const greeting = useLocalGreeting();
   const prefersReducedMotion = usePrefersReducedMotion();
 
-  const bodySegments = useMemo<TextSegment[]>(() => {
-    const companiesText =
-      summary.repliedCompanies.length >= 2
-        ? `${summary.repliedCompanies[0]} and ${summary.repliedCompanies[1]}`
-        : summary.repliedCompanies[0] ?? "Stripe";
-    const rolesWord = summary.discoveredCount === 1 ? "role" : "roles";
-
-    return [
-      { text: "You have " },
-      { text: `${summary.activeCount} active opportunities`, strong: true },
-      { text: " moving through your pipeline, including " },
-      { text: `${summary.interviewCount} active interviews`, strong: true },
-      { text: ` and ${summary.followUpsDue} follow-ups due within 48 hours. ` },
-      { text: companiesText, strong: true },
-      {
-        text: ` both replied in Gmail today, while ${summary.warmPathsTotal} warm LinkedIn paths remain open across your top-matched roles (${summary.avgMatchTop}% avg match). Your agent also surfaced ${summary.discoveredCount} new ${rolesWord} overnight, and your weekly application target sits at `,
-      },
-      {
-        text: `${summary.weeklyAppsDone} of ${summary.weeklyAppsTarget}`,
-        strong: true,
-      },
-      { text: " on pace for Friday." },
-    ];
-  }, [summary]);
+  const bodySegments = useMemo<BriefSegment[]>(
+    () => brief.segments,
+    [brief.segments]
+  );
 
   const totalBodyChars = useMemo(
     () => bodySegments.reduce((acc, s) => acc + s.text.length, 0),
@@ -128,15 +140,92 @@ export function MorningBrief({
   }, [totalBodyChars, prefersReducedMotion]);
 
   const visibleChars = prefersReducedMotion ? totalBodyChars : revealed;
+  const generatedLabel = formatGeneratedTime(brief.generatedAt, timezone);
+
+  const signalChips = [
+    brief.metrics.overnightMatchesCount > 0
+      ? {
+          label: `${brief.metrics.overnightMatchesCount} overnight ${brief.metrics.overnightMatchesCount === 1 ? "match" : "matches"}`,
+          href: "/jobs",
+          accent: true,
+        }
+      : null,
+    brief.metrics.draftsReadyCount > 0
+      ? {
+          label: `${brief.metrics.draftsReadyCount} outbound ${brief.metrics.draftsReadyCount === 1 ? "draft" : "drafts"} ready`,
+          href: "/inbox?view=outbound-queue",
+          accent: true,
+        }
+      : null,
+    brief.metrics.repliesWaitingCount > 0
+      ? {
+          label: `${brief.metrics.repliesWaitingCount} ${brief.metrics.repliesWaitingCount === 1 ? "reply" : "replies"} waiting`,
+          href: "/inbox",
+          accent: true,
+        }
+      : null,
+    brief.metrics.followUpsDue > 0
+      ? {
+          label: `${brief.metrics.followUpsDue} ${brief.metrics.followUpsDue === 1 ? "follow-up" : "follow-ups"} due`,
+          href: "/pipeline",
+          accent: false,
+        }
+      : null,
+  ].filter(Boolean) as Array<{ label: string; href: string; accent: boolean }>;
 
   return (
     <div className="max-w-4xl pt-2">
-      <h1 className="font-heading text-xl font-semibold tracking-tight text-foreground">
-        {greeting}
-      </h1>
+      {brief.gmailStatus === "reauth_required" ? (
+        <div
+          role="status"
+          className="mb-3 inline-flex flex-wrap items-center gap-2 rounded-[0.15rem] border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-foreground"
+        >
+          <AlertTriangleIcon className="size-3.5 shrink-0 text-amber-400" />
+          <span className="text-muted-foreground">
+            Gmail sync needs reconnection to keep reply tracking active.
+          </span>
+          <Link
+            href="/settings?tab=gmail"
+            className="font-mono text-[10px] font-medium uppercase tracking-wider text-primary hover:underline"
+          >
+            Reconnect Gmail →
+          </Link>
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap items-baseline gap-3">
+        <h1 className="font-heading text-xl font-semibold tracking-tight text-foreground">
+          {greeting}
+        </h1>
+        {generatedLabel ? (
+          <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground/75">
+            Brief · {generatedLabel}
+          </span>
+        ) : null}
+      </div>
+
       <p className="mt-2 min-h-12 text-sm leading-relaxed text-muted-foreground">
         {renderRevealedSegments(bodySegments, visibleChars)}
       </p>
+
+      {signalChips.length > 0 ? (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {signalChips.map((chip) => (
+            <Link
+              key={chip.label}
+              href={chip.href}
+              className={cn(
+                "inline-flex items-center rounded-[0.15rem] border px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider transition-colors",
+                chip.accent
+                  ? "border-primary/40 bg-primary/5 text-primary hover:bg-primary/10"
+                  : "border-border/70 text-muted-foreground hover:border-border hover:text-foreground"
+              )}
+            >
+              {chip.label}
+            </Link>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }

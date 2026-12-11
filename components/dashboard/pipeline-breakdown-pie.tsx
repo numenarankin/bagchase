@@ -12,18 +12,23 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { bagchaseHref } from "@/lib/bagchase/canonical";
-import type { OpportunityRow, TrackSummaryRow } from "@/lib/dashboard/data";
+import {
+  formatConnectionTierLabel,
+  formatWorkModeLabel,
+  type OpportunityRow,
+  type TrackSummaryRow,
+} from "@/lib/dashboard/data";
 import { cn } from "@/lib/utils";
 
-type Breakdown = "stage" | "remoteStatus" | "track";
+type Breakdown = "stage" | "workMode" | "track" | "connectionTier";
 
 const BREAKDOWNS: { value: Breakdown; label: string }[] = [
   { value: "stage", label: "By stage" },
-  { value: "remoteStatus", label: "By work mode" },
+  { value: "workMode", label: "By work mode" },
   { value: "track", label: "By track" },
+  { value: "connectionTier", label: "By connection tier" },
 ];
 
-// Restrained emerald-to-graphite tonal ramp
 const TONAL_PALETTE = [
   "#059669",
   "#10b981",
@@ -96,17 +101,39 @@ export function PipelineBreakdownPie({
     BREAKDOWNS.find((b) => b.value === breakdown)?.label ?? "";
 
   const slices = useMemo(() => {
-    const grouped = new Map<string, number>();
+    const grouped = new Map<string, { name: string; value: number; href: string }>();
+
     for (const opp of opportunities) {
-      const key =
-        breakdown === "track"
-          ? trackNameMap[opp.trackKey] ?? opp.trackKey
-          : opp[breakdown];
-      grouped.set(key, (grouped.get(key) ?? 0) + 1);
+      let name: string;
+      let href: string;
+
+      if (breakdown === "stage") {
+        name = opp.stage;
+        href = `/pipeline?stage=${encodeURIComponent(opp.stage)}`;
+      } else if (breakdown === "track") {
+        name = trackNameMap[opp.trackKey] ?? opp.trackKey;
+        href = `/pipeline?track=${encodeURIComponent(opp.trackKey)}`;
+      } else if (breakdown === "workMode") {
+        name = formatWorkModeLabel(opp.remoteVerification, opp.remoteStatus);
+        href = `/pipeline?workMode=${encodeURIComponent(
+          opp.remoteVerification !== "unclear"
+            ? opp.remoteVerification
+            : opp.remoteStatus.toLowerCase()
+        )}`;
+      } else {
+        name = formatConnectionTierLabel(opp.bestConnectionTier);
+        href = `/pipeline?tier=${encodeURIComponent(opp.bestConnectionTier)}`;
+      }
+
+      const existing = grouped.get(name);
+      if (existing) {
+        existing.value += 1;
+      } else {
+        grouped.set(name, { name, value: 1, href });
+      }
     }
 
-    return [...grouped.entries()]
-      .map(([name, value]) => ({ name, value }))
+    return [...grouped.values()]
       .sort((a, b) => b.value - a.value)
       .map((s, idx) => ({
         ...s,
@@ -155,7 +182,7 @@ export function PipelineBreakdownPie({
             {breakdownLabel}
             <ChevronDownIcon className="size-3 opacity-70" />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="min-w-36">
+          <DropdownMenuContent align="end" className="min-w-40">
             <DropdownMenuRadioGroup
               value={breakdown}
               onValueChange={(value) => setBreakdown(value as Breakdown)}
@@ -174,96 +201,121 @@ export function PipelineBreakdownPie({
         </DropdownMenu>
       </div>
 
-      <div className="flex flex-1 flex-col items-center justify-center gap-3">
-        <svg
-          viewBox="0 0 220 220"
-          className="h-[196px] w-[196px] overflow-visible"
-          onPointerLeave={() => setHoveredName(null)}
-        >
-          {arcs.map((arc) => {
-            const isHovered = hoveredName === arc.name;
-            const isDimmed = hoveredName !== null && !isHovered;
-            return (
-              <path
-                key={arc.name}
-                d={donutArcPath(
-                  110,
-                  110,
-                  68,
-                  isHovered ? 88 : 84,
-                  arc.startDeg,
-                  arc.endDeg
-                )}
-                fill={arc.color}
-                opacity={isDimmed ? 0.3 : 1}
-                role="button"
-                tabIndex={0}
-                aria-label={`${arc.name}: ${arc.value} (${arc.pct}%) — view in Pipeline`}
-                className="cursor-pointer outline-none transition-all duration-150"
-                onPointerEnter={() => setHoveredName(arc.name)}
-                onClick={() => router.push(pipelineHref)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    router.push(pipelineHref);
-                  }
-                }}
-              />
-            );
-          })}
-
-          <g pointerEvents="none">
-            <text
-              x="110"
-              y="107"
-              textAnchor="middle"
-              fill="var(--foreground)"
-              fontSize={20}
-              fontWeight={500}
-              className="tabular-nums"
-            >
-              {hovered ? hovered.value : total}
-            </text>
-            <text
-              x="110"
-              y="124"
-              textAnchor="middle"
-              fill="var(--muted-foreground)"
-              fontSize={10}
-              className="font-mono uppercase tracking-wider"
-            >
-              {hovered ? `${hovered.name} · ${hovered.pct}%` : "Total"}
-            </text>
-          </g>
-        </svg>
-
-        <div className="flex flex-wrap items-center justify-center gap-x-3.5 gap-y-1">
-          {arcs.map((arc) => (
-            <button
-              key={arc.name}
-              type="button"
-              onClick={() => router.push(pipelineHref)}
-              onPointerEnter={() => setHoveredName(arc.name)}
-              onPointerLeave={() => setHoveredName(null)}
-              className={cn(
-                "inline-flex cursor-pointer items-center gap-1.5 text-[11px] transition-opacity",
-                hoveredName && hoveredName !== arc.name
-                  ? "opacity-40"
-                  : "opacity-100"
-              )}
-            >
-              <span
-                className="size-1.5 shrink-0 rounded-full"
-                style={{ backgroundColor: arc.color }}
-              />
-              <span className="text-muted-foreground">{arc.name}</span>
-              <span className="font-mono tabular-nums text-foreground/80">
-                {arc.value}
+      {total === 0 ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-2.5 py-8 text-center">
+          <div className="flex size-28 items-center justify-center rounded-full border-8 border-muted/50">
+            <div className="text-center">
+              <span className="block text-xl font-medium tabular-nums text-foreground">
+                0
               </span>
-            </button>
-          ))}
+              <span className="font-mono text-[9px] uppercase tracking-widest text-muted-foreground">
+                Active
+              </span>
+            </div>
+          </div>
+          <p className="max-w-[210px] text-xs text-muted-foreground">
+            Promote roles from Jobs or add an opportunity to start tracking your
+            pipeline.
+          </p>
+          <Link
+            href="/jobs"
+            className="font-mono text-[10px] font-medium uppercase tracking-widest text-primary hover:underline"
+          >
+            Browse Jobs →
+          </Link>
         </div>
-      </div>
+      ) : (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3">
+          <svg
+            viewBox="0 0 220 220"
+            className="h-[196px] w-[196px] overflow-visible"
+            onPointerLeave={() => setHoveredName(null)}
+          >
+            {arcs.map((arc) => {
+              const isHovered = hoveredName === arc.name;
+              const isDimmed = hoveredName !== null && !isHovered;
+              return (
+                <path
+                  key={arc.name}
+                  d={donutArcPath(
+                    110,
+                    110,
+                    68,
+                    isHovered ? 88 : 84,
+                    arc.startDeg,
+                    arc.endDeg
+                  )}
+                  fill={arc.color}
+                  opacity={isDimmed ? 0.3 : 1}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`${arc.name}: ${arc.value} (${arc.pct}%) — view in Pipeline`}
+                  className="cursor-pointer outline-none transition-all duration-150"
+                  onPointerEnter={() => setHoveredName(arc.name)}
+                  onClick={() => router.push(arc.href)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      router.push(arc.href);
+                    }
+                  }}
+                />
+              );
+            })}
+
+            <g pointerEvents="none">
+              <text
+                x="110"
+                y="107"
+                textAnchor="middle"
+                fill="var(--foreground)"
+                fontSize={20}
+                fontWeight={500}
+                className="tabular-nums"
+              >
+                {hovered ? hovered.value : total}
+              </text>
+              <text
+                x="110"
+                y="124"
+                textAnchor="middle"
+                fill="var(--muted-foreground)"
+                fontSize={10}
+                className="font-mono uppercase tracking-wider"
+              >
+                {hovered ? `${hovered.name} · ${hovered.pct}%` : "Total"}
+              </text>
+            </g>
+          </svg>
+
+          <div className="flex flex-wrap items-center justify-center gap-x-3.5 gap-y-1">
+            {arcs.map((arc) => (
+              <button
+                key={arc.name}
+                type="button"
+                onClick={() => router.push(arc.href)}
+                onPointerEnter={() => setHoveredName(arc.name)}
+                onPointerLeave={() => setHoveredName(null)}
+                className={cn(
+                  "inline-flex cursor-pointer items-center gap-1.5 text-[11px] transition-opacity",
+                  hoveredName && hoveredName !== arc.name
+                    ? "opacity-40"
+                    : "opacity-100"
+                )}
+              >
+                <span
+                  className="size-1.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: arc.color }}
+                />
+                <span className="text-muted-foreground">{arc.name}</span>
+                <span className="font-mono tabular-nums text-foreground/80">
+                  {arc.value}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

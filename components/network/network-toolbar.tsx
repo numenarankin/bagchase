@@ -9,7 +9,7 @@ import {
   SearchMd,
   XClose,
 } from "@untitledui/icons";
-import { cn } from "@/lib/utils";
+import { EnrichCompanyPopover } from "@/components/network/enrich-company-popover";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -24,30 +24,28 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import {
+  CONNECTION_TIERS,
+  formatRelativeTouchpoint,
   ROLE_CATEGORIES,
-  TARGET_COMPANIES,
-  type IntegrationSettings,
+  type ConnectionTier,
+  type NetworkContact,
+  type NetworkIntegrationHealth,
+  type NetworkOpportunityOption,
   type RoleCategory,
-  type TargetCompany,
 } from "@/lib/network/data";
+import { cn } from "@/lib/utils";
 
 export type NetworkViewMode = "graph" | "directory";
-export type CompanyFilter = "all" | TargetCompany;
-export type DegreeFilter = "all" | "1" | "2";
+export type CompanyFilter = "all" | string;
+export type TierFilter = "all" | ConnectionTier;
 export type RoleFilter = "all" | RoleCategory;
 
 export interface NetworkFilters {
   query: string;
   company: CompanyFilter;
-  degree: DegreeFilter;
+  tier: TierFilter;
   role: RoleFilter;
 }
-
-const DEGREE_OPTIONS: { value: DegreeFilter; label: string }[] = [
-  { value: "all", label: "All degrees" },
-  { value: "1", label: "1st degree" },
-  { value: "2", label: "2nd degree" },
-];
 
 function triggerClass(active: boolean) {
   return cn(
@@ -62,64 +60,92 @@ export function NetworkToolbar({
   filters,
   onFiltersChange,
   companies,
+  opportunities,
   viewMode,
   onViewModeChange,
-  settings,
-  syncedContactsCount,
-  lastSyncedLabel,
+  integrations,
   isSyncing,
   onSyncNow,
   onOpenIntegrations,
   onOpenAddContact,
+  onCompanyEnriched,
   searchInputRef,
   reducedMotion,
 }: {
   filters: NetworkFilters;
   onFiltersChange: (next: NetworkFilters) => void;
-  companies?: string[];
+  companies: string[];
+  opportunities: NetworkOpportunityOption[];
   viewMode: NetworkViewMode;
   onViewModeChange: (next: NetworkViewMode) => void;
-  settings: IntegrationSettings;
-  syncedContactsCount: number;
-  lastSyncedLabel: string;
+  integrations: NetworkIntegrationHealth;
   isSyncing: boolean;
   onSyncNow: () => void;
   onOpenIntegrations: () => void;
   onOpenAddContact: () => void;
+  onCompanyEnriched: (result: {
+    contacts: NetworkContact[];
+    company: string;
+    discoveredCount: number;
+    verifiedCount: number;
+    warnings: string[];
+  }) => void;
   searchInputRef: RefObject<HTMLInputElement | null>;
   reducedMotion: boolean;
 }) {
-  const companyOptions = companies && companies.length > 0 ? companies : TARGET_COMPANIES;
   const activeFilterCount =
     (filters.company !== "all" ? 1 : 0) +
-    (filters.degree !== "all" ? 1 : 0) +
+    (filters.tier !== "all" ? 1 : 0) +
     (filters.role !== "all" ? 1 : 0);
 
-  const anyConnected = settings.unipileConnected || settings.gtmConnected;
-  const bothConnected = settings.unipileConnected && settings.gtmConnected;
+  const connectedSourcesCount = [
+    integrations.linkedinCsv.status === "connected",
+    integrations.gmail.status === "connected",
+    integrations.exa.status === "connected",
+    integrations.hunter.status === "connected",
+  ].filter(Boolean).length;
+
+  const lastSyncedLabel = integrations.lastSyncedAt
+    ? formatRelativeTouchpoint(integrations.lastSyncedAt)
+    : "Never synced";
+
+  const tooltipSummary = [
+    `${integrations.linkedinCsv.contactCount.toLocaleString()} LinkedIn CSV`,
+    `${integrations.gmail.minedContactCount.toLocaleString()} Gmail`,
+    `Exa ${integrations.exa.status === "connected" ? "ready" : "off"}`,
+    `Hunter ${
+      integrations.hunter.mode === "composio"
+        ? "via Composio"
+        : integrations.hunter.status === "connected"
+          ? integrations.hunter.creditsRemaining !== null
+            ? `${integrations.hunter.creditsRemaining} credits`
+            : "ready"
+          : "off"
+    }`,
+    isSyncing ? "Syncing…" : `Last sync: ${lastSyncedLabel}`,
+  ].join(" · ");
 
   function clearFilters() {
     onFiltersChange({
       query: filters.query,
       company: "all",
-      degree: "all",
+      tier: "all",
       role: "all",
     });
   }
 
   const companyLabel =
     filters.company === "all" ? "Company" : filters.company;
-  const degreeLabel =
-    filters.degree === "all"
-      ? "Degree"
-      : filters.degree === "1"
-        ? "1st"
-        : "2nd";
+  const tierLabel =
+    filters.tier === "all"
+      ? "Tier"
+      : CONNECTION_TIERS.find((t) => t.value === filters.tier)?.shortLabel ??
+        "Tier";
   const roleLabel = filters.role === "all" ? "Role" : filters.role;
 
   return (
     <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-4 py-2 md:px-6">
-      {/* Left: Search + visible individual filter dropdowns */}
+      {/* Left: Search + Company + 4-Tier + Role filters */}
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
         <div className="relative w-full max-w-[200px]">
           <SearchMd
@@ -133,7 +159,7 @@ export function NetworkToolbar({
             onChange={(e) =>
               onFiltersChange({ ...filters, query: e.target.value })
             }
-            placeholder="Search..."
+            placeholder="Search contacts..."
             aria-label="Search network contacts"
             className="h-7 w-full rounded-sm border border-border/70 bg-transparent pr-6 pl-7 text-xs text-foreground transition-colors placeholder:text-muted-foreground/60 hover:bg-muted/40 focus:border-ring focus:bg-muted/40 focus:outline-none"
           />
@@ -154,10 +180,13 @@ export function NetworkToolbar({
           <DropdownMenuTrigger
             className={triggerClass(filters.company !== "all")}
           >
-            <span>{companyLabel}</span>
+            <span className="max-w-28 truncate">{companyLabel}</span>
             <ChevronDown className="size-3 opacity-70" strokeWidth={1.8} />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="min-w-36">
+          <DropdownMenuContent
+            align="start"
+            className="max-h-72 min-w-40 overflow-y-auto"
+          >
             <DropdownMenuRadioGroup
               value={filters.company}
               onValueChange={(next) => {
@@ -175,7 +204,7 @@ export function NetworkToolbar({
               >
                 All companies
               </DropdownMenuRadioItem>
-              {companyOptions.map((company) => (
+              {companies.map((company) => (
                 <DropdownMenuRadioItem
                   key={company}
                   value={company}
@@ -188,30 +217,36 @@ export function NetworkToolbar({
           </DropdownMenuContent>
         </DropdownMenu>
 
-        {/* Degree dropdown */}
+        {/* 4-Tier Connection & Affinity dropdown */}
         <DropdownMenu>
           <DropdownMenuTrigger
             className={cn(
-              triggerClass(filters.degree !== "all"),
-              filters.degree !== "all" && "font-mono tabular-nums"
+              triggerClass(filters.tier !== "all"),
+              filters.tier !== "all" && "font-mono"
             )}
           >
-            <span>{degreeLabel}</span>
+            <span>{tierLabel}</span>
             <ChevronDown className="size-3 opacity-70" strokeWidth={1.8} />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="min-w-36">
+          <DropdownMenuContent align="start" className="min-w-44">
             <DropdownMenuRadioGroup
-              value={filters.degree}
+              value={filters.tier}
               onValueChange={(next) => {
                 if (next) {
                   onFiltersChange({
                     ...filters,
-                    degree: next as DegreeFilter,
+                    tier: next as TierFilter,
                   });
                 }
               }}
             >
-              {DEGREE_OPTIONS.map((opt) => (
+              <DropdownMenuRadioItem
+                value="all"
+                className="cursor-pointer text-xs"
+              >
+                All tiers
+              </DropdownMenuRadioItem>
+              {CONNECTION_TIERS.map((opt) => (
                 <DropdownMenuRadioItem
                   key={opt.value}
                   value={opt.value}
@@ -227,10 +262,10 @@ export function NetworkToolbar({
         {/* Role dropdown */}
         <DropdownMenu>
           <DropdownMenuTrigger className={triggerClass(filters.role !== "all")}>
-            <span>{roleLabel}</span>
+            <span className="max-w-28 truncate">{roleLabel}</span>
             <ChevronDown className="size-3 opacity-70" strokeWidth={1.8} />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="min-w-40">
+          <DropdownMenuContent align="start" className="min-w-48">
             <DropdownMenuRadioGroup
               value={filters.role}
               onValueChange={(next) => {
@@ -269,8 +304,14 @@ export function NetworkToolbar({
         )}
       </div>
 
-      {/* Right: + Add contact + Unipile · GTM status trigger + Sync icon + Graph/Directory switcher */}
+      {/* Right: Enrich Decision Makers + Add Contact + Sources pill + Sync + View Switcher */}
       <div className="flex items-center gap-1.5">
+        <EnrichCompanyPopover
+          opportunities={opportunities}
+          defaultCompany={filters.company}
+          onEnriched={onCompanyEnriched}
+        />
+
         <Button
           type="button"
           variant="outline"
@@ -279,7 +320,7 @@ export function NetworkToolbar({
           className="h-7 cursor-pointer gap-1 rounded-sm border-border/70 px-2.5 text-xs text-foreground hover:bg-muted/60"
         >
           <Plus className="size-3 text-primary" strokeWidth={2} />
-          <span>Add contact</span>
+          <span className="hidden md:inline">Add contact</span>
         </Button>
 
         <div className="flex items-center gap-0.5">
@@ -298,21 +339,17 @@ export function NetworkToolbar({
               <span
                 className={cn(
                   "size-1.5 shrink-0 rounded-full",
-                  bothConnected
-                    ? "bg-primary"
-                    : anyConnected
+                  connectedSourcesCount >= 3
+                    ? "bg-emerald-500"
+                    : connectedSourcesCount >= 1
                       ? "bg-amber-400"
                       : "bg-muted-foreground/45"
                 )}
               />
-              <span className="hidden sm:inline">Unipile · GTM</span>
-              <span className="sm:hidden">APIs</span>
+              <span className="hidden lg:inline">CSV · Gmail · Exa · Hunter</span>
+              <span className="lg:hidden">Sources</span>
             </TooltipTrigger>
-            <TooltipContent>
-              {`${syncedContactsCount.toLocaleString()} synced · ${
-                isSyncing ? "Syncing..." : `Last sync ${lastSyncedLabel}`
-              } · Configure integrations`}
-            </TooltipContent>
+            <TooltipContent>{tooltipSummary}</TooltipContent>
           </Tooltip>
 
           <Tooltip>
@@ -324,7 +361,7 @@ export function NetworkToolbar({
                   size="icon-sm"
                   onClick={onSyncNow}
                   disabled={isSyncing}
-                  aria-label="Sync Unipile and GTM API"
+                  aria-label="Sync Gmail contacts and refresh connection tiers"
                   className="size-7 cursor-pointer text-muted-foreground hover:text-foreground"
                 />
               }
@@ -339,8 +376,8 @@ export function NetworkToolbar({
             </TooltipTrigger>
             <TooltipContent>
               {isSyncing
-                ? "Syncing graph..."
-                : `Sync now · Last synced ${lastSyncedLabel}`}
+                ? "Mining Gmail correspondents & refreshing tiers…"
+                : `Sync Gmail & refresh graph · Last sync ${lastSyncedLabel}`}
             </TooltipContent>
           </Tooltip>
         </div>

@@ -3,7 +3,8 @@
 import { memo } from "react";
 import { motion } from "framer-motion";
 import { cn } from "@/lib/utils";
-import { formatCompRange, type PipelineCard } from "@/lib/pipeline/data";
+import { formatCompRange, type PipelineCard } from "@/lib/pipeline/types";
+import { ConnectionTierBadge } from "@/components/pipeline/stage-icons";
 
 interface PipelineCardSurfaceProps {
   card: PipelineCard;
@@ -24,6 +25,13 @@ export function PipelineCardSurface({
       ? card.followUp
       : null;
 
+  const isTrueRemote = card.remoteVerification === "true_remote";
+  const isW2Healthcare =
+    card.employmentType === "w2_full_time" &&
+    card.healthcareStatus === "confirmed";
+  const displayScore =
+    card.priorityScore > 0 ? card.priorityScore : card.matchScore;
+
   return (
     <div
       className={cn(
@@ -37,22 +45,28 @@ export function PipelineCardSurface({
               : "border-border/70 hover:border-foreground/18 hover:bg-card"
       )}
     >
-      {/* Line 1: Company + Match % */}
+      {/* Line 1: Company + Priority Score (Fit × Conv tooltip) */}
       <div className="flex items-center justify-between gap-2">
         <span className="truncate text-xs text-muted-foreground">
           {card.company}
         </span>
-        <span
-          className={cn(
-            "shrink-0 font-mono text-[11px] tabular-nums",
-            card.matchScore >= 92
-              ? "font-medium text-primary"
-              : "text-muted-foreground/80"
-          )}
-          title={`AI match: ${card.matchScore}%`}
-        >
-          {card.matchScore}%
-        </span>
+        {displayScore > 0 ? (
+          <span
+            className={cn(
+              "shrink-0 font-mono text-[11px] tabular-nums",
+              displayScore >= 90
+                ? "font-medium text-primary"
+                : "text-muted-foreground/80"
+            )}
+            title={`Priority ${displayScore}% · Fit ${card.fitScore}% · Conv ${card.conversionScore}%`}
+          >
+            {displayScore}%
+          </span>
+        ) : (
+          <span className="shrink-0 font-mono text-[10px] text-muted-foreground/60">
+            {card.code}
+          </span>
+        )}
       </div>
 
       {/* Line 2: Role Title */}
@@ -60,14 +74,24 @@ export function PipelineCardSurface({
         {card.role}
       </p>
 
-      {/* Line 3: Comp · Remote + at most one quiet status cue */}
+      {/* Line 3: Comp · Remote/EA Verification + highest-priority GTM cue */}
       <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground/85">
-        <span className="truncate tabular-nums">
+        <span className="flex min-w-0 items-center gap-1 truncate tabular-nums">
           <span className="font-mono">
-            {formatCompRange(card.salaryMin, card.salaryMax)}
+            {formatCompRange(card.salaryMinUsd, card.salaryMaxUsd)}
           </span>
-          <span className="mx-1.5 opacity-40">·</span>
-          <span>{card.remoteStatus}</span>
+          <span className="opacity-40">·</span>
+          <span className="truncate">
+            {isTrueRemote ? "True Remote" : card.remoteStatus}
+          </span>
+          {isW2Healthcare && (
+            <span
+              title="W-2 Full-Time + Healthcare Confirmed"
+              className="ml-0.5 shrink-0 rounded bg-primary/10 px-1 py-px font-mono text-[9.5px] font-medium text-primary"
+            >
+              W-2+HC
+            </span>
+          )}
         </span>
 
         {urgentFollowUp ? (
@@ -97,6 +121,16 @@ export function PipelineCardSurface({
           >
             <span className="size-1.5 rounded-full bg-primary" />
             <span>Replied</span>
+          </span>
+        ) : card.bestConnectionTier !== "cold" ? (
+          <ConnectionTierBadge
+            tier={card.bestConnectionTier}
+            summary={card.connectionSummary}
+            compact
+          />
+        ) : card.enrichmentStatus === "running" ? (
+          <span className="shrink-0 animate-pulse font-mono text-[10px] text-primary">
+            Enriching…
           </span>
         ) : null}
       </div>
@@ -145,7 +179,7 @@ export const PipelineCardItem = memo(function PipelineCardItem({
         type="button"
         tabIndex={isFocused ? 0 : -1}
         aria-roledescription="draggable opportunity card"
-        aria-label={`${card.company} ${card.role}, ${card.stage}, ${card.matchScore}% match${isKeyboardLifted ? ", lifted" : ""}`}
+        aria-label={`${card.company} ${card.role}, ${card.stage}, ${card.matchScore}% priority${isKeyboardLifted ? ", lifted" : ""}`}
         aria-pressed={isKeyboardLifted || undefined}
         onPointerDown={(e) => onPointerDown(e, card)}
         onClick={() => onClick(card)}

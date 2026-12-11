@@ -1,356 +1,193 @@
 "use client";
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { OrionConversationList } from "@/components/ai/orion-conversation-list";
-import {
-  OrionChat,
-  type OrionActionProposal,
-  type OrionChatMessage,
-  type OrionContextItem,
-  type OrionConversation,
-  type ProposalStatus,
-} from "@/components/ai/orion-chat";
-import {
-  CANDIDATE_PROFILE,
-  CANONICAL_OPPORTUNITIES,
-  CANONICAL_RESUME_VARIANTS,
-  bagchaseHref,
-  type CanonicalOpportunityRef,
-} from "@/lib/bagchase/canonical";
+import { OrionChat } from "@/components/ai/orion-chat";
+import { consumeOrionSseStream } from "@/components/ai/orion-sse";
+import type {
+  OrionActionProposal,
+  OrionChatMessage,
+  OrionContextOptions,
+  OrionConversation,
+  OrionSendMessagePayload,
+  OrionStarterPrompt,
+  OrionWorkspaceStats,
+} from "@/components/ai/orion-types";
+import { DEFAULT_MODEL_CHOICE } from "@/lib/ai/model-choice";
 
 const NEW_CHAT_TITLE = "New chat";
-const DEFAULT_FIRST_NAME = CANDIDATE_PROFILE.name.split(" ")[0];
 
-function deriveTitle(text: string): string {
-  const trimmed = text.trim();
-  if (!trimmed) return NEW_CHAT_TITLE;
-  return trimmed.length > 56 ? `${trimmed.slice(0, 56)}…` : trimmed;
-}
-
-function makeDraft(id: string, now = 0): OrionConversation {
+function makeDraft(id: string, ts = 0): OrionConversation {
   return {
     id,
     title: NEW_CHAT_TITLE,
+    surface: "orion",
+    modelChoice: DEFAULT_MODEL_CHOICE,
     messages: [],
-    createdAt: now,
-    updatedAt: now,
+    messagesLoaded: true,
+    messageCount: 0,
+    isDraft: true,
+    createdAt: ts,
+    updatedAt: ts,
   };
 }
 
-function findOpportunity(company: string): CanonicalOpportunityRef | undefined {
-  return CANONICAL_OPPORTUNITIES.find(
-    (o) => o.company.toLowerCase() === company.toLowerCase()
-  );
-}
-
-function buildOrionReply(
-  text: string,
-  contextItems: OrionContextItem[],
-  nextId: (prefix: string) => string
-): { text: string; proposal?: OrionActionProposal } {
-  const q = text.toLowerCase();
-
-  const attachedOpp = contextItems
-    .filter((c) => c.kind === "opportunity")
-    .map((c) => CANONICAL_OPPORTUNITIES.find((o) => o.id === c.id))
-    .find((o): o is CanonicalOpportunityRef => Boolean(o));
-
-  const attachedResume = contextItems
-    .filter((c) => c.kind === "resume")
-    .map((c) => CANONICAL_RESUME_VARIANTS.find((v) => v.id === c.id))
-    .find((v) => Boolean(v));
-
-  const stripe = findOpportunity("Stripe");
-  const anthropic = findOpportunity("Anthropic");
-  const ramp = findOpportunity("Ramp");
-  const cursor = findOpportunity("Cursor");
-
-  const contextPrefix =
-    contextItems.length > 0
-      ? `Using attached context (${contextItems.map((c) => c.shortLabel).join(", ")}):\n\n`
-      : "";
-
-  // 1. Triage overnight high-match jobs
-  if (
-    q.includes("triage") ||
-    q.includes("overnight") ||
-    q.includes("high-match") ||
-    q.includes("memory rule")
-  ) {
-    const topMatches = [...CANONICAL_OPPORTUNITIES]
-      .sort((a, b) => b.matchScore - a.matchScore)
-      .slice(0, 5);
-    return {
-      text:
-        contextPrefix +
-        [
-          `Scored overnight roles against your $${Math.round(CANDIDATE_PROFILE.compFloor / 1000)}k floor (${CANDIDATE_PROFILE.preferredWorkMode}):`,
-          ...topMatches.map(
-            (o) =>
-              `• ${o.company} (${o.code}) — ${o.role} · ${o.matchScore}% match · ${o.compRange} · ${o.stage}`
-          ),
-          "",
-          "All 5 clear your comp floor. Cursor and Vercel are highest-leverage Outreach targets to promote next.",
-        ].join("\n"),
-      proposal: {
-        id: nextId("prop"),
-        kind: "memory",
-        label: "Add memory rule: Prioritize Remote/Hybrid ≥ $220k",
-        detail:
-          "Auto-rank roles ≥ $220k with Remote/Hybrid flexibility at the top of nightly triage and deprioritize on-site-only listings.",
-        status: "pending",
-        deepLinkLabel: "Open in Jobs",
-        deepLinkHref: bagchaseHref.jobs(),
-      },
-    };
-  }
-
-  // 2. Stripe offer negotiation / reply
-  if (
-    q.includes("stripe") ||
-    q.includes("negotiation") ||
-    q.includes("offer") ||
-    attachedOpp?.id === "opp-stripe"
-  ) {
-    return {
-      text:
-        contextPrefix +
-        [
-          `Stripe (${stripe?.code}) — ${stripe?.role} · Offer (${stripe?.compRange})`,
-          `Recruiter: ${stripe?.primaryContact} (${stripe?.primaryEmail})`,
-          "",
-          "Draft negotiation reply:",
-          `"Hi Lauren — thank you again for the offer and the conversations with the Billing UI team. I'm wrapping one final Staff loop on Friday and would love until Tuesday to share a decision. Given the Staff scope and competing ranges, I'd be ready to sign at $270k base with standard Staff equity."`,
-        ].join("\n"),
-      proposal: {
-        id: nextId("prop"),
-        kind: "inbox",
-        label: "Queue reply draft to Lauren Cho (Stripe)",
-        detail:
-          "Save negotiation reply to thread thr-stripe requesting a Tuesday decision window and $270k base anchor.",
-        status: "pending",
-        deepLinkLabel: "Open in Inbox",
-        deepLinkHref: bagchaseHref.inbox({
-          thread: stripe?.threadId,
-          opportunity: stripe?.id,
-        }),
-      },
-    };
-  }
-
-  // 3. Anthropic final loop prep / resume tailoring
-  if (
-    q.includes("anthropic") ||
-    q.includes("final loop") ||
-    q.includes("prep") ||
-    q.includes("tailor") ||
-    attachedOpp?.id === "opp-anthropic"
-  ) {
-    const resumeName =
-      attachedResume?.name ?? CANDIDATE_PROFILE.defaultResumeVariant;
-    return {
-      text:
-        contextPrefix +
-        [
-          `Anthropic (${anthropic?.code}) — ${anthropic?.role} · ${anthropic?.compRange} (${anthropic?.matchScore}% match)`,
-          `Coordinator: ${anthropic?.primaryContact} (${anthropic?.primaryEmail})`,
-          "",
-          "Friday final loop prep plan:",
-          "1. Product systems architecture — walk through streaming state consistency, optimistic UI recovery, and latency budgets.",
-          "2. Agent UX critique — bring concrete examples of human-in-the-loop approval flows and eval instrumentation.",
-          `3. Resume alignment — tighten 3 bullets in ${resumeName} so Anthropic's product-systems signals sit above the fold.`,
-        ].join("\n"),
-      proposal: {
-        id: nextId("prop"),
-        kind: "resume",
-        label: "Save 3 tailored tweaks for Anthropic",
-        detail:
-          "Apply 3 bullet refinements (streaming UX latency, eval harnesses, multi-agent state) to role-anthropic-product.",
-        status: "pending",
-        deepLinkLabel: "Open in Resumes",
-        deepLinkHref: bagchaseHref.resumes({
-          tab: "tailor",
-          role: anthropic?.resumeRoleId,
-        }),
-      },
-    };
-  }
-
-  // 4. Cursor warm LinkedIn intros
-  if (
-    q.includes("cursor") ||
-    q.includes("warm") ||
-    q.includes("linkedin") ||
-    q.includes("intro") ||
-    attachedOpp?.id === "opp-cursor"
-  ) {
-    return {
-      text:
-        contextPrefix +
-        [
-          `Cursor (${cursor?.code}) — ${cursor?.role} · ${cursor?.compRange} (${cursor?.matchScore}% match)`,
-          `Primary contact: ${cursor?.primaryContact} (${cursor?.primaryEmail})`,
-          "",
-          "Warm path strategy:",
-          "• Lead with your Agent UX + low-latency editor architecture work.",
-          "• Attach AI Product Engineer (v2.4) instead of the general Systems variant.",
-          "• Keep the intro ask to 3 sentences so your bridge can forward it verbatim.",
-        ].join("\n"),
-      proposal: {
-        id: nextId("prop"),
-        kind: "network",
-        label: "Queue warm intro draft for Samir Patel (Cursor)",
-        detail:
-          "Prepare a forwardable 3-sentence intro note referencing Agent UX scope with AI Product Engineer v2.4 attached.",
-        status: "pending",
-        deepLinkLabel: "Open in Network",
-        deepLinkHref: bagchaseHref.network({ company: "Cursor" }),
-      },
-    };
-  }
-
-  // 5. Ramp / pipeline stage sync / stalled cards
-  if (
-    q.includes("ramp") ||
-    q.includes("pipeline") ||
-    q.includes("stalled") ||
-    q.includes("move") ||
-    attachedOpp?.id === "opp-ramp"
-  ) {
-    return {
-      text:
-        contextPrefix +
-        [
-          `Pipeline audit for ${CANDIDATE_PROFILE.name}:`,
-          `• ${ramp?.company} (${ramp?.code}) — ${ramp?.role} · ${ramp?.compRange} · ${ramp?.matchScore}% match. Snoozed thread with ${ramp?.primaryContact} is ready for follow-up.`,
-          `• Stripe (${stripe?.code}) remains your active Offer anchor (${stripe?.compRange}).`,
-          `• Anthropic (${anthropic?.code}) and Linear (BC-103) are your highest-fit active loops.`,
-        ].join("\n"),
-      proposal: {
-        id: nextId("prop"),
-        kind: "pipeline",
-        label: "Move Ramp → Interviewing",
-        detail:
-          "Sync BC-105 with Claire Bennett's latest thread, clear the snooze flag, and set a 2-day follow-up reminder.",
-        status: "pending",
-        deepLinkLabel: "Open in Pipeline",
-        deepLinkHref: bagchaseHref.pipeline("opp-ramp"),
-      },
-    };
-  }
-
-  // 6. Any other attached or mentioned canonical opportunity
-  const mentionedOpp =
-    attachedOpp ??
-    CANONICAL_OPPORTUNITIES.find((o) =>
-      q.includes(o.company.toLowerCase())
-    );
-
-  if (mentionedOpp) {
-    const deepLinkHref = mentionedOpp.threadId
-      ? bagchaseHref.inbox({
-          thread: mentionedOpp.threadId,
-          opportunity: mentionedOpp.id,
-        })
-      : bagchaseHref.pipeline(mentionedOpp.id);
-    const deepLinkLabel = mentionedOpp.threadId
-      ? "Open in Inbox"
-      : "Open in Pipeline";
-
-    return {
-      text:
-        contextPrefix +
-        [
-          `${mentionedOpp.company} (${mentionedOpp.code}) · ${mentionedOpp.stage}`,
-          `${mentionedOpp.role} · ${mentionedOpp.compRange} · ${mentionedOpp.matchScore}% match`,
-          `Primary contact: ${mentionedOpp.primaryContact} (${mentionedOpp.primaryEmail}).`,
-          "",
-          attachedResume
-            ? `Recommended angle: pair ${attachedResume.name} (${attachedResume.version}) with a concise follow-up referencing your systems & product track record.`
-            : `Recommended next step: send a brief status check-in to ${mentionedOpp.primaryContact} and keep your pipeline card up to date.`,
-        ].join("\n"),
-      proposal: {
-        id: nextId("prop"),
-        kind: mentionedOpp.threadId ? "inbox" : "pipeline",
-        label: mentionedOpp.threadId
-          ? `Queue follow-up draft to ${mentionedOpp.primaryContact} (${mentionedOpp.company})`
-          : `Update ${mentionedOpp.company} stage & set 2-day reminder`,
-        detail: `Ground action in ${mentionedOpp.code} (${mentionedOpp.role} · ${mentionedOpp.compRange}) before executing.`,
-        status: "pending",
-        deepLinkLabel,
-        deepLinkHref,
-      },
-    };
-  }
-
-  // 7. General BagChase-aware fallback with actionable proposal
-  return {
-    text:
-      contextPrefix +
-      [
-        `Active BagChase summary for ${CANDIDATE_PROFILE.name}:`,
-        `• Offer (1): Stripe — ${stripe?.role} (${stripe?.compRange})`,
-        "• Interviewing (4): Anthropic (96%), Linear (95%), Modal (93%), Ramp (90%)",
-        "• Outreach / Applied (3): Cursor (92%), Vercel (91%), Figma (87%)",
-        "",
-        "Ramp's thread with Claire Bennett is the closest card to stalling. Want me to sync its stage and queue a follow-up?",
-      ].join("\n"),
-    proposal: {
-      id: nextId("prop"),
-      kind: "pipeline",
-      label: "Move Ramp → Interviewing",
-      detail:
-        "Confirm BC-105 in Interviewing, clear Claire Bennett's snoozed thread, and log a 2-day follow-up reminder.",
-      status: "pending",
-      deepLinkLabel: "Open in Pipeline",
-      deepLinkHref: bagchaseHref.pipeline("opp-ramp"),
-    },
-  };
+export interface OrionWorkspaceProps {
+  firstName?: string;
+  initialConversations: OrionConversation[];
+  initialActiveId?: string | null;
+  contextOptions: OrionContextOptions;
+  starterPrompts: OrionStarterPrompt[];
+  stats: OrionWorkspaceStats;
+  openRouterConfigured?: boolean;
 }
 
 export function OrionWorkspace({
-  firstName = DEFAULT_FIRST_NAME,
-}: {
-  firstName?: string;
-}) {
+  firstName = "",
+  initialConversations,
+  initialActiveId = null,
+  contextOptions,
+  starterPrompts,
+  stats,
+  openRouterConfigured = true,
+}: OrionWorkspaceProps) {
   const seqRef = useRef(1);
   const nextId = useCallback(
     (prefix: string) => `${prefix}-${seqRef.current++}`,
     []
   );
 
-  const [conversations, setConversations] = useState<OrionConversation[]>(() => [
-    makeDraft("draft-0", 0),
-  ]);
-  const [activeId, setActiveId] = useState<string>("draft-0");
+  const [conversations, setConversations] = useState<OrionConversation[]>(() => {
+    if (initialActiveId && initialConversations.some((c) => c.id === initialActiveId)) {
+      return initialConversations;
+    }
+    return [makeDraft("draft-0", 0), ...initialConversations];
+  });
 
-  const active = conversations.find((c) => c.id === activeId) ?? null;
+  const [activeId, setActiveId] = useState<string>(() => {
+    if (initialActiveId && initialConversations.some((c) => c.id === initialActiveId)) {
+      return initialActiveId;
+    }
+    return "draft-0";
+  });
 
-  const handleSelect = useCallback((id: string) => {
-    setActiveId(id);
+  const [loadingConversationId, setLoadingConversationId] = useState<string | null>(
+    null
+  );
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [streaming, setStreaming] = useState(false);
+  const [searchingHistory, setSearchingHistory] = useState(false);
+  const [searchResults, setSearchResults] = useState<OrionConversation[] | null>(
+    null
+  );
+  const [resolvingProposalIds, setResolvingProposalIds] = useState<Set<string>>(
+    () => new Set()
+  );
+
+  const abortRef = useRef<AbortController | null>(null);
+  const lastSendPayloadRef = useRef<OrionSendMessagePayload | null>(null);
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    };
   }, []);
 
-  const handleCreate = useCallback(() => {
-    const draft = makeDraft(nextId("draft"), Date.now());
-    setConversations((prev) => {
-      const existingEmpty = prev.find((c) => c.messages.length === 0);
-      if (existingEmpty) {
-        setActiveId(existingEmpty.id);
-        return prev;
+  const active =
+    conversations.find((c) => c.id === activeId) ??
+    searchResults?.find((c) => c.id === activeId) ??
+    null;
+
+  const loadConversationMessages = useCallback(async (id: string) => {
+    setLoadingConversationId(id);
+    try {
+      const res = await fetch(`/api/ai/conversations/${id}`, {
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { conversation?: OrionConversation };
+      if (!data.conversation) return;
+      const loaded = data.conversation;
+      setConversations((prev) => {
+        const exists = prev.some((c) => c.id === loaded.id);
+        if (exists) {
+          return prev.map((c) => (c.id === loaded.id ? loaded : c));
+        }
+        return [loaded, ...prev];
+      });
+    } catch {
+      // Ignore transient network errors
+    } finally {
+      setLoadingConversationId((curr) => (curr === id ? null : curr));
+    }
+  }, []);
+
+  const handleSelect = useCallback(
+    (id: string) => {
+      if (streaming) {
+        abortRef.current?.abort();
+        setStreaming(false);
       }
-      setActiveId(draft.id);
-      return [draft, ...prev];
-    });
-  }, [nextId]);
+      setActiveId(id);
+      const found =
+        conversations.find((c) => c.id === id) ??
+        searchResults?.find((c) => c.id === id);
+      if (found && !found.isDraft && !found.messagesLoaded) {
+        void loadConversationMessages(id);
+      }
+    },
+    [conversations, searchResults, streaming, loadConversationMessages]
+  );
+
+  const handleCreate = useCallback(() => {
+    if (streaming) {
+      abortRef.current?.abort();
+      setStreaming(false);
+    }
+    const existingDraft = conversations.find((c) => c.isDraft);
+    if (existingDraft) {
+      setActiveId(existingDraft.id);
+      return;
+    }
+    const draft = makeDraft(nextId("draft"), Date.now());
+    setConversations((prev) => [draft, ...prev]);
+    setActiveId(draft.id);
+  }, [conversations, nextId, streaming]);
 
   const handleDelete = useCallback(
-    (id: string) => {
+    async (id: string) => {
+      const target =
+        conversations.find((c) => c.id === id) ??
+        searchResults?.find((c) => c.id === id);
+
+      if (activeId === id && streaming) {
+        abortRef.current?.abort();
+        setStreaming(false);
+      }
+
+      if (target && !target.isDraft) {
+        setDeletingId(id);
+        try {
+          await fetch(`/api/ai/conversations/${id}`, { method: "DELETE" });
+        } catch {
+          // Proceed with local cleanup if request fails
+        } finally {
+          setDeletingId((curr) => (curr === id ? null : curr));
+        }
+      }
+
+      setSearchResults((prev) =>
+        prev ? prev.filter((c) => c.id !== id) : null
+      );
+
       setConversations((prev) => {
         const remaining = prev.filter((c) => c.id !== id);
         if (activeId === id) {
-          const existingEmpty = remaining.find((c) => c.messages.length === 0);
-          if (existingEmpty) {
-            setActiveId(existingEmpty.id);
+          const existingDraft = remaining.find((c) => c.isDraft);
+          if (existingDraft) {
+            setActiveId(existingDraft.id);
             return remaining;
           }
           const draft = makeDraft(nextId("draft"), Date.now());
@@ -360,70 +197,465 @@ export function OrionWorkspace({
         return remaining;
       });
     },
-    [activeId, nextId]
+    [activeId, conversations, searchResults, nextId, streaming]
   );
 
+  const handleSearchQueryChange = useCallback((query: string) => {
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setSearchResults(null);
+      setSearchingHistory(false);
+      return;
+    }
+
+    setSearchingHistory(true);
+    searchTimerRef.current = setTimeout(async () => {
+      try {
+        const res = await fetch(
+          `/api/ai/conversations?q=${encodeURIComponent(trimmed)}`,
+          { cache: "no-store" }
+        );
+        if (res.ok) {
+          const data = (await res.json()) as {
+            conversations?: OrionConversation[];
+          };
+          setSearchResults(data.conversations ?? []);
+        }
+      } catch {
+        // Keep previous state
+      } finally {
+        setSearchingHistory(false);
+      }
+    }, 220);
+  }, []);
+
+  const handleStopStreaming = useCallback(() => {
+    abortRef.current?.abort();
+    setStreaming(false);
+  }, []);
+
   const handleSendMessage = useCallback(
-    (
-      text: string,
-      attachmentNames: string[],
-      contextItems: OrionContextItem[]
-    ) => {
+    async (payload: OrionSendMessagePayload) => {
+      if (!active || streaming) return;
+      lastSendPayloadRef.current = payload;
+
       const now = Date.now();
+      let targetConversationId = active.id;
+
+      // Step 1: Persist draft conversation to DB before streaming turn 1
+      if (active.isDraft) {
+        try {
+          const createRes = await fetch("/api/ai/conversations", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              surface: "orion",
+              modelChoice: payload.modelChoice,
+            }),
+          });
+          const createData = (await createRes.json().catch(() => ({}))) as {
+            conversation?: OrionConversation;
+            error?: string;
+          };
+
+          if (!createRes.ok || !createData.conversation) {
+            const errMsg =
+              createData.error ?? "Failed to start conversation.";
+            const tempUserId = nextId("user");
+            const tempAsstId = nextId("asst");
+            setConversations((prev) =>
+              prev.map((c) =>
+                c.id === active.id
+                  ? {
+                      ...c,
+                      messages: [
+                        ...c.messages,
+                        {
+                          id: tempUserId,
+                          role: "user",
+                          text: payload.text,
+                          attachments: payload.attachments,
+                          contextItems: payload.contextItems,
+                          createdAt: now,
+                        },
+                        {
+                          id: tempAsstId,
+                          role: "assistant",
+                          text: "",
+                          status: "error",
+                          errorMessage: errMsg,
+                          createdAt: now + 1,
+                        },
+                      ],
+                    }
+                  : c
+              )
+            );
+            return;
+          }
+
+          const createdConv = createData.conversation;
+          targetConversationId = createdConv.id;
+          const oldDraftId = active.id;
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === oldDraftId
+                ? {
+                    ...createdConv,
+                    messages: [],
+                    messagesLoaded: true,
+                    isDraft: false,
+                  }
+                : c
+            )
+          );
+          setActiveId(targetConversationId);
+        } catch {
+          return;
+        }
+      }
+
+      // Step 2: Append optimistic user bubble + streaming assistant bubble
+      const tempUserId = nextId("user");
+      const tempAsstId = nextId("asst");
+      let currentAsstId = tempAsstId;
+
       const userMsg: OrionChatMessage = {
-        id: nextId("msg"),
+        id: tempUserId,
         role: "user",
-        text,
-        attachments: attachmentNames.map((name) => ({ name })),
-        contextItems: contextItems.length > 0 ? contextItems : undefined,
+        text: payload.text,
+        modelChoice: payload.modelChoice,
+        attachments:
+          payload.attachments.length > 0 ? payload.attachments : undefined,
+        contextItems:
+          payload.contextItems.length > 0 ? payload.contextItems : undefined,
+        status: "complete",
         createdAt: now,
       };
-      const reply = buildOrionReply(text, contextItems, nextId);
-      const replyMsg: OrionChatMessage = {
-        id: nextId("msg"),
+
+      const streamingAsstMsg: OrionChatMessage = {
+        id: tempAsstId,
         role: "assistant",
-        text: reply.text,
-        proposal: reply.proposal,
+        text: "",
+        modelChoice: payload.modelChoice,
+        toolCalls: [],
+        proposals: [],
+        status: "streaming",
         createdAt: now + 1,
       };
 
       setConversations((prev) =>
-        prev.map((c) => {
-          if (c.id !== activeId) return c;
-          const fallbackTitle =
-            text ||
-            contextItems[0]?.shortLabel ||
-            attachmentNames[0] ||
-            NEW_CHAT_TITLE;
-          const nextTitle =
-            c.title === NEW_CHAT_TITLE ? deriveTitle(fallbackTitle) : c.title;
-          return {
-            ...c,
-            title: nextTitle,
-            messages: [...c.messages, userMsg, replyMsg],
-            updatedAt: now,
-          };
-        })
+        prev.map((c) =>
+          c.id === targetConversationId
+            ? {
+                ...c,
+                modelChoice: payload.modelChoice,
+                messages: [...c.messages, userMsg, streamingAsstMsg],
+                messageCount: (c.messageCount ?? c.messages.length) + 2,
+                updatedAt: now,
+              }
+            : c
+        )
       );
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setStreaming(true);
+
+      const updateAssistant = (
+        updater: (msg: OrionChatMessage) => OrionChatMessage
+      ) => {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === targetConversationId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === currentAsstId ? updater(m) : m
+                  ),
+                }
+              : c
+          )
+        );
+      };
+
+      try {
+        const res = await fetch(
+          `/api/ai/conversations/${targetConversationId}/messages`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify({
+              text: payload.text,
+              modelChoice: payload.modelChoice,
+              contextItems: payload.contextItems.map(({ id, kind }) => ({
+                id,
+                kind,
+              })),
+              attachmentIds: payload.attachments.map((a) => a.id),
+            }),
+          }
+        );
+
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          updateAssistant((m) => ({
+            ...m,
+            status: "error",
+            errorMessage:
+              errBody.error ??
+              `Request failed (${res.status}). Check your configuration.`,
+          }));
+          return;
+        }
+
+        await consumeOrionSseStream(res, {
+          onMeta: (meta) => {
+            const prevAsstId = currentAsstId;
+            currentAsstId = meta.assistantMessageId;
+            setConversations((prev) =>
+              prev.map((c) =>
+                c.id === targetConversationId
+                  ? {
+                      ...c,
+                      messages: c.messages.map((m) => {
+                        if (m.id === tempUserId) {
+                          return {
+                            ...m,
+                            id: meta.userMessageId,
+                            contextItems:
+                              meta.contextItems && meta.contextItems.length > 0
+                                ? meta.contextItems
+                                : m.contextItems,
+                          };
+                        }
+                        if (m.id === prevAsstId) {
+                          return {
+                            ...m,
+                            id: meta.assistantMessageId,
+                            modelId: meta.modelId,
+                          };
+                        }
+                        return m;
+                      }),
+                    }
+                  : c
+              )
+            );
+          },
+          onTextDelta: (delta) => {
+            updateAssistant((m) => ({
+              ...m,
+              text: m.text + delta,
+            }));
+          },
+          onToolStart: (tool) => {
+            updateAssistant((m) => ({
+              ...m,
+              toolCalls: [
+                ...(m.toolCalls ?? []),
+                {
+                  toolCallId: tool.toolCallId,
+                  name: tool.name,
+                  label: tool.label,
+                  status: "running",
+                },
+              ],
+            }));
+          },
+          onToolEnd: (tool) => {
+            updateAssistant((m) => ({
+              ...m,
+              toolCalls: (m.toolCalls ?? []).map((t) =>
+                t.toolCallId === tool.toolCallId
+                  ? { ...t, status: tool.status }
+                  : t
+              ),
+            }));
+          },
+          onProposalCreated: (proposal) => {
+            updateAssistant((m) => {
+              const existing = m.proposals ?? [];
+              if (existing.some((p) => p.id === proposal.id)) return m;
+              return { ...m, proposals: [...existing, proposal] };
+            });
+          },
+          onDeepLink: (link) => {
+            updateAssistant((m) => ({ ...m, deepLink: link }));
+          },
+          onError: (err) => {
+            updateAssistant((m) => ({
+              ...m,
+              status: "error",
+              errorMessage: err.message,
+            }));
+          },
+          onDone: (done) => {
+            setConversations((prev) =>
+              prev.map((c) =>
+                c.id === targetConversationId
+                  ? {
+                      ...c,
+                      title: done.title || c.title,
+                      updatedAt: Date.now(),
+                      messages: c.messages.map((m) =>
+                        m.id === currentAsstId
+                          ? {
+                              ...m,
+                              status:
+                                m.status === "error" ? "error" : done.status,
+                            }
+                          : m
+                      ),
+                    }
+                  : c
+              )
+            );
+          },
+        });
+      } catch (err) {
+        if (controller.signal.aborted) {
+          updateAssistant((m) => ({
+            ...m,
+            status: "aborted",
+          }));
+        } else {
+          updateAssistant((m) => ({
+            ...m,
+            status: "error",
+            errorMessage:
+              err instanceof Error
+                ? err.message
+                : "Connection interrupted while streaming.",
+          }));
+        }
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+        setStreaming(false);
+      }
     },
-    [activeId, nextId]
+    [active, nextId, streaming]
   );
 
+  const handleRetryLast = useCallback(() => {
+    const last = lastSendPayloadRef.current;
+    if (!last || streaming) return;
+    void handleSendMessage(last);
+  }, [handleSendMessage, streaming]);
+
   const handleResolveProposal = useCallback(
-    (messageId: string, status: ProposalStatus) => {
-      setConversations((prev) =>
-        prev.map((c) => {
-          if (c.id !== activeId) return c;
-          return {
-            ...c,
-            messages: c.messages.map((m) =>
-              m.id === messageId && m.proposal
-                ? { ...m, proposal: { ...m.proposal, status } }
-                : m
-            ),
-          };
-        })
-      );
+    async (
+      messageId: string,
+      proposalId: string,
+      targetStatus: "approved" | "dismissed" | "pending"
+    ) => {
+      setResolvingProposalIds((prev) => {
+        const next = new Set(prev);
+        next.add(proposalId);
+        return next;
+      });
+
+      try {
+        const res = await fetch(`/api/ai/proposals/${proposalId}/resolve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: targetStatus }),
+        });
+
+        const data = (await res.json().catch(() => ({}))) as {
+          proposal?: OrionActionProposal;
+          error?: string;
+        };
+
+        if (data.proposal) {
+          const updatedProposal = data.proposal;
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === activeId
+                ? {
+                    ...c,
+                    messages: c.messages.map((m) =>
+                      m.id === messageId
+                        ? {
+                            ...m,
+                            proposals: (m.proposals ?? []).map((p) =>
+                              p.id === proposalId ? updatedProposal : p
+                            ),
+                          }
+                        : m
+                    ),
+                  }
+                : c
+            )
+          );
+        } else if (!res.ok) {
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === activeId
+                ? {
+                    ...c,
+                    messages: c.messages.map((m) =>
+                      m.id === messageId
+                        ? {
+                            ...m,
+                            proposals: (m.proposals ?? []).map((p) =>
+                              p.id === proposalId
+                                ? {
+                                    ...p,
+                                    status: "failed",
+                                    errorMessage:
+                                      data.error ?? "Failed to resolve proposal.",
+                                  }
+                                : p
+                            ),
+                          }
+                        : m
+                    ),
+                  }
+                : c
+            )
+          );
+        }
+      } catch {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === activeId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === messageId
+                      ? {
+                          ...m,
+                          proposals: (m.proposals ?? []).map((p) =>
+                            p.id === proposalId
+                              ? {
+                                  ...p,
+                                  status: "failed",
+                                  errorMessage:
+                                    "Network error while resolving proposal.",
+                                }
+                              : p
+                          ),
+                        }
+                      : m
+                  ),
+                }
+              : c
+          )
+        );
+      } finally {
+        setResolvingProposalIds((prev) => {
+          const next = new Set(prev);
+          next.delete(proposalId);
+          return next;
+        });
+      }
     },
     [activeId]
   );
@@ -432,24 +664,40 @@ export function OrionWorkspace({
     if (typeof window !== "undefined") window.print();
   }, []);
 
+  const displayedConversations = searchResults ?? conversations;
+
   return (
     <div className="relative flex min-h-0 flex-1 overflow-hidden bg-background">
       <OrionConversationList
-        conversations={conversations}
+        conversations={displayedConversations}
         activeId={activeId}
         onSelect={handleSelect}
         onCreate={handleCreate}
-        onDelete={handleDelete}
+        onDelete={(id) => void handleDelete(id)}
         onPrint={handlePrint}
+        onSearchQueryChange={handleSearchQueryChange}
         canPrint={(active?.messages.length ?? 0) > 0}
+        loading={searchingHistory}
+        deletingId={deletingId}
       />
       <div className="relative flex min-w-0 flex-1">
         {active && (
           <OrionChat
             key={active.id}
             conversation={active}
+            contextOptions={contextOptions}
+            starterPrompts={starterPrompts}
+            stats={stats}
+            streaming={streaming}
+            loadingConversation={loadingConversationId === active.id}
+            openRouterConfigured={openRouterConfigured}
+            resolvingProposalIds={resolvingProposalIds}
             onSendMessage={handleSendMessage}
-            onResolveProposal={handleResolveProposal}
+            onStopStreaming={handleStopStreaming}
+            onRetryLast={handleRetryLast}
+            onResolveProposal={(msgId, propId, status) =>
+              void handleResolveProposal(msgId, propId, status)
+            }
             firstName={firstName}
           />
         )}

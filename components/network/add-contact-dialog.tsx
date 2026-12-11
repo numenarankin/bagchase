@@ -20,11 +20,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import {
-  findCanonicalOpportunity,
+  CONNECTION_TIERS,
   ROLE_CATEGORIES,
-  type ContactDegree,
+  type ConnectionTier,
   type NetworkContact,
+  type NetworkOpportunityOption,
   type RoleCategory,
 } from "@/lib/network/data";
 import { cn } from "@/lib/utils";
@@ -34,45 +36,22 @@ interface AddContactDialogProps {
   onOpenChange: (open: boolean) => void;
   companies: string[];
   bridges: NetworkContact[];
+  opportunities: NetworkOpportunityOption[];
   defaultCompany?: string;
   onAddContact: (contact: NetworkContact) => void;
-}
-
-let manualContactCounter = 1;
-
-function computeInitials(name: string): string {
-  const parts = name
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (parts.length === 0) return "NC";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0] ?? ""}${parts[parts.length - 1][0] ?? ""}`.toUpperCase();
-}
-
-function normalizeHandle(raw: string, name: string): string {
-  const clean = raw.trim();
-  if (!clean) {
-    const slug = name
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, "")
-      .trim()
-      .replace(/\s+/g, "-");
-    return `in/${slug || "contact"}`;
-  }
-  if (clean.startsWith("in/") || /^https?:\/\//i.test(clean)) return clean;
-  return `in/${clean.replace(/^\/+/, "")}`;
 }
 
 function AddContactForm({
   companies,
   bridges,
+  opportunities,
   defaultCompany,
   onAddContact,
   onClose,
 }: {
   companies: string[];
   bridges: NetworkContact[];
+  opportunities: NetworkOpportunityOption[];
   defaultCompany?: string;
   onAddContact: (contact: NetworkContact) => void;
   onClose: () => void;
@@ -81,80 +60,78 @@ function AddContactForm({
   const [company, setCompany] = useState(
     defaultCompany && defaultCompany !== "all" ? defaultCompany : ""
   );
-  const [role, setRole] = useState("");
-  const [roleCategory, setRoleCategory] = useState<RoleCategory>("Engineer");
-  const [degree, setDegree] = useState<ContactDegree>(1);
+  const [title, setTitle] = useState("");
+  const [roleCategory, setRoleCategory] =
+    useState<RoleCategory>("Target Executive");
+  const [connectionTier, setConnectionTier] =
+    useState<ConnectionTier>("direct_1st");
+  const [email, setEmail] = useState("");
   const [linkedinHandle, setLinkedinHandle] = useState("");
+  const [location, setLocation] = useState("");
   const [bridgeId, setBridgeId] = useState<string>("none");
+  const [opportunityId, setOpportunityId] = useState<string>("none");
+  const [sharedAffinityNote, setSharedAffinityNote] = useState("");
+  const [verifyEmail, setVerifyEmail] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const canSubmit = Boolean(name.trim() && company.trim() && role.trim());
+  const canSubmit = Boolean(name.trim() && company.trim() && title.trim() && !saving);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSubmit) return;
 
-    manualContactCounter += 1;
-    const cleanName = name.trim();
-    const cleanCompany = company.trim();
-    const cleanRole = role.trim();
-    const matchedBridge =
-      degree === 2 && bridgeId !== "none"
-        ? bridges.find((b) => b.id === bridgeId)
-        : undefined;
-    const canonicalOpp = findCanonicalOpportunity(cleanCompany);
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/network/contacts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: name.trim(),
+          company: company.trim(),
+          title: title.trim(),
+          roleCategory,
+          connectionTier,
+          email: email.trim() || undefined,
+          linkedinHandle: linkedinHandle.trim() || undefined,
+          location: location.trim() || undefined,
+          bridgeId:
+            connectionTier === "inferred_2nd_bridge" && bridgeId !== "none"
+              ? bridgeId
+              : undefined,
+          opportunityId: opportunityId !== "none" ? opportunityId : undefined,
+          sharedAffinityNote: sharedAffinityNote.trim() || undefined,
+          verifyEmail,
+        }),
+      });
+      const json = (await res.json()) as {
+        contact?: NetworkContact;
+        error?: string;
+      };
+      if (!res.ok || !json.contact) {
+        setError(json.error ?? "Failed to save contact.");
+        return;
+      }
 
-    const newContact: NetworkContact = {
-      id: `${degree === 1 ? "bridge" : "target"}-manual-${manualContactCounter}`,
-      name: cleanName,
-      initials: computeInitials(cleanName),
-      title: cleanRole,
-      company: cleanCompany,
-      targetCompany: cleanCompany,
-      bridgedCompanies: degree === 1 ? [cleanCompany] : undefined,
-      location: "San Francisco, CA",
-      degree,
-      roleCategory,
-      strength: degree === 1 ? 84 : 78,
-      responseLikelihood: matchedBridge
-        ? `80% via ${matchedBridge.name.split(" ")[0]}`
-        : degree === 1
-          ? "82% likely"
-          : "72% likely",
-      sharedContext: matchedBridge
-        ? `Connected via ${matchedBridge.name}`
-        : "Added manually from LinkedIn",
-      bridgeContext: matchedBridge
-        ? `Works alongside ${matchedBridge.name} at ${cleanCompany}`
-        : undefined,
-      mutualCount: degree === 1 ? 14 : 6,
-      bridgeIds: matchedBridge ? [matchedBridge.id] : [],
-      targetRole: canonicalOpp?.role ?? cleanRole,
-      outreachStatus: "Not Contacted",
-      lastTouchpoint: "Added manually · Just now",
-      linkedinHandle: normalizeHandle(linkedinHandle, cleanName),
-      emailVerified: false,
-      source: "Unipile",
-      signals: [
-        "Added manually to BagChase relationship graph",
-        matchedBridge
-          ? `Warm 2nd-degree route linked via ${matchedBridge.name}`
-          : "Direct 1st-degree relationship ready for outreach",
-      ],
-    };
-
-    onAddContact(newContact);
-    onClose();
+      onAddContact(json.contact);
+      onClose();
+    } catch {
+      setError("Network error creating contact.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-3.5">
+    <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-3.5">
       <DialogHeader>
         <DialogTitle className="text-base font-semibold tracking-tight">
-          Add LinkedIn Contact
+          Add Network Contact
         </DialogTitle>
         <DialogDescription className="text-xs leading-relaxed">
-          Add a 1st-degree bridge or 2nd-degree target directly into your
-          relationship graph and directory.
+          Persist a 1st-degree contact, 2nd-degree bridge target, or
+          Shared-Affinity decision-maker directly to Supabase.
         </DialogDescription>
       </DialogHeader>
 
@@ -169,7 +146,7 @@ function AddContactForm({
               required
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Samir Patel"
+              placeholder="Claire Bennett"
               className="h-8 text-xs"
             />
           </label>
@@ -183,7 +160,7 @@ function AddContactForm({
               list="network-company-suggestions"
               value={company}
               onChange={(e) => setCompany(e.target.value)}
-              placeholder="Anthropic, Stripe, Vercel…"
+              placeholder="Acme Corp"
               className="h-8 text-xs"
             />
             <datalist id="network-company-suggestions">
@@ -201,16 +178,16 @@ function AddContactForm({
             </span>
             <Input
               required
-              value={role}
-              onChange={(e) => setRole(e.target.value)}
-              placeholder="Staff Product Engineer"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Chief of Staff"
               className="h-8 text-xs"
             />
           </label>
 
           <div className="flex flex-col gap-1">
             <span className="text-[11px] font-medium text-muted-foreground">
-              Category
+              Role Category
             </span>
             <Select
               value={roleCategory}
@@ -232,47 +209,87 @@ function AddContactForm({
           </div>
         </div>
 
-        <div className="grid gap-2.5 sm:grid-cols-2">
-          <div className="flex flex-col gap-1">
-            <span className="text-[11px] font-medium text-muted-foreground">
-              Connection degree
-            </span>
-            <div className="grid h-8 grid-cols-2 gap-1 rounded-md border bg-muted/40 p-0.5">
-              {([1, 2] as const).map((deg) => (
-                <button
-                  key={deg}
-                  type="button"
-                  onClick={() => setDegree(deg)}
-                  className={cn(
-                    "cursor-pointer rounded-sm font-mono text-[11px] transition-colors",
-                    degree === deg
-                      ? "bg-background font-medium text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  {deg === 1 ? "1st degree" : "2nd degree"}
-                </button>
-              ))}
-            </div>
+        {/* 4-Tier Selector */}
+        <div className="flex flex-col gap-1">
+          <span className="text-[11px] font-medium text-muted-foreground">
+            Connection &amp; Affinity Tier
+          </span>
+          <div className="grid grid-cols-2 gap-1 rounded-md border bg-muted/40 p-1 sm:grid-cols-4">
+            {CONNECTION_TIERS.map((tier) => (
+              <button
+                key={tier.value}
+                type="button"
+                onClick={() => setConnectionTier(tier.value)}
+                className={cn(
+                  "cursor-pointer rounded-sm px-2 py-1 font-mono text-[10.5px] transition-colors",
+                  connectionTier === tier.value
+                    ? "bg-background font-medium text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {tier.shortLabel}
+              </button>
+            ))}
           </div>
+        </div>
+
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          <label className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-muted-foreground">
+              Work email (optional)
+            </span>
+            <Input
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="claire@acme.com"
+              className="h-8 font-mono text-xs"
+            />
+          </label>
 
           <label className="flex flex-col gap-1">
             <span className="text-[11px] font-medium text-muted-foreground">
-              LinkedIn handle
+              LinkedIn URL / handle
             </span>
             <Input
               value={linkedinHandle}
               onChange={(e) => setLinkedinHandle(e.target.value)}
-              placeholder="in/samir-patel"
+              placeholder="in/claire-bennett"
               className="h-8 font-mono text-xs"
             />
           </label>
         </div>
 
-        {degree === 2 ? (
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          <label className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-muted-foreground">
+              Shared Affinity / Context Note
+            </span>
+            <Input
+              value={sharedAffinityNote}
+              onChange={(e) => setSharedAffinityNote(e.target.value)}
+              placeholder="SMU alum, former colleague…"
+              className="h-8 text-xs"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-muted-foreground">
+              Location (optional)
+            </span>
+            <Input
+              value={location}
+              onChange={(e) => setLocation(e.target.value)}
+              placeholder="Dallas, TX / Remote"
+              className="h-8 text-xs"
+            />
+          </label>
+        </div>
+
+        {connectionTier === "inferred_2nd_bridge" && bridges.length > 0 && (
           <div className="flex flex-col gap-1">
             <span className="text-[11px] font-medium text-muted-foreground">
-              Bridge contact (optional)
+              1st-Degree Bridge Contact (optional)
             </span>
             <Select
               value={bridgeId}
@@ -292,7 +309,7 @@ function AddContactForm({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="none">No bridge selected</SelectItem>
-                {bridges.map((b) => (
+                {bridges.slice(0, 40).map((b) => (
                   <SelectItem key={b.id} value={b.id}>
                     {b.name} · {b.company}
                   </SelectItem>
@@ -300,11 +317,65 @@ function AddContactForm({
               </SelectContent>
             </Select>
           </div>
-        ) : null}
+        )}
+
+        {opportunities.length > 0 && (
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-muted-foreground">
+              Link to Pipeline Opportunity (optional)
+            </span>
+            <Select
+              value={opportunityId}
+              onValueChange={(val) => {
+                if (val) setOpportunityId(val);
+              }}
+            >
+              <SelectTrigger className="h-8 text-xs">
+                <SelectValue>
+                  {opportunityId === "none"
+                    ? "None"
+                    : (() => {
+                        const o = opportunities.find(
+                          (x) => x.id === opportunityId
+                        );
+                        return o ? `${o.company} · ${o.role}` : "None";
+                      })()}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">None</SelectItem>
+                {opportunities.map((o) => (
+                  <SelectItem key={o.id} value={o.id}>
+                    {o.company} · {o.role}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between pt-0.5">
+          <span className="text-xs text-muted-foreground">
+            Verify email with Hunter.io on save
+          </span>
+          <Switch
+            checked={verifyEmail}
+            onCheckedChange={setVerifyEmail}
+            aria-label="Verify email on save"
+          />
+        </div>
+
+        {error && (
+          <p className="rounded border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+            {error}
+          </p>
+        )}
       </div>
 
       <DialogFooter>
-        <DialogClose render={<Button type="button" variant="outline" size="sm" />}>
+        <DialogClose
+          render={<Button type="button" variant="outline" size="sm" />}
+        >
           Cancel
         </DialogClose>
         <Button
@@ -314,7 +385,7 @@ function AddContactForm({
           className="cursor-pointer gap-1"
         >
           <Plus className="size-3.5" strokeWidth={1.8} />
-          Add Contact
+          {saving ? "Saving…" : "Add Contact"}
         </Button>
       </DialogFooter>
     </form>
@@ -326,16 +397,18 @@ export function AddContactDialog({
   onOpenChange,
   companies,
   bridges,
+  opportunities,
   defaultCompany,
   onAddContact,
 }: AddContactDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
         {open ? (
           <AddContactForm
             companies={companies}
             bridges={bridges}
+            opportunities={opportunities}
             defaultCompany={defaultCompany}
             onAddContact={onAddContact}
             onClose={() => onOpenChange(false)}

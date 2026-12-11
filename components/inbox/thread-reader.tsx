@@ -11,6 +11,7 @@ import {
   CopyIcon,
   ForwardIcon,
   Link2Icon,
+  Loader2Icon,
   MailIcon,
   MailOpenIcon,
   MoreHorizontalIcon,
@@ -20,11 +21,13 @@ import {
   ReplyIcon,
   RotateCcwIcon,
   SendIcon,
+  SparklesIcon,
   StarIcon,
   TagIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { SequenceStatusPill } from "@/components/inbox/sequence-status-pill";
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -40,69 +43,42 @@ import {
   SelectTrigger,
 } from "@/components/ui/select";
 import {
-  INITIAL_PIPELINE_CARDS,
-  PIPELINE_COLUMNS,
-  type KanbanStage,
-  type PipelineCard,
-} from "@/lib/pipeline/data";
-import { bagchaseHref } from "@/lib/bagchase/canonical";
-import {
-  buildVoiceDraft,
-  QUICK_ATTACHMENTS,
-  type EmailAttachment,
-  type EmailMessage,
-  type EmailThread,
-  type InboxVoiceStyle,
-} from "@/lib/inbox/data";
+  computeReminderPresetIso,
+  computeSchedulePresetIso,
+  computeSnoozePresetIso,
+  customDateToUtcIso,
+  formatInboxDateTime,
+  REMINDER_PRESET_OPTIONS,
+  SCHEDULE_PRESET_OPTIONS,
+  SNOOZE_PRESET_OPTIONS,
+} from "@/lib/gmail/time";
+import type {
+  InboxMessageView,
+  InboxThreadView,
+  InboxVoiceStyle,
+  OpportunitySummaryOption,
+  QuickAttachmentOption,
+} from "@/lib/gmail/types";
+import { PIPELINE_COLUMNS, type KanbanStage } from "@/lib/pipeline/data";
 import { cn } from "@/lib/utils";
 
 export type ReplyMode = "reply" | "reply-all" | "forward";
 
-const SNOOZE_PRESETS = [
-  "Later today, 4:00 PM",
-  "Tomorrow, 9:00 AM",
-  "Next Monday, 9:00 AM",
-];
-
-const SCHEDULE_PRESETS = [
-  "In 2 hours",
-  "Tomorrow, 8:00 AM",
-  "Monday, 9:00 AM",
-];
-
-const REMINDER_PRESETS = ["Tomorrow", "In 2 days", "Next Monday"] as const;
-
-const VOICE_STYLES: InboxVoiceStyle[] = ["Crisp", "Warm", "Technical"];
-
-function formatCustomDate(iso: string): string {
-  const parts = iso.split("-").map(Number);
-  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return iso;
-  const date = new Date(parts[0], parts[1] - 1, parts[2]);
-  return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-}
-
-function downloadAttachmentStub(att: EmailAttachment) {
-  const blob = new Blob([`Attachment: ${att.name} (${att.size})\n`], {
-    type: "text/plain;charset=utf-8",
-  });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = att.name;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
-}
+const VOICE_STYLES: InboxVoiceStyle[] = ["Crisp", "Warm", "Executive"];
 
 function MessageItem({
   message,
+  timezone,
   defaultOpen,
 }: {
-  message: EmailMessage;
+  message: InboxMessageView;
+  timezone: string;
   defaultOpen: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
+  const formattedTime = message.isScheduled
+    ? `Scheduled · ${formatInboxDateTime(message.sentAt, timezone)}`
+    : formatInboxDateTime(message.sentAt, timezone);
 
   if (!open) {
     return (
@@ -120,7 +96,7 @@ function MessageItem({
           </span>
         </div>
         <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
-          {message.timestamp}
+          {formattedTime}
         </span>
       </button>
     );
@@ -138,40 +114,48 @@ function MessageItem({
             <span className="text-[13px] font-medium text-foreground">
               {message.senderName}
             </span>
-            <span className="font-mono text-[11px] text-muted-foreground/80">
-              {message.senderEmail}
-            </span>
+            {message.senderEmail ? (
+              <span className="font-mono text-[11px] text-muted-foreground/80">
+                {message.senderEmail}
+              </span>
+            ) : null}
+            {message.isBounce ? (
+              <span className="rounded-sm border border-destructive/40 bg-destructive/10 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-destructive">
+                Bounce / DSN
+              </span>
+            ) : null}
           </div>
-          {message.to?.length || message.cc?.length ? (
+          {message.to.length || message.cc.length ? (
             <div className="font-mono text-[10px] text-muted-foreground/70">
-              {message.to?.length ? `to ${message.to.join(", ")}` : null}
-              {message.cc?.length ? ` · cc ${message.cc.join(", ")}` : null}
+              {message.to.length ? `to ${message.to.join(", ")}` : null}
+              {message.cc.length ? ` · cc ${message.cc.join(", ")}` : null}
             </div>
           ) : null}
         </button>
 
         <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
-          {message.timestamp}
+          {formattedTime}
         </span>
       </div>
 
-      <div className="mt-4 whitespace-pre-wrap text-[13.5px] leading-[1.72] text-foreground/90">
+      {/* Plain-text safe rendering (zero dangerouslySetInnerHTML XSS risk) */}
+      <div className="mt-4 whitespace-pre-wrap break-words text-[13.5px] leading-[1.72] text-foreground/90">
         {message.body}
       </div>
 
-      {message.attachments && message.attachments.length > 0 ? (
+      {message.attachments.length > 0 ? (
         <div className="mt-4 flex flex-wrap gap-2">
           {message.attachments.map((att) => (
-            <button
+            <a
               key={att.id}
-              type="button"
-              onClick={() => downloadAttachmentStub(att)}
+              href={`/api/inbox/attachments/${encodeURIComponent(att.id)}`}
+              download={att.name}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm border border-border/70 px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
             >
               <PaperclipIcon className="size-3 text-primary" />
               <span className="text-foreground">{att.name}</span>
               <span className="text-[10px]">{att.size}</span>
-            </button>
+            </a>
           ))}
         </div>
       ) : null}
@@ -182,6 +166,9 @@ function MessageItem({
 function ThreadReaderBody({
   thread,
   allLabels,
+  opportunities,
+  quickAttachments,
+  timezone,
   replyMode,
   onReplyModeChange,
   replyInputRef,
@@ -194,6 +181,7 @@ function ThreadReaderBody({
   onSnooze,
   onUnsnooze,
   onCancelSchedule,
+  onSequenceAction,
   onToggleLabel,
   onCreateLabel,
   onTrash,
@@ -208,8 +196,11 @@ function ThreadReaderBody({
   onOpenDraftEditor,
   onOpenShortcuts,
 }: {
-  thread: EmailThread;
+  thread: InboxThreadView;
   allLabels: string[];
+  opportunities: OpportunitySummaryOption[];
+  quickAttachments: QuickAttachmentOption[];
+  timezone: string;
   replyMode: ReplyMode;
   onReplyModeChange: (mode: ReplyMode) => void;
   replyInputRef: RefObject<HTMLTextAreaElement | null>;
@@ -219,9 +210,10 @@ function ThreadReaderBody({
   onToggleStar: () => void;
   onToggleUnread: () => void;
   onToggleArchive: () => void;
-  onSnooze: (until: string) => void;
+  onSnooze: (untilIso: string, label: string) => void;
   onUnsnooze: () => void;
   onCancelSchedule: () => void;
+  onSequenceAction: (action: "pause" | "resume" | "cancel") => void;
   onToggleLabel: (label: string) => void;
   onCreateLabel: (label: string) => void;
   onTrash: () => void;
@@ -229,7 +221,7 @@ function ThreadReaderBody({
   onDeleteForever: () => void;
   onToggleNeedsReply: () => void;
   onStageChange: (stage: KanbanStage) => void;
-  onLinkOpportunity: (card: PipelineCard) => void;
+  onLinkOpportunity: (opp: OpportunitySummaryOption) => void;
   onApplyDetectedStage: () => void;
   onSendReply: (params: {
     body: string;
@@ -237,25 +229,30 @@ function ThreadReaderBody({
     to: string[];
     cc: string[];
     bcc: string[];
-    attachments: EmailAttachment[];
-    followUpReminder: string | null;
-    scheduledFor?: string | null;
-  }) => void;
-  onSaveReplyDraft: (body: string) => void;
-  onOpenDraftEditor: (draft: EmailThread) => void;
+    attachments: QuickAttachmentOption[];
+    followUpRemindAt: string | null;
+    scheduledFor: string | null;
+  }) => Promise<boolean>;
+  onSaveReplyDraft: (body: string) => Promise<void>;
+  onOpenDraftEditor: (draft: InboxThreadView) => void;
   onOpenShortcuts: () => void;
 }) {
   const [replyDraft, setReplyDraft] = useState("");
   const [forwardTo, setForwardTo] = useState("");
   const [showCcBcc, setShowCcBcc] = useState(
-    replyMode === "reply-all" && Boolean(thread.cc?.length)
+    replyMode === "reply-all" && thread.cc.length > 0
   );
-  const [ccRaw, setCcRaw] = useState((thread.cc ?? []).join(", "));
+  const [ccRaw, setCcRaw] = useState(thread.cc.join(", "));
   const [bccRaw, setBccRaw] = useState("");
-  const [attachments, setAttachments] = useState<EmailAttachment[]>([]);
-  const [followUpReminder, setFollowUpReminder] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<QuickAttachmentOption[]>([]);
+  const [followUpRemindAt, setFollowUpRemindAt] = useState<string | null>(null);
+  const [followUpLabel, setFollowUpLabel] = useState<string | null>(null);
   const [customReminderDate, setCustomReminderDate] = useState("");
   const [voiceStyle, setVoiceStyle] = useState<InboxVoiceStyle>("Crisp");
+  const [aiDrafting, setAiDrafting] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [replyError, setReplyError] = useState<string | null>(null);
   const [newLabelDraft, setNewLabelDraft] = useState("");
   const [copiedEmail, setCopiedEmail] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -264,30 +261,70 @@ function ThreadReaderBody({
 
   function switchMode(mode: ReplyMode) {
     onReplyModeChange(mode);
-    if (mode === "reply-all" && thread.cc?.length) {
+    if (mode === "reply-all" && thread.cc.length > 0) {
       setShowCcBcc(true);
       setCcRaw(thread.cc.join(", "));
     }
     if (mode === "forward" && !replyDraft.trim() && thread.messages.length > 0) {
       const latest = thread.messages[thread.messages.length - 1];
       setReplyDraft(
-        `\n\n---------- Forwarded message ----------\nFrom: ${latest.senderName} <${latest.senderEmail}>\nDate: ${latest.timestamp}\nSubject: ${thread.subject}\n\n${latest.body}`
+        `\n\n---------- Forwarded message ----------\nFrom: ${latest.senderName} <${latest.senderEmail}>\nDate: ${formatInboxDateTime(latest.sentAt, timezone)}\nSubject: ${thread.subject}\n\n${latest.body}`
       );
     }
     replyInputRef.current?.focus();
   }
 
-  function submit(scheduledFor?: string) {
+  async function requestAiDraft(style: InboxVoiceStyle) {
+    setVoiceStyle(style);
+    setAiDrafting(true);
+    setReplyError(null);
+    try {
+      const res = await fetch("/api/inbox/ai-reply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          threadId: thread.id,
+          voiceStyle: style,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        draft?: string;
+        error?: string;
+      };
+      if (res.ok && data.draft) {
+        setReplyDraft(data.draft);
+        replyInputRef.current?.focus();
+      } else if (thread.suggestedDraft) {
+        setReplyDraft(thread.suggestedDraft);
+        if (data.error) setReplyError(data.error);
+      } else {
+        setReplyError(data.error || "Could not generate AI reply.");
+      }
+    } catch {
+      if (thread.suggestedDraft) {
+        setReplyDraft(thread.suggestedDraft);
+      } else {
+        setReplyError("Network error requesting AI draft.");
+      }
+    } finally {
+      setAiDrafting(false);
+    }
+  }
+
+  async function submit(scheduledForIso?: string) {
     const trimmed = replyDraft.trim();
-    if (!trimmed) return;
+    if (!trimmed || sending) return;
     const recipients =
       replyMode === "forward"
         ? forwardTo
             .split(/[,\s]+/)
             .map((s) => s.trim())
             .filter(Boolean)
-        : [thread.fromEmail];
-    if (replyMode === "forward" && recipients.length === 0) return;
+        : [thread.fromEmail].filter(Boolean);
+    if (recipients.length === 0) {
+      setReplyError("Recipient email is required.");
+      return;
+    }
 
     const cc = showCcBcc
       ? ccRaw
@@ -295,7 +332,7 @@ function ThreadReaderBody({
           .map((s) => s.trim())
           .filter(Boolean)
       : replyMode === "reply-all"
-        ? (thread.cc ?? [])
+        ? thread.cc
         : [];
     const bcc = showCcBcc
       ? bccRaw
@@ -304,34 +341,80 @@ function ThreadReaderBody({
           .filter(Boolean)
       : [];
 
-    onSendReply({
-      body: trimmed,
-      mode: replyMode,
-      to: recipients,
-      cc,
-      bcc,
-      attachments,
-      followUpReminder,
-      scheduledFor: scheduledFor ?? null,
-    });
-    setReplyDraft("");
-    setForwardTo("");
-    setAttachments([]);
-    setFollowUpReminder(null);
-    setCustomReminderDate("");
+    setSending(true);
+    setReplyError(null);
+    try {
+      const ok = await onSendReply({
+        body: trimmed,
+        mode: replyMode,
+        to: recipients,
+        cc,
+        bcc,
+        attachments,
+        followUpRemindAt,
+        scheduledFor: scheduledForIso ?? null,
+      });
+      if (ok) {
+        setReplyDraft("");
+        setForwardTo("");
+        setAttachments([]);
+        setFollowUpRemindAt(null);
+        setFollowUpLabel(null);
+        setCustomReminderDate("");
+      }
+    } finally {
+      setSending(false);
+    }
   }
 
-  function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files ?? []);
     if (files.length === 0) return;
-    const added: EmailAttachment[] = files.map((f) => ({
-      id: `att-${Date.now()}-${f.name}`,
-      name: f.name,
-      size: `${Math.max(1, Math.round(f.size / 1024))} KB`,
-      kind: f.name.endsWith(".pdf") ? "pdf" : "file",
-    }));
-    setAttachments((prev) => [...prev, ...added]);
-    e.target.value = "";
+    setUploading(true);
+    setReplyError(null);
+    try {
+      for (const file of files) {
+        const fd = new FormData();
+        fd.append("file", file);
+        const res = await fetch("/api/inbox/attachments/upload", {
+          method: "POST",
+          body: fd,
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          id?: string;
+          bucket?: string;
+          path?: string;
+          filename?: string;
+          mimeType?: string;
+          sizeBytes?: number;
+          size?: string;
+          kind?: "pdf" | "doc" | "md" | "file";
+          error?: string;
+        };
+        if (!res.ok || !data.path) {
+          setReplyError(data.error || "Failed to upload attachment.");
+          continue;
+        }
+        const uploadedPath = data.path;
+        setAttachments((prev) => [
+          ...prev,
+          {
+            id: data.id ?? `att-${Date.now()}`,
+            name: data.filename ?? file.name,
+            size: data.size ?? "File",
+            sizeBytes: data.sizeBytes ?? file.size,
+            mimeType: data.mimeType ?? file.type,
+            kind: data.kind ?? "file",
+            storageBucket: data.bucket ?? "document-uploads",
+            storagePath: uploadedPath,
+            sourceLabel: "Uploaded",
+          },
+        ]);
+      }
+    } finally {
+      setUploading(false);
+      e.target.value = "";
+    }
   }
 
   return (
@@ -348,69 +431,82 @@ function ThreadReaderBody({
             <ArrowLeftIcon className="size-3.5" />
           </button>
 
-          <Link
-            href={bagchaseHref.pipeline(thread.opportunityId)}
-            className="truncate text-xs text-muted-foreground transition-colors hover:text-foreground"
-          >
-            <span className="font-medium text-foreground">{thread.company}</span>
-            <span className="hidden sm:inline"> · {thread.role}</span>
-          </Link>
-
-          <span className="text-border">·</span>
-
-          <Select
-            value={thread.stage}
-            onValueChange={(val) => {
-              if (val) onStageChange(val as KanbanStage);
-            }}
-          >
-            <SelectTrigger
-              size="sm"
-              className="h-6 border-0 bg-transparent px-1 font-mono text-[11px] text-primary shadow-none hover:bg-muted/60 dark:bg-transparent"
+          {thread.opportunityId ? (
+            <Link
+              href={`/pipeline?card=${encodeURIComponent(thread.opportunityId)}`}
+              className="truncate text-xs text-muted-foreground transition-colors hover:text-foreground"
             >
-              <span>{thread.stage}</span>
-            </SelectTrigger>
-            <SelectContent align="start">
-              {PIPELINE_COLUMNS.map((col) => (
-                <SelectItem key={col.id} value={col.id}>
-                  {col.title}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+              <span className="font-medium text-foreground">{thread.company}</span>
+              {thread.role ? (
+                <span className="hidden sm:inline"> · {thread.role}</span>
+              ) : null}
+            </Link>
+          ) : (
+            <span className="truncate text-xs font-medium text-foreground">
+              {thread.company}
+            </span>
+          )}
 
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              title="Link thread to another role"
-              aria-label="Link role"
-              className="hidden h-6 shrink-0 cursor-pointer items-center gap-1 rounded-sm px-1.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground sm:inline-flex"
-            >
-              <Link2Icon className="size-3" />
-              <span>Link role</span>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="max-h-64 min-w-60">
-              {INITIAL_PIPELINE_CARDS.map((card) => {
-                const isLinked = card.id === thread.opportunityId;
-                return (
-                  <DropdownMenuItem
-                    key={card.id}
-                    className="flex cursor-pointer items-center justify-between gap-2 text-xs"
-                    onClick={() => onLinkOpportunity(card)}
-                  >
-                    <span className="truncate">
-                      <span className="font-medium text-foreground">
-                        {card.company}
-                      </span>{" "}
-                      <span className="text-muted-foreground">· {card.role}</span>
-                    </span>
-                    {isLinked ? (
-                      <CheckIcon className="size-3 shrink-0 text-primary" />
-                    ) : null}
-                  </DropdownMenuItem>
-                );
-              })}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          {thread.stage ? (
+            <>
+              <span className="text-border">·</span>
+              <Select
+                value={thread.stage}
+                onValueChange={(val) => {
+                  if (val) onStageChange(val as KanbanStage);
+                }}
+              >
+                <SelectTrigger
+                  size="sm"
+                  className="h-6 border-0 bg-transparent px-1 font-mono text-[11px] text-primary shadow-none hover:bg-muted/60 dark:bg-transparent"
+                >
+                  <span>{thread.stage}</span>
+                </SelectTrigger>
+                <SelectContent align="start">
+                  {PIPELINE_COLUMNS.map((col) => (
+                    <SelectItem key={col.id} value={col.id}>
+                      {col.title}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </>
+          ) : null}
+
+          {opportunities.length > 0 ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                title="Link thread to an opportunity"
+                aria-label="Link role"
+                className="hidden h-6 shrink-0 cursor-pointer items-center gap-1 rounded-sm px-1.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground sm:inline-flex"
+              >
+                <Link2Icon className="size-3" />
+                <span>Link role</span>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="max-h-64 min-w-60">
+                {opportunities.map((opp) => {
+                  const isLinked = opp.id === thread.opportunityId;
+                  return (
+                    <DropdownMenuItem
+                      key={opp.id}
+                      className="flex cursor-pointer items-center justify-between gap-2 text-xs"
+                      onClick={() => onLinkOpportunity(opp)}
+                    >
+                      <span className="truncate">
+                        <span className="font-medium text-foreground">
+                          {opp.company}
+                        </span>{" "}
+                        <span className="text-muted-foreground">· {opp.role}</span>
+                      </span>
+                      {isLinked ? (
+                        <CheckIcon className="size-3 shrink-0 text-primary" />
+                      ) : null}
+                    </DropdownMenuItem>
+                  );
+                })}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : null}
         </div>
 
         {/* Standard Email Action Icons */}
@@ -444,7 +540,6 @@ function ThreadReaderBody({
             )}
           </button>
 
-          {/* Snooze menu */}
           <DropdownMenu>
             <DropdownMenuTrigger
               title="Snooze (H)"
@@ -459,13 +554,18 @@ function ThreadReaderBody({
               <ClockIcon className="size-3.5" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-44">
-              {SNOOZE_PRESETS.map((preset) => (
+              {SNOOZE_PRESET_OPTIONS.map((preset) => (
                 <DropdownMenuItem
-                  key={preset}
+                  key={preset.key}
                   className="cursor-pointer text-xs"
-                  onClick={() => onSnooze(preset)}
+                  onClick={() =>
+                    onSnooze(
+                      computeSnoozePresetIso(preset.key, timezone),
+                      preset.label
+                    )
+                  }
                 >
-                  {preset}
+                  {preset.label}
                 </DropdownMenuItem>
               ))}
               {thread.snoozedUntil ? (
@@ -482,7 +582,6 @@ function ThreadReaderBody({
             </DropdownMenuContent>
           </DropdownMenu>
 
-          {/* Labels menu */}
           <DropdownMenu
             open={labelsMenuOpen}
             onOpenChange={onLabelsMenuOpenChange}
@@ -621,15 +720,31 @@ function ThreadReaderBody({
       {/* Scrollable Thread Content */}
       <div className="quiet-scrollbar flex-1 overflow-y-auto px-5 py-6 md:px-10">
         <div className="mx-auto max-w-2xl">
-          {/* Subject & quiet labels */}
+          {/* Subject & quiet labels + sequence pill */}
           <div className="mb-4 space-y-2">
-            <h1 className="font-heading text-lg font-semibold tracking-tight text-foreground">
-              {thread.subject}
-            </h1>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="font-heading text-lg font-semibold tracking-tight text-foreground">
+                {thread.subject}
+              </h1>
+              <SequenceStatusPill
+                enrollment={thread.enrollment}
+                timezone={timezone}
+              />
+            </div>
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-              <span>{thread.compRange}</span>
-              <span className="opacity-40">·</span>
-              <span className="text-primary">{thread.matchScore}% match</span>
+              {thread.compRange ? <span>{thread.compRange}</span> : null}
+              {thread.fitScore !== null ? (
+                <>
+                  {thread.compRange ? <span className="opacity-40">·</span> : null}
+                  <span className="text-primary">Fit {thread.fitScore}</span>
+                </>
+              ) : null}
+              {thread.conversionScore !== null ? (
+                <>
+                  <span className="opacity-40">·</span>
+                  <span>Convert {thread.conversionScore}</span>
+                </>
+              ) : null}
               {threadLabels.map((lbl) => (
                 <span
                   key={lbl}
@@ -641,6 +756,63 @@ function ThreadReaderBody({
               ))}
             </div>
           </div>
+
+          {/* Inline Sequence Controls Strip */}
+          {thread.enrollment &&
+          ["active", "paused", "replied", "bounced"].includes(
+            thread.enrollment.status
+          ) ? (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-y border-border/60 py-2 text-xs">
+              <span className="text-muted-foreground">
+                {thread.enrollment.status === "active"
+                  ? thread.enrollment.nextSendAt
+                    ? `Active sequence · next touch ${formatInboxDateTime(thread.enrollment.nextSendAt, timezone)}`
+                    : "Active multi-touch sequence (auto-stops on reply)"
+                  : thread.enrollment.status === "replied"
+                    ? "Reply detected — remaining follow-up touches were automatically canceled."
+                    : thread.enrollment.status === "bounced"
+                      ? "Bounce detected — sequence stopped and contact marked Bounced."
+                      : "Sequence is currently paused."}
+              </span>
+              <div className="flex items-center gap-3 font-mono text-[10px] uppercase tracking-wider">
+                {thread.enrollment.status === "active" ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onSequenceAction("pause")}
+                      className="cursor-pointer text-primary hover:underline"
+                    >
+                      Pause Sequence
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSequenceAction("cancel")}
+                      className="cursor-pointer text-destructive hover:underline"
+                    >
+                      Cancel Touches
+                    </button>
+                  </>
+                ) : thread.enrollment.status === "paused" ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onSequenceAction("resume")}
+                      className="cursor-pointer text-primary hover:underline"
+                    >
+                      Resume
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSequenceAction("cancel")}
+                      className="cursor-pointer text-destructive hover:underline"
+                    >
+                      Cancel Touches
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
 
           {/* Quiet Contextual Status Strips */}
           {thread.trashed ? (
@@ -670,7 +842,7 @@ function ThreadReaderBody({
               <span className="text-muted-foreground">
                 Snoozed until{" "}
                 <strong className="font-medium text-foreground">
-                  {thread.snoozedUntil}
+                  {formatInboxDateTime(thread.snoozedUntil, timezone)}
                 </strong>
               </span>
               <button
@@ -688,7 +860,7 @@ function ThreadReaderBody({
               <span className="text-muted-foreground">
                 Scheduled to send{" "}
                 <strong className="font-medium text-foreground">
-                  {thread.scheduledFor}
+                  {formatInboxDateTime(thread.scheduledFor, timezone)}
                 </strong>
               </span>
               <button
@@ -725,7 +897,7 @@ function ThreadReaderBody({
                 <span>
                   Draft to{" "}
                   <strong className="font-medium text-foreground">
-                    {thread.fromEmail}
+                    {thread.fromEmail || "(no recipient)"}
                   </strong>
                 </span>
                 <button
@@ -746,6 +918,7 @@ function ThreadReaderBody({
                 <MessageItem
                   key={msg.id}
                   message={msg}
+                  timezone={timezone}
                   defaultOpen={idx === thread.messages.length - 1}
                 />
               ))}
@@ -754,10 +927,16 @@ function ThreadReaderBody({
         </div>
       </div>
 
-      {/* Minimalist Full-Featured Reply / Reply All / Forward Composer */}
+      {/* Reply / Reply All / Forward Composer */}
       {!thread.isDraft && !thread.trashed ? (
         <div className="shrink-0 border-t border-border/60 bg-background px-5 py-3 md:px-10">
           <div className="mx-auto max-w-2xl">
+            {replyError ? (
+              <div className="mb-2 rounded-sm border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+                {replyError}
+              </div>
+            ) : null}
+
             {/* Mode bar */}
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-3">
@@ -798,50 +977,46 @@ function ThreadReaderBody({
                 >
                   Cc / Bcc
                 </button>
-                {thread.suggestedDraft ? (
-                  <div className="flex items-center gap-2">
-                    <div
-                      role="group"
-                      aria-label="Mirror voice style"
-                      className="inline-flex items-center gap-0.5 rounded-sm border border-border/60 p-0.5"
-                    >
-                      {VOICE_STYLES.map((style) => (
-                        <button
-                          key={style}
-                          type="button"
-                          onClick={() => {
-                            setVoiceStyle(style);
-                            if (replyDraft.trim()) {
-                              setReplyDraft(buildVoiceDraft(thread, style));
-                            }
-                          }}
-                          className={cn(
-                            "cursor-pointer rounded-[2px] px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wider transition-colors",
-                            voiceStyle === style
-                              ? "bg-muted font-medium text-foreground"
-                              : "text-muted-foreground hover:text-foreground"
-                          )}
-                        >
-                          {style}
-                        </button>
-                      ))}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setReplyDraft(buildVoiceDraft(thread, voiceStyle));
-                        replyInputRef.current?.focus();
-                      }}
-                      className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-primary hover:underline"
-                    >
-                      Use AI draft
-                    </button>
+                <div className="flex items-center gap-2">
+                  <div
+                    role="group"
+                    aria-label="AI voice style"
+                    className="inline-flex items-center gap-0.5 rounded-sm border border-border/60 p-0.5"
+                  >
+                    {VOICE_STYLES.map((style) => (
+                      <button
+                        key={style}
+                        type="button"
+                        disabled={aiDrafting}
+                        onClick={() => void requestAiDraft(style)}
+                        className={cn(
+                          "cursor-pointer rounded-[2px] px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wider transition-colors",
+                          voiceStyle === style
+                            ? "bg-muted font-medium text-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        {style}
+                      </button>
+                    ))}
                   </div>
-                ) : null}
+                  <button
+                    type="button"
+                    disabled={aiDrafting}
+                    onClick={() => void requestAiDraft(voiceStyle)}
+                    className="inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-primary hover:underline disabled:opacity-50"
+                  >
+                    {aiDrafting ? (
+                      <Loader2Icon className="size-3 animate-spin" />
+                    ) : (
+                      <SparklesIcon className="size-3" />
+                    )}
+                    AI draft
+                  </button>
+                </div>
               </div>
             </div>
 
-            {/* Optional Forward To / Cc / Bcc lines */}
             {replyMode === "forward" ? (
               <div className="mb-2 flex items-center gap-2 border-b border-border/50 pb-1.5">
                 <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
@@ -894,7 +1069,7 @@ function ThreadReaderBody({
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   e.preventDefault();
-                  submit();
+                  void submit();
                 }
               }}
               placeholder={
@@ -944,7 +1119,11 @@ function ThreadReaderBody({
                 />
                 <DropdownMenu>
                   <DropdownMenuTrigger className="inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground">
-                    <PaperclipIcon className="size-3" />
+                    {uploading ? (
+                      <Loader2Icon className="size-3 animate-spin" />
+                    ) : (
+                      <PaperclipIcon className="size-3" />
+                    )}
                     Attach
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="start" className="min-w-56">
@@ -954,7 +1133,7 @@ function ThreadReaderBody({
                     >
                       Upload from computer…
                     </DropdownMenuItem>
-                    {QUICK_ATTACHMENTS.map((att) => (
+                    {quickAttachments.map((att) => (
                       <DropdownMenuItem
                         key={att.id}
                         className="cursor-pointer text-xs"
@@ -976,20 +1155,18 @@ function ThreadReaderBody({
                   <DropdownMenuTrigger
                     className={cn(
                       "inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] uppercase tracking-wider transition-colors",
-                      followUpReminder
+                      followUpLabel
                         ? "text-primary"
                         : "text-muted-foreground hover:text-foreground"
                     )}
                   >
-                    {followUpReminder ? (
+                    {followUpLabel ? (
                       <CheckIcon className="size-3" />
                     ) : (
                       <ClockIcon className="size-3" />
                     )}
                     <span>
-                      {followUpReminder
-                        ? `Remind · ${followUpReminder}`
-                        : "Remind"}
+                      {followUpLabel ? `Remind · ${followUpLabel}` : "Remind"}
                     </span>
                     <ChevronDownIcon className="size-2.5 opacity-60" />
                   </DropdownMenuTrigger>
@@ -997,26 +1174,30 @@ function ThreadReaderBody({
                     <DropdownMenuItem
                       className="flex cursor-pointer items-center justify-between text-xs"
                       onClick={() => {
-                        setFollowUpReminder(null);
+                        setFollowUpRemindAt(null);
+                        setFollowUpLabel(null);
                         setCustomReminderDate("");
                       }}
                     >
                       <span>Off</span>
-                      {followUpReminder === null ? (
+                      {followUpLabel === null ? (
                         <CheckIcon className="size-3 text-primary" />
                       ) : null}
                     </DropdownMenuItem>
-                    {REMINDER_PRESETS.map((preset) => (
+                    {REMINDER_PRESET_OPTIONS.map((preset) => (
                       <DropdownMenuItem
-                        key={preset}
+                        key={preset.key}
                         className="flex cursor-pointer items-center justify-between text-xs"
                         onClick={() => {
-                          setFollowUpReminder(preset);
+                          setFollowUpRemindAt(
+                            computeReminderPresetIso(preset.key, timezone)
+                          );
+                          setFollowUpLabel(preset.label);
                           setCustomReminderDate("");
                         }}
                       >
-                        <span>{preset}</span>
-                        {followUpReminder === preset ? (
+                        <span>{preset.label}</span>
+                        {followUpLabel === preset.label ? (
                           <CheckIcon className="size-3 text-primary" />
                         ) : null}
                       </DropdownMenuItem>
@@ -1034,8 +1215,10 @@ function ThreadReaderBody({
                         onChange={(e) => {
                           const val = e.target.value;
                           setCustomReminderDate(val);
-                          if (val) {
-                            setFollowUpReminder(formatCustomDate(val));
+                          const iso = customDateToUtcIso(val, timezone);
+                          if (iso) {
+                            setFollowUpRemindAt(iso);
+                            setFollowUpLabel(val);
                           }
                         }}
                         className="h-7 w-full rounded-sm border border-border/70 bg-transparent px-2 font-mono text-[11px] text-foreground focus:border-primary focus:outline-none"
@@ -1047,8 +1230,8 @@ function ThreadReaderBody({
                 {replyDraft.trim() ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      onSaveReplyDraft(replyDraft.trim());
+                    onClick={async () => {
+                      await onSaveReplyDraft(replyDraft.trim());
                       setReplyDraft("");
                     }}
                     className="cursor-pointer font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground"
@@ -1062,6 +1245,7 @@ function ThreadReaderBody({
                 <DropdownMenu>
                   <DropdownMenuTrigger
                     disabled={
+                      sending ||
                       !replyDraft.trim() ||
                       (replyMode === "forward" && !forwardTo.trim())
                     }
@@ -1072,13 +1256,15 @@ function ThreadReaderBody({
                     <ChevronDownIcon className="size-3 opacity-60" />
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="min-w-44">
-                    {SCHEDULE_PRESETS.map((opt) => (
+                    {SCHEDULE_PRESET_OPTIONS.map((opt) => (
                       <DropdownMenuItem
-                        key={opt}
+                        key={opt.key}
                         className="cursor-pointer text-xs"
-                        onClick={() => submit(opt)}
+                        onClick={() =>
+                          void submit(computeSchedulePresetIso(opt.key, timezone))
+                        }
                       >
-                        {opt}
+                        {opt.label}
                       </DropdownMenuItem>
                     ))}
                   </DropdownMenuContent>
@@ -1087,13 +1273,18 @@ function ThreadReaderBody({
                 <button
                   type="button"
                   disabled={
+                    sending ||
                     !replyDraft.trim() ||
                     (replyMode === "forward" && !forwardTo.trim())
                   }
-                  onClick={() => submit()}
+                  onClick={() => void submit()}
                   className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-sm bg-primary px-3 font-mono text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <SendIcon className="size-3" />
+                  {sending ? (
+                    <Loader2Icon className="size-3 animate-spin" />
+                  ) : (
+                    <SendIcon className="size-3" />
+                  )}
                   Send
                 </button>
               </div>
@@ -1106,8 +1297,11 @@ function ThreadReaderBody({
 }
 
 export function ThreadReader(props: {
-  thread: EmailThread | null;
+  thread: InboxThreadView | null;
   allLabels: string[];
+  opportunities: OpportunitySummaryOption[];
+  quickAttachments: QuickAttachmentOption[];
+  timezone: string;
   replyMode: ReplyMode;
   onReplyModeChange: (mode: ReplyMode) => void;
   replyInputRef: RefObject<HTMLTextAreaElement | null>;
@@ -1117,9 +1311,10 @@ export function ThreadReader(props: {
   onToggleStar: () => void;
   onToggleUnread: () => void;
   onToggleArchive: () => void;
-  onSnooze: (until: string) => void;
+  onSnooze: (untilIso: string, label: string) => void;
   onUnsnooze: () => void;
   onCancelSchedule: () => void;
+  onSequenceAction: (action: "pause" | "resume" | "cancel") => void;
   onToggleLabel: (label: string) => void;
   onCreateLabel: (label: string) => void;
   onTrash: () => void;
@@ -1127,7 +1322,7 @@ export function ThreadReader(props: {
   onDeleteForever: () => void;
   onToggleNeedsReply: () => void;
   onStageChange: (stage: KanbanStage) => void;
-  onLinkOpportunity: (card: PipelineCard) => void;
+  onLinkOpportunity: (opp: OpportunitySummaryOption) => void;
   onApplyDetectedStage: () => void;
   onSendReply: (params: {
     body: string;
@@ -1135,12 +1330,12 @@ export function ThreadReader(props: {
     to: string[];
     cc: string[];
     bcc: string[];
-    attachments: EmailAttachment[];
-    followUpReminder: string | null;
-    scheduledFor?: string | null;
-  }) => void;
-  onSaveReplyDraft: (body: string) => void;
-  onOpenDraftEditor: (draft: EmailThread) => void;
+    attachments: QuickAttachmentOption[];
+    followUpRemindAt: string | null;
+    scheduledFor: string | null;
+  }) => Promise<boolean>;
+  onSaveReplyDraft: (body: string) => Promise<void>;
+  onOpenDraftEditor: (draft: InboxThreadView) => void;
   onOpenShortcuts: () => void;
 }) {
   if (!props.thread) {

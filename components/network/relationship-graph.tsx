@@ -1,25 +1,31 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { RefreshCw02 } from "@untitledui/icons";
+import { RefreshCw02, UploadCloud01 } from "@untitledui/icons";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
 import {
-  CANDIDATE_NODE,
+  getPrimaryAffinityLabel,
+  type CandidateNode,
   type GraphEdge,
   type NetworkContact,
   type WarmPathSummary,
 } from "@/lib/network/data";
+import { cn } from "@/lib/utils";
 
 interface RelationshipGraphProps {
+  candidateNode: CandidateNode;
   bridges: NetworkContact[];
   targets: NetworkContact[];
   edges: GraphEdge[];
   matchingIds: Set<string>;
   selectedId: string | null;
   warmPath: WarmPathSummary;
+  totalContactsCount: number;
+  graphWindowed: boolean;
   onSelectContact: (contactId: string) => void;
   onResetFilters: () => void;
+  onSwitchToDirectory: () => void;
+  onOpenIntegrations: () => void;
 }
 
 interface PositionedNode {
@@ -32,10 +38,10 @@ interface PositionedNode {
   contact?: NetworkContact;
 }
 
-const VIEW_WIDTH = 940;
-const ANCHOR_X = 96;
-const BRIDGE_X = 374;
-const TARGET_X = 720;
+const VIEW_WIDTH = 960;
+const ANCHOR_X = 94;
+const BRIDGE_X = 378;
+const TARGET_X = 735;
 
 function distributeY(count: number, top: number, bottom: number): number[] {
   if (count <= 0) return [];
@@ -60,20 +66,41 @@ function buildCubicPath(
 }
 
 function getStatusColor(status: NetworkContact["outreachStatus"]): string {
-  if (status === "Replied") return "var(--primary)";
-  if (status === "Intro Requested") return "#f59e0b";
+  if (status === "Replied") return "#10b981";
+  if (status === "Intro Requested" || status === "Sequenced") return "#f59e0b";
+  if (status === "Draft Ready") return "var(--primary)";
+  if (status === "Bounced") return "var(--destructive)";
   return "var(--muted-foreground)";
 }
 
+function getTierAccent(tier: NetworkContact["connectionTier"]): string {
+  switch (tier) {
+    case "direct_1st":
+      return "#10b981";
+    case "inferred_2nd_bridge":
+      return "var(--primary)";
+    case "shared_affinity":
+      return "#f59e0b";
+    case "cold":
+    default:
+      return "var(--muted-foreground)";
+  }
+}
+
 export function RelationshipGraph({
+  candidateNode,
   bridges,
   targets,
   edges,
   matchingIds,
   selectedId,
   warmPath,
+  totalContactsCount,
+  graphWindowed,
   onSelectContact,
   onResetFilters,
+  onSwitchToDirectory,
+  onOpenIntegrations,
 }: RelationshipGraphProps) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
 
@@ -86,48 +113,56 @@ export function RelationshipGraph({
     [warmPath.edgeIds]
   );
 
+  // Cap SVG column density cleanly at 25 bridges + 25 targets for crisp layout
+  const visibleBridges = useMemo(() => bridges.slice(0, 25), [bridges]);
+  const visibleTargets = useMemo(() => targets.slice(0, 25), [targets]);
+
   const viewHeight = Math.max(
     590,
-    Math.max(bridges.length, targets.length) * 84 + 120
+    Math.max(visibleBridges.length, visibleTargets.length) * 82 + 120
   );
 
   const positioned = useMemo(() => {
     const map = new Map<string, PositionedNode>();
 
     const anchorNode: PositionedNode = {
-      id: CANDIDATE_NODE.id,
+      id: candidateNode.id,
       x: ANCHOR_X,
       y: Math.round(viewHeight / 2),
-      width: 132,
-      height: 62,
+      width: 136,
+      height: 64,
       kind: "you",
     };
     map.set(anchorNode.id, anchorNode);
 
-    const bridgeYs = distributeY(bridges.length, 92, viewHeight - 64);
-    bridges.forEach((b, idx) => {
+    const bridgeYs = distributeY(visibleBridges.length, 92, viewHeight - 64);
+    visibleBridges.forEach((b, idx) => {
       map.set(b.id, {
         id: b.id,
         x: BRIDGE_X,
         y: bridgeYs[idx] ?? viewHeight / 2,
-        width: 214,
-        height: 56,
+        width: 218,
+        height: 58,
         kind: "bridge",
         contact: b,
       });
     });
 
-    const targetTop = targets.length > 7 ? 72 : 94;
+    const targetTop = visibleTargets.length > 7 ? 72 : 92;
     const targetBottom =
-      targets.length > 7 ? viewHeight - 44 : viewHeight - 64;
-    const targetYs = distributeY(targets.length, targetTop, targetBottom);
-    const targetHeight = targets.length > 7 ? 52 : 54;
-    targets.forEach((t, idx) => {
+      visibleTargets.length > 7 ? viewHeight - 44 : viewHeight - 64;
+    const targetYs = distributeY(
+      visibleTargets.length,
+      targetTop,
+      targetBottom
+    );
+    const targetHeight = visibleTargets.length > 7 ? 56 : 58;
+    visibleTargets.forEach((t, idx) => {
       map.set(t.id, {
         id: t.id,
         x: TARGET_X,
         y: targetYs[idx] ?? viewHeight / 2,
-        width: 224,
+        width: 234,
         height: targetHeight,
         kind: "target",
         contact: t,
@@ -137,10 +172,10 @@ export function RelationshipGraph({
     return {
       anchorNode,
       map,
-      bridgeNodes: bridges.map((b) => map.get(b.id)!),
-      targetNodes: targets.map((t) => map.get(t.id)!),
+      bridgeNodes: visibleBridges.map((b) => map.get(b.id)!),
+      targetNodes: visibleTargets.map((t) => map.get(t.id)!),
     };
-  }, [bridges, targets, viewHeight]);
+  }, [candidateNode.id, visibleBridges, visibleTargets, viewHeight]);
 
   const visibleEdges = useMemo(() => {
     return edges.filter(
@@ -149,36 +184,64 @@ export function RelationshipGraph({
   }, [edges, positioned.map]);
 
   const hasSelection = Boolean(selectedId);
-  const isEmpty = bridges.length === 0 && targets.length === 0;
+  const isEmpty = visibleBridges.length === 0 && visibleTargets.length === 0;
+  const visibleNodeCount = visibleBridges.length + visibleTargets.length;
+  const isTruncated =
+    graphWindowed || totalContactsCount > visibleNodeCount;
 
   if (isEmpty) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 bg-background p-8 text-center">
-        <p className="text-sm font-medium text-foreground">
-          No contacts match the active filters
-        </p>
-        <p className="max-w-xs text-xs text-muted-foreground">
-          Adjust company, degree, role, or search terms to inspect warm intro
-          routes.
-        </p>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          onClick={onResetFilters}
-          className="mt-1 h-7 cursor-pointer gap-1.5 text-xs text-muted-foreground hover:text-foreground"
-        >
-          <RefreshCw02 className="size-3.5" strokeWidth={1.6} />
-          Reset filters
-        </Button>
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 bg-background p-8 text-center">
+        {totalContactsCount === 0 ? (
+          <>
+            <p className="text-sm font-medium text-foreground">
+              Your relationship graph is ready to seed
+            </p>
+            <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
+              Import your LinkedIn <code>Connections.csv</code> (zero ban risk),
+              mine Gmail correspondents, or click{" "}
+              <strong>Enrich Decision Makers</strong> to uncover 1st-degree,
+              2nd-degree bridge, and Shared Affinity (e.g. SMU) paths.
+            </p>
+            <Button
+              type="button"
+              size="sm"
+              onClick={onOpenIntegrations}
+              className="mt-1 h-8 cursor-pointer gap-1.5 text-xs"
+            >
+              <UploadCloud01 className="size-3.5" strokeWidth={1.7} />
+              Import LinkedIn CSV / Configure Sources
+            </Button>
+          </>
+        ) : (
+          <>
+            <p className="text-sm font-medium text-foreground">
+              No contacts match the active filters
+            </p>
+            <p className="max-w-xs text-xs text-muted-foreground">
+              Adjust company, connection tier, role, or search terms to inspect
+              warm paths.
+            </p>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={onResetFilters}
+              className="mt-1 h-7 cursor-pointer gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+            >
+              <RefreshCw02 className="size-3.5" strokeWidth={1.6} />
+              Reset filters
+            </Button>
+          </>
+        )}
       </div>
     );
   }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
-      {/* Whisper-quiet top status line */}
-      <div className="flex shrink-0 items-center justify-between gap-4 px-4 pt-3 pb-1 text-[11px] text-muted-foreground md:px-6">
+      {/* Top status line & legend */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-4 pt-3 pb-1 text-[11px] text-muted-foreground md:px-6">
         <div className="flex min-w-0 items-center gap-2">
           <span className="size-1.5 shrink-0 rounded-full bg-primary" />
           <span className="truncate font-mono text-[11px] text-foreground/90">
@@ -186,27 +249,47 @@ export function RelationshipGraph({
           </span>
         </div>
 
-        <div className="hidden shrink-0 items-center gap-4 xl:flex">
+        <div className="hidden shrink-0 items-center gap-3.5 xl:flex">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="inline-block h-0.5 w-3.5 rounded-full bg-emerald-500" />
+            <span>1st-deg</span>
+          </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="inline-block h-0.5 w-3.5 rounded-full bg-primary" />
-            <span>Active path</span>
+            <span>2nd-deg bridge</span>
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block h-0.5 w-3.5 border-t border-dashed border-primary/70" />
-            <span>Alternate</span>
+            <span className="inline-block h-0.5 w-3.5 border-t border-dashed border-amber-500" />
+            <span>Shared Affinity</span>
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block size-1.5 rounded-full bg-primary" />
-            <span>Replied</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block size-1.5 rounded-full bg-amber-400" />
-            <span>Requested</span>
+            <span className="inline-block size-1.5 rounded-full bg-muted-foreground/50" />
+            <span>Cold</span>
           </span>
         </div>
       </div>
 
-      {/* Seamless full-height SVG canvas */}
+      {/* Large-graph windowing notice banner */}
+      {isTruncated && (
+        <div className="mx-4 mt-1 flex items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/30 px-3 py-1.5 text-[11px] text-muted-foreground md:mx-6">
+          <span>
+            Showing{" "}
+            <strong className="font-mono text-foreground">
+              {visibleNodeCount}
+            </strong>{" "}
+            highest-signal contacts in Graph
+          </span>
+          <button
+            type="button"
+            onClick={onSwitchToDirectory}
+            className="cursor-pointer font-medium text-primary hover:underline"
+          >
+            View all {totalContactsCount.toLocaleString()} in Directory →
+          </button>
+        </div>
+      )}
+
+      {/* Full-height SVG canvas */}
       <div
         className={cn(
           "quiet-scrollbar relative flex min-h-0 flex-1 justify-center overflow-auto px-2 pb-3 md:px-4",
@@ -222,11 +305,11 @@ export function RelationshipGraph({
               : undefined
           }
           className={cn(
-            "w-full min-w-[680px] select-none",
+            "w-full min-w-[700px] select-none",
             viewHeight <= 590 && "h-full max-h-[680px] min-h-[420px]"
           )}
           role="img"
-          aria-label="Interactive LinkedIn relationship graph showing You, 1st-degree bridge contacts, and 2nd-degree target contacts"
+          aria-label="4-tier relationship and shared-affinity graph showing You, 1st-degree connections, 2nd-degree bridges, shared affinity matches, and cold targets"
         >
           <defs>
             <pattern
@@ -256,7 +339,6 @@ export function RelationshipGraph({
             </linearGradient>
           </defs>
 
-          {/* Subtle dot field */}
           <rect
             x="0"
             y="0"
@@ -265,11 +347,11 @@ export function RelationshipGraph({
             fill="url(#bagchase-net-grid)"
           />
 
-          {/* Faint vertical tier hairlines */}
+          {/* Vertical tier hairlines */}
           <line
-            x1={ANCHOR_X + 114}
+            x1={ANCHOR_X + 118}
             y1="40"
-            x2={ANCHOR_X + 114}
+            x2={ANCHOR_X + 118}
             y2={viewHeight - 20}
             stroke="var(--border)"
             strokeWidth="1"
@@ -277,9 +359,9 @@ export function RelationshipGraph({
             opacity="0.4"
           />
           <line
-            x1={BRIDGE_X + 152}
+            x1={BRIDGE_X + 158}
             y1="40"
-            x2={BRIDGE_X + 152}
+            x2={BRIDGE_X + 158}
             y2={viewHeight - 20}
             stroke="var(--border)"
             strokeWidth="1"
@@ -287,7 +369,7 @@ export function RelationshipGraph({
             opacity="0.4"
           />
 
-          {/* Quiet tier column labels */}
+          {/* Column labels */}
           <text
             x={ANCHOR_X}
             y="26"
@@ -312,7 +394,7 @@ export function RelationshipGraph({
             opacity="0.75"
             style={{ fontFamily: "var(--font-mono)" }}
           >
-            1ST-DEGREE BRIDGES · {bridges.length}
+            1ST-DEGREE GRAPH · {visibleBridges.length}
           </text>
           <text
             x={TARGET_X}
@@ -325,7 +407,7 @@ export function RelationshipGraph({
             opacity="0.75"
             style={{ fontFamily: "var(--font-mono)" }}
           >
-            2ND-DEGREE TARGETS · {targets.length}
+            TARGETS &amp; AFFINITIES · {visibleTargets.length}
           </text>
 
           {/* Layer 1: Inactive / alternate edges */}
@@ -343,25 +425,32 @@ export function RelationshipGraph({
                 const y2 = dst.y;
                 const pathD = buildCubicPath(x1, y1, x2, y2);
 
+                const isSharedAffinity = edge.kind === "shared_affinity";
                 const isHoverRelated =
                   hoveredId !== null &&
                   (edge.sourceId === hoveredId || edge.targetId === hoveredId);
                 const isAlternateForSelected =
                   selectedId !== null && edge.targetId === selectedId;
 
-                const stroke = isAlternateForSelected
-                  ? "var(--primary)"
-                  : isHoverRelated
-                    ? "var(--foreground)"
-                    : "var(--muted-foreground)";
+                const stroke = isSharedAffinity
+                  ? "#f59e0b"
+                  : isAlternateForSelected
+                    ? "var(--primary)"
+                    : isHoverRelated
+                      ? "var(--foreground)"
+                      : "var(--muted-foreground)";
 
                 const opacity = isAlternateForSelected
-                  ? 0.42
+                  ? 0.48
                   : isHoverRelated
-                    ? 0.45
+                    ? 0.55
                     : hasSelection
-                      ? 0.14
-                      : 0.3;
+                      ? isSharedAffinity
+                        ? 0.25
+                        : 0.14
+                      : isSharedAffinity
+                        ? 0.52
+                        : 0.3;
 
                 return (
                   <path
@@ -369,9 +458,15 @@ export function RelationshipGraph({
                     d={pathD}
                     fill="none"
                     stroke={stroke}
-                    strokeWidth={isAlternateForSelected ? 1.4 : 1.1}
+                    strokeWidth={
+                      isSharedAffinity || isAlternateForSelected ? 1.4 : 1.1
+                    }
                     strokeDasharray={
-                      isAlternateForSelected ? "4 4" : undefined
+                      isSharedAffinity
+                        ? "5 4"
+                        : isAlternateForSelected
+                          ? "4 4"
+                          : undefined
                     }
                     opacity={opacity}
                     style={{
@@ -382,7 +477,7 @@ export function RelationshipGraph({
               })}
           </g>
 
-          {/* Layer 2: Active warm-intro path edges */}
+          {/* Layer 2: Active warm-path / shared-affinity edges */}
           <g>
             {visibleEdges
               .filter((e) => activeEdgeSet.has(e.id))
@@ -396,13 +491,16 @@ export function RelationshipGraph({
                 const x2 = dst.x - dst.width / 2;
                 const y2 = dst.y;
                 const pathD = buildCubicPath(x1, y1, x2, y2);
+                const isSharedAffinity = edge.kind === "shared_affinity";
+                const midX = (x1 + x2) / 2;
+                const midY = (y1 + y2) / 2;
 
                 return (
                   <g key={edge.id}>
                     <path
                       d={pathD}
                       fill="none"
-                      stroke="var(--primary)"
+                      stroke={isSharedAffinity ? "#f59e0b" : "var(--primary)"}
                       strokeWidth={5.5}
                       strokeLinecap="round"
                       opacity={0.14}
@@ -410,18 +508,58 @@ export function RelationshipGraph({
                     <path
                       d={pathD}
                       fill="none"
-                      stroke="url(#bagchase-emerald-edge)"
+                      stroke={
+                        isSharedAffinity
+                          ? "#f59e0b"
+                          : "url(#bagchase-emerald-edge)"
+                      }
                       strokeWidth={2}
+                      strokeDasharray={isSharedAffinity ? "6 4" : undefined}
                       strokeLinecap="round"
                     />
-                    <circle cx={x1} cy={y1} r="3" fill="var(--primary)" />
-                    <circle cx={x2} cy={y2} r="3" fill="#10b981" />
+                    <circle
+                      cx={x1}
+                      cy={y1}
+                      r="3"
+                      fill={isSharedAffinity ? "#f59e0b" : "var(--primary)"}
+                    />
+                    <circle
+                      cx={x2}
+                      cy={y2}
+                      r="3"
+                      fill={isSharedAffinity ? "#f59e0b" : "#10b981"}
+                    />
+                    {isSharedAffinity && edge.affinityLabel && (
+                      <g transform={`translate(${midX}, ${midY})`}>
+                        <rect
+                          x="-66"
+                          y="-11"
+                          width="132"
+                          height="22"
+                          rx="11"
+                          fill="var(--card)"
+                          stroke="#f59e0b"
+                          strokeWidth="1.15"
+                        />
+                        <text
+                          x="0"
+                          y="3.5"
+                          textAnchor="middle"
+                          fill="#d97706"
+                          fontSize="9.5"
+                          fontWeight="600"
+                          style={{ fontFamily: "var(--font-mono)" }}
+                        >
+                          {truncateText(edge.affinityLabel, 18)}
+                        </text>
+                      </g>
+                    )}
                   </g>
                 );
               })}
           </g>
 
-          {/* Layer 3: Anchor ("You") Node */}
+          {/* Layer 3: Real User Anchor ("You") Node */}
           <g
             transform={`translate(${positioned.anchorNode.x - positioned.anchorNode.width / 2}, ${positioned.anchorNode.y - positioned.anchorNode.height / 2})`}
           >
@@ -452,11 +590,11 @@ export function RelationshipGraph({
               fontWeight="600"
               style={{ fontFamily: "var(--font-mono)" }}
             >
-              {CANDIDATE_NODE.initials}
+              {candidateNode.initials}
             </text>
             <text
               x="47"
-              y="28"
+              y="26"
               fill="var(--foreground)"
               fontSize="12"
               fontWeight="600"
@@ -465,15 +603,26 @@ export function RelationshipGraph({
             </text>
             <text
               x="47"
-              y="43"
+              y="41"
               fill="var(--muted-foreground)"
               fontSize="9.5"
             >
-              {truncateText(CANDIDATE_NODE.name, 14)}
+              {truncateText(candidateNode.name, 14)}
             </text>
+            {candidateNode.affiliationLabels.length > 0 && (
+              <text
+                x="47"
+                y="54"
+                fill="#d97706"
+                fontSize="8.5"
+                style={{ fontFamily: "var(--font-mono)" }}
+              >
+                {truncateText(candidateNode.affiliationLabels.join(" · "), 16)}
+              </text>
+            )}
           </g>
 
-          {/* Layer 4: 1st-degree bridge & 2nd-degree target nodes */}
+          {/* Layer 4: Contact Nodes */}
           {[...positioned.bridgeNodes, ...positioned.targetNodes].map(
             (node) => {
               const contact = node.contact;
@@ -483,34 +632,43 @@ export function RelationshipGraph({
               const isOnPath = activeNodeSet.has(node.id);
               const isHovered = hoveredId === node.id;
               const isDirectFilterMatch = matchingIds.has(node.id);
-
               const dimmed = hasSelection && !isOnPath && !isHovered;
 
+              const tierAccent = getTierAccent(contact.connectionTier);
               const borderStroke = isSelected
-                ? "var(--primary)"
+                ? tierAccent
                 : isOnPath
-                  ? "var(--primary)"
+                  ? tierAccent
                   : isHovered
                     ? "var(--foreground)"
                     : "var(--border)";
 
               const strokeWidth = isSelected ? 1.5 : isOnPath ? 1.25 : 1;
               const strokeOpacity = isSelected
-                ? 0.9
+                ? 0.95
                 : isOnPath
-                  ? 0.6
+                  ? 0.7
                   : isHovered
-                    ? 0.35
+                    ? 0.4
                     : 0.8;
 
               const nodeOpacity = dimmed
-                ? 0.3
+                ? 0.32
                 : !isDirectFilterMatch && !isOnPath
                   ? 0.62
                   : 1;
 
               const statusDotColor = getStatusColor(contact.outreachStatus);
               const cy = node.height / 2;
+              const affinityLabel =
+                contact.connectionTier === "shared_affinity"
+                  ? getPrimaryAffinityLabel(contact)
+                  : null;
+              const displayScore =
+                contact.connectionTier === "shared_affinity" ||
+                contact.connectionTier === "cold"
+                  ? contact.affinityScore
+                  : contact.strength;
 
               return (
                 <g
@@ -527,7 +685,7 @@ export function RelationshipGraph({
                   }}
                   role="button"
                   tabIndex={0}
-                  aria-label={`${contact.name}, ${contact.title} at ${contact.company}, ${contact.degree === 1 ? "1st" : "2nd"} degree`}
+                  aria-label={`${contact.name}, ${contact.title} at ${contact.company}, ${contact.connectionTier}`}
                   style={{
                     cursor: "pointer",
                     opacity: nodeOpacity,
@@ -541,12 +699,11 @@ export function RelationshipGraph({
                       width={node.width + 6}
                       height={node.height + 6}
                       rx="10"
-                      fill="var(--primary)"
-                      opacity={0.12}
+                      fill={tierAccent}
+                      opacity={0.14}
                     />
                   )}
 
-                  {/* Node card surface */}
                   <rect
                     x="0"
                     y="0"
@@ -559,23 +716,30 @@ export function RelationshipGraph({
                     strokeOpacity={strokeOpacity}
                   />
 
+                  {/* Tier left accent bar */}
+                  <rect
+                    x="0"
+                    y="8"
+                    width="3"
+                    height={node.height - 16}
+                    rx="1.5"
+                    fill={tierAccent}
+                    opacity={contact.connectionTier === "cold" ? 0.35 : 0.85}
+                  />
+
                   {/* Initials avatar */}
                   <circle
-                    cx="24"
+                    cx="25"
                     cy={cy}
-                    r="12.5"
-                    fill={isOnPath ? "var(--primary)" : "var(--muted)"}
-                    opacity={isOnPath ? 0.14 : 1}
+                    r="12"
+                    fill={isOnPath ? tierAccent : "var(--muted)"}
+                    opacity={isOnPath ? 0.16 : 1}
                   />
                   <text
-                    x="24"
+                    x="25"
                     y={cy + 3.5}
                     textAnchor="middle"
-                    fill={
-                      isOnPath
-                        ? "var(--primary)"
-                        : "var(--muted-foreground)"
-                    }
+                    fill={isOnPath ? tierAccent : "var(--muted-foreground)"}
                     fontSize="9.5"
                     fontWeight="600"
                     style={{ fontFamily: "var(--font-mono)" }}
@@ -586,7 +750,7 @@ export function RelationshipGraph({
                   {/* Contact name */}
                   <text
                     x="44"
-                    y={cy - 3.5}
+                    y={cy - 4}
                     fill="var(--foreground)"
                     fontSize="11.5"
                     fontWeight="500"
@@ -594,37 +758,37 @@ export function RelationshipGraph({
                     {truncateText(contact.name, 17)}
                   </text>
 
-                  {/* Company · Role subtitle */}
+                  {/* Subtitle: company · affinity or role */}
                   <text
                     x="44"
                     y={cy + 10.5}
-                    fill="var(--muted-foreground)"
+                    fill={
+                      affinityLabel ? "#d97706" : "var(--muted-foreground)"
+                    }
                     fontSize="9.5"
                   >
                     {truncateText(
-                      `${contact.company} · ${contact.roleCategory}`,
-                      22
+                      affinityLabel
+                        ? `${contact.company} · ${affinityLabel}`
+                        : `${contact.company} · ${contact.roleCategory}`,
+                      23
                     )}
                   </text>
 
-                  {/* Strength score */}
+                  {/* Score */}
                   <text
                     x={node.width - 12}
-                    y={cy - 3.5}
+                    y={cy - 4}
                     textAnchor="end"
-                    fill={
-                      isOnPath
-                        ? "var(--primary)"
-                        : "var(--muted-foreground)"
-                    }
+                    fill={isOnPath ? tierAccent : "var(--muted-foreground)"}
                     fontSize="10.5"
                     fontWeight={isOnPath ? "600" : "500"}
                     style={{ fontFamily: "var(--font-mono)" }}
                   >
-                    {contact.strength}
+                    {displayScore}
                   </text>
 
-                  {/* Quiet outreach status dot */}
+                  {/* Status dot */}
                   <circle
                     cx={node.width - 15}
                     cy={cy + 9}

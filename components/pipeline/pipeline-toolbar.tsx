@@ -18,22 +18,28 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import type { RemoteStatus } from "@/lib/dashboard/data";
 import {
+  formatCompK,
   PRIORITY_LEVELS,
   REMOTE_STATUSES,
+  type ConnectionTier,
+  type KanbanStage,
+  type PipelineTrackKey,
   type PriorityLevel,
-} from "@/lib/pipeline/data";
+  type RemoteStatus,
+  type RemoteVerificationStatus,
+} from "@/lib/pipeline/types";
 
 export type GroupByMode = "stage" | "track";
 export type SignalFilter =
   | "top-match"
   | "follow-up"
   | "warm-path"
-  | "replied";
+  | "replied"
+  | "verified-ea";
 
-export const COMP_MIN = 150_000;
-export const COMP_MAX = 350_000;
+export const COMP_MIN = 50_000;
+export const COMP_MAX = 250_000;
 export const COMP_STEP = 5_000;
 
 export interface PipelineFilters {
@@ -42,18 +48,19 @@ export interface PipelineFilters {
   priorities: PriorityLevel[];
   compRange: [number, number] | null;
   signals: SignalFilter[];
+  stages?: KanbanStage[];
+  tracks?: PipelineTrackKey[];
+  tiers?: ConnectionTier[];
+  remoteVerifications?: RemoteVerificationStatus[];
 }
 
 const SIGNAL_OPTIONS: { id: SignalFilter; label: string }[] = [
-  { id: "top-match", label: "90%+ match" },
+  { id: "top-match", label: "90%+ priority" },
   { id: "follow-up", label: "Follow-up due" },
-  { id: "warm-path", label: "Warm path" },
+  { id: "warm-path", label: "Warm / Affinity path" },
   { id: "replied", label: "Gmail replied" },
+  { id: "verified-ea", label: "W-2 + Healthcare" },
 ];
-
-function formatCompK(value: number): string {
-  return `$${Math.round(value / 1000)}k`;
-}
 
 function triggerClass(active: boolean) {
   return cn(
@@ -72,6 +79,7 @@ export function PipelineToolbar({
   searchInputRef,
   onOpenAdd,
   reducedMotion,
+  maxCompBound = COMP_MAX,
 }: {
   filters: PipelineFilters;
   onFiltersChange: (next: PipelineFilters) => void;
@@ -80,15 +88,24 @@ export function PipelineToolbar({
   searchInputRef: RefObject<HTMLInputElement | null>;
   onOpenAdd: () => void;
   reducedMotion: boolean;
+  maxCompBound?: number;
 }) {
+  const effectiveMax = Math.max(COMP_MAX, Math.ceil(maxCompBound / COMP_STEP) * COMP_STEP);
+
   const activeFilterCount =
     filters.remotes.length +
     filters.priorities.length +
     (filters.compRange !== null ? 1 : 0) +
-    filters.signals.length;
+    filters.signals.length +
+    (filters.stages?.length ?? 0) +
+    (filters.tracks?.length ?? 0) +
+    (filters.tiers?.length ?? 0) +
+    (filters.remoteVerifications?.length ?? 0);
 
   const sliderMin = filters.compRange ? filters.compRange[0] : COMP_MIN;
-  const sliderMax = filters.compRange ? filters.compRange[1] : COMP_MAX;
+  const sliderMax = filters.compRange
+    ? Math.min(filters.compRange[1], effectiveMax)
+    : effectiveMax;
 
   function toggleRemote(status: RemoteStatus) {
     const next = filters.remotes.includes(status)
@@ -118,6 +135,10 @@ export function PipelineToolbar({
       priorities: [],
       compRange: null,
       signals: [],
+      stages: [],
+      tracks: [],
+      tiers: [],
+      remoteVerifications: [],
     });
   }
 
@@ -201,7 +222,7 @@ export function PipelineToolbar({
           </DropdownMenuContent>
         </DropdownMenu>
 
-        {/* Comp double-sided slider dropdown */}
+        {/* Comp double-sided slider dropdown (full USD) */}
         <Popover>
           <PopoverTrigger
             className={cn(
@@ -224,14 +245,14 @@ export function PipelineToolbar({
 
             <Slider.Root
               min={COMP_MIN}
-              max={COMP_MAX}
+              max={effectiveMax}
               step={COMP_STEP}
               minStepsBetweenValues={2}
               value={[sliderMin, sliderMax]}
               onValueChange={(next) => {
                 if (Array.isArray(next) && next.length === 2) {
                   const [lo, hi] = next;
-                  const isDefault = lo <= COMP_MIN && hi >= COMP_MAX;
+                  const isDefault = lo <= COMP_MIN && hi >= effectiveMax;
                   onFiltersChange({
                     ...filters,
                     compRange: isDefault ? null : [lo, hi],
@@ -269,7 +290,7 @@ export function PipelineToolbar({
                   Reset
                 </button>
               ) : null}
-              <span>{formatCompK(COMP_MAX)}</span>
+              <span>{formatCompK(effectiveMax)}</span>
             </div>
           </PopoverContent>
         </Popover>
@@ -304,7 +325,7 @@ export function PipelineToolbar({
             <span>{signalLabel}</span>
             <ChevronDownIcon className="size-3 opacity-70" />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="min-w-44">
+          <DropdownMenuContent align="start" className="min-w-48">
             {SIGNAL_OPTIONS.map((opt) => (
               <DropdownMenuCheckboxItem
                 key={opt.id}
@@ -317,6 +338,81 @@ export function PipelineToolbar({
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
+
+        {/* Deep-linked query filter chips (stage, track, tier, remote verification) */}
+        {(filters.stages ?? []).map((st) => (
+          <button
+            key={`stage-${st}`}
+            type="button"
+            onClick={() =>
+              onFiltersChange({
+                ...filters,
+                stages: (filters.stages ?? []).filter((s) => s !== st),
+              })
+            }
+            className={triggerClass(true)}
+            title="Click to remove stage filter"
+          >
+            <span>Stage: {st}</span>
+            <XClose className="size-3 opacity-75" strokeWidth={1.8} />
+          </button>
+        ))}
+
+        {(filters.tracks ?? []).map((tr) => (
+          <button
+            key={`track-${tr}`}
+            type="button"
+            onClick={() =>
+              onFiltersChange({
+                ...filters,
+                tracks: (filters.tracks ?? []).filter((t) => t !== tr),
+              })
+            }
+            className={triggerClass(true)}
+            title="Click to remove track filter"
+          >
+            <span>Track: {tr}</span>
+            <XClose className="size-3 opacity-75" strokeWidth={1.8} />
+          </button>
+        ))}
+
+        {(filters.tiers ?? []).map((tier) => (
+          <button
+            key={`tier-${tier}`}
+            type="button"
+            onClick={() =>
+              onFiltersChange({
+                ...filters,
+                tiers: (filters.tiers ?? []).filter((t) => t !== tier),
+              })
+            }
+            className={triggerClass(true)}
+            title="Click to remove connection tier filter"
+          >
+            <span>Tier: {tier.replace(/_/g, " ")}</span>
+            <XClose className="size-3 opacity-75" strokeWidth={1.8} />
+          </button>
+        ))}
+
+        {(filters.remoteVerifications ?? []).map((rv) => (
+          <button
+            key={`rv-${rv}`}
+            type="button"
+            onClick={() =>
+              onFiltersChange({
+                ...filters,
+                remoteVerifications: (filters.remoteVerifications ?? []).filter(
+                  (v) => v !== rv
+                ),
+              })
+            }
+            className={triggerClass(true)}
+            title="Click to remove work-mode verification filter"
+          >
+            <span>Mode: {rv.replace(/_/g, " ")}</span>
+            <XClose className="size-3 opacity-75" strokeWidth={1.8} />
+          </button>
+        ))}
 
         {activeFilterCount > 0 && (
           <button

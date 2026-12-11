@@ -2,7 +2,7 @@
 
 import { useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { CheckIcon } from "lucide-react";
+import { CheckIcon, Trash2Icon } from "lucide-react";
 import {
   Table,
   TableBody,
@@ -11,38 +11,32 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import {
-  CANONICAL_OPPORTUNITIES,
-  bagchaseHref,
-} from "@/lib/bagchase/canonical";
-import type { DashboardTask } from "@/lib/dashboard/data";
+import type { DashboardTask } from "@/lib/dashboard/types";
 import { cn } from "@/lib/utils";
 
 const DUE_PRESETS = ["Today", "Tomorrow", "Next Mon"] as const;
-type DuePreset = (typeof DUE_PRESETS)[number];
-
-function resolveManualTaskHref(company: string): string {
-  const clean = company.trim();
-  if (!clean) return bagchaseHref.pipeline();
-  const matched = CANONICAL_OPPORTUNITIES.find(
-    (opp) => opp.company.toLowerCase() === clean.toLowerCase()
-  );
-  if (matched) return bagchaseHref.pipeline(matched.id);
-  return bagchaseHref.network({ company: clean });
-}
+export type DuePreset = (typeof DUE_PRESETS)[number];
 
 export function DashboardTasklist({
   tasks,
   adding,
+  pending = false,
   onCancelAdd,
   onToggleTask,
   onAddTask,
+  onDeleteTask,
 }: {
   tasks: DashboardTask[];
   adding: boolean;
+  pending?: boolean;
   onCancelAdd: () => void;
   onToggleTask: (id: string) => void;
-  onAddTask: (task: DashboardTask) => void;
+  onAddTask: (input: {
+    title: string;
+    company: string;
+    duePreset: DuePreset;
+  }) => void;
+  onDeleteTask: (id: string) => void;
 }) {
   const [draftTitle, setDraftTitle] = useState("");
   const [draftCompany, setDraftCompany] = useState("");
@@ -53,6 +47,7 @@ export function DashboardTasklist({
     () =>
       [...tasks].sort((a, b) => {
         if (a.completed !== b.completed) return a.completed ? 1 : -1;
+        if (a.isOverdue !== b.isOverdue) return a.isOverdue ? -1 : 1;
         if (a.dueToday !== b.dueToday) return a.dueToday ? -1 : 1;
         return 0;
       }),
@@ -70,17 +65,10 @@ export function DashboardTasklist({
     e.preventDefault();
     const title = draftTitle.trim();
     if (!title) return;
-    const company = draftCompany.trim();
     onAddTask({
-      id: `task-${Date.now()}`,
       title,
-      company: company || "—",
-      category: "Follow-up",
-      sourceTag: "Manual",
-      dueLabel: draftDue,
-      dueToday: draftDue === "Today",
-      completed: false,
-      targetHref: resolveManualTaskHref(company),
+      company: draftCompany.trim(),
+      duePreset: draftDue,
     });
     resetDraft();
   }
@@ -93,13 +81,14 @@ export function DashboardTasklist({
           <TableHead>Task</TableHead>
           <TableHead className="w-36 pl-4">Company</TableHead>
           <TableHead className="w-24 text-right">Due</TableHead>
+          <TableHead className="w-8 text-right" aria-label="Delete" />
         </TableRow>
       </TableHeader>
       <TableBody className="[&_tr]:border-border/50">
         {adding ? (
           <TableRow className="hover:bg-transparent">
             <TableCell className="px-0 py-3.5" />
-            <TableCell colSpan={3} className="px-0 py-3">
+            <TableCell colSpan={4} className="px-0 py-3">
               <form
                 onSubmit={handleSubmit}
                 className="flex flex-wrap items-center gap-3"
@@ -152,7 +141,7 @@ export function DashboardTasklist({
                 <div className="inline-flex items-center gap-3 border-l border-border/60 pl-3">
                   <button
                     type="submit"
-                    disabled={!draftTitle.trim()}
+                    disabled={!draftTitle.trim() || pending}
                     className="cursor-pointer font-mono text-[11px] font-medium uppercase tracking-wider text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     Add
@@ -173,10 +162,10 @@ export function DashboardTasklist({
         {orderedTasks.length === 0 ? (
           <TableRow className="hover:bg-transparent">
             <TableCell
-              colSpan={4}
+              colSpan={5}
               className="h-24 text-center text-xs text-muted-foreground"
             >
-              No tasks.
+              No open tasks. Follow-up nudges and manual tasks appear here.
             </TableCell>
           </TableRow>
         ) : (
@@ -184,7 +173,7 @@ export function DashboardTasklist({
             <TableRow
               key={task.id}
               className={cn(
-                "hover:bg-muted/25 [&>td]:py-4",
+                "group hover:bg-muted/25 [&>td]:py-4",
                 task.completed && "text-muted-foreground opacity-55"
               )}
             >
@@ -213,7 +202,8 @@ export function DashboardTasklist({
                   href={task.targetHref}
                   className={cn(
                     "block truncate text-left text-foreground/95 transition-colors hover:text-primary",
-                    task.completed && "text-muted-foreground line-through hover:text-foreground"
+                    task.completed &&
+                      "text-muted-foreground line-through hover:text-foreground"
                   )}
                 >
                   {task.title}
@@ -227,12 +217,26 @@ export function DashboardTasklist({
               <TableCell
                 className={cn(
                   "px-0 text-right font-mono text-xs tabular-nums",
-                  !task.completed && task.dueToday
-                    ? "text-primary"
-                    : "text-muted-foreground"
+                  !task.completed && task.isOverdue
+                    ? "text-destructive"
+                    : !task.completed && task.dueToday
+                      ? "text-primary"
+                      : "text-muted-foreground"
                 )}
               >
                 {task.completed ? "Done" : task.dueLabel}
+              </TableCell>
+
+              <TableCell className="px-0 text-right">
+                <button
+                  type="button"
+                  aria-label={`Delete task "${task.title}"`}
+                  title="Delete task"
+                  onClick={() => onDeleteTask(task.id)}
+                  className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/50 opacity-0 transition-all hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                >
+                  <Trash2Icon className="size-3" />
+                </button>
               </TableCell>
             </TableRow>
           ))

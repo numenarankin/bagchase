@@ -1,16 +1,29 @@
+import { Suspense } from "react";
+import type { Metadata } from "next";
+import { connection } from "next/server";
 import { DashboardOverview } from "@/components/dashboard/dashboard-overview";
+import { DashboardSkeleton } from "@/components/dashboard/dashboard-skeleton";
 import { MorningBrief } from "@/components/dashboard/morning-brief";
-import { getDashboardSnapshot } from "@/lib/dashboard/data";
+import { loadDashboardData } from "@/lib/dashboard/queries";
 
-export const metadata = { title: "Dashboard" };
+export const metadata: Metadata = { title: "Dashboard" };
 
-export default function DashboardPage() {
-  const snapshot = getDashboardSnapshot();
+async function DashboardLoader() {
+  await connection();
+  const snapshot = await loadDashboardData();
 
   return (
     <div className="flex flex-1 flex-col gap-6 pb-8">
-      <MorningBrief summary={snapshot.briefSummary} />
+      <MorningBrief brief={snapshot.brief} timezone={snapshot.timezone} />
       <DashboardOverview snapshot={snapshot} />
     </div>
+  );
+}
+
+export default function DashboardPage() {
+  return (
+    <Suspense fallback={<DashboardSkeleton />}>
+      <DashboardLoader />
+    </Suspense>
   );
 }
