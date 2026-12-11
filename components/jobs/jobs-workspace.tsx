@@ -359,7 +359,7 @@ export function JobsWorkspace({
     let pipeline = 0;
     let dismissed = 0;
     for (const job of jobs) {
-      if (job.status === "inbox" && job.priorityScore >= scoreThreshold) {
+      if (job.status === "inbox" && job.fitScore >= scoreThreshold) {
         inbox += 1;
       } else if (job.status === "pipeline") {
         pipeline += 1;
@@ -374,7 +374,7 @@ export function JobsWorkspace({
     const q = search.trim().toLowerCase();
     const list = jobs.filter((job) => {
       if (job.status !== statusTab) return false;
-      if (statusTab === "inbox" && job.priorityScore < scoreThreshold) {
+      if (statusTab === "inbox" && job.fitScore < scoreThreshold) {
         return false;
       }
       if (
@@ -598,6 +598,11 @@ export function JobsWorkspace({
           }
           return Array.from(byId.values());
         });
+        // Ensure newly discovered jobs are immediately visible even if below default threshold
+        const maxReturnedFit = Math.max(...data.jobs.map((j) => j.fitScore));
+        if (maxReturnedFit < scoreThreshold) {
+          setScoreThreshold(Math.max(40, Math.floor(maxReturnedFit / 5) * 5));
+        }
       }
 
       setLatestRun({

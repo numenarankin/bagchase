@@ -382,6 +382,8 @@ export async function runDiscoveryForUser(
     });
   }
 
+  const startedAtMs = Date.now();
+  const softDeadlineMs = startedAtMs + 42_000; // Finish gracefully well under 60s Vercel limits
   const truncated = uniqueCandidates.length > maxJobsToScore;
   const toProcess = uniqueCandidates.slice(0, maxJobsToScore);
 
@@ -389,111 +391,133 @@ export async function runDiscoveryForUser(
   const persistedJobs: DiscoveredJob[] = [];
   let evaluatedCount = 0;
   let matchedCount = 0;
+  let hitTimeBudget = false;
 
-  for (const { candidate, dedupeHash } of toProcess) {
-    try {
-      evaluatedCount += 1;
-      const extracted = await extractEaJobDetails(candidate, userId);
-      const affinity = await computeFourTierAffinity({
-        supabase,
-        userId,
-        company: extracted.company,
-        companyDomain: candidate.companyDomain,
-        description: candidate.description,
-        profileAffiliations: ctx.profileAffiliations,
-      });
-
-      const scored = await scoreAndEmbedJob({
-        supabase,
-        userId,
-        candidate,
-        extracted,
-        affinity,
-        searchConfig,
-        memoryRules: ctx.memoryRules,
-        dealbreakers: ctx.dealbreakers,
-        resumeVariants: ctx.resumeVariants,
-      });
-
-      const insertPayload: Record<string, unknown> = {
-        user_id: userId,
-        canonical_url: candidate.canonicalUrl,
-        dedupe_hash: dedupeHash,
-        apply_url: candidate.applyUrl,
-        external_job_id: candidate.externalJobId ?? null,
-        source_kind: candidate.sourceKind,
-        discovery_channel: candidate.discoveryChannel,
-        source: candidate.source,
-        title: extracted.title,
-        company: extracted.company,
-        company_domain: candidate.companyDomain,
-        company_stage: extracted.companyStage ?? null,
-        remote_status: extracted.remoteStatus,
-        remote_verification: extracted.remoteVerification,
-        employment_type: extracted.employmentType,
-        healthcare_status: extracted.healthcareStatus,
-        employer_kind: extracted.employerKind,
-        location: extracted.location,
-        salary_min_usd: extracted.salaryMinUsd ?? null,
-        salary_max_usd: extracted.salaryMaxUsd ?? null,
-        comp_raw_text: extracted.compRawText ?? null,
-        benefits_summary: extracted.benefitsSummary ?? null,
-        status: "inbox",
-        is_expired: false,
-        fit_score: scored.fitScore,
-        conversion_score: scored.conversionScore,
-        priority_score: scored.priorityScore,
-        match_breakdown: scored.matchBreakdown,
-        score_explanations: scored.scoreExplanations,
-        best_connection_tier: affinity.bestConnectionTier,
-        connection_summary: affinity.connectionSummary,
-        scored_config_version: searchConfig.configVersion,
-        recommended_resume_variant_id: scored.recommendedResumeVariantId,
-        agent_summary: scored.agentSummary,
-        agent_rationale: scored.agentRationale,
-        match_strengths: scored.matchStrengths,
-        match_gaps: scored.matchGaps,
-        description: candidate.description.slice(0, 14_000),
-        responsibilities: extracted.responsibilities,
-        requirements: extracted.requirements,
-        skills: extracted.skills,
-        exa_document_id: candidate.exaDocumentId ?? null,
-        exa_published_date: candidate.publishedAt ?? null,
-        scan_run_id: runId,
-      };
-
-      if (scored.embeddingLiteral) {
-        insertPayload.embedding = scored.embeddingLiteral;
-      }
-
-      const { data: inserted, error: insertErr } = await supabase
-        .from("discovered_jobs")
-        .upsert(insertPayload, { onConflict: "user_id,canonical_url" })
-        .select("*")
-        .single();
-
-      if (!insertErr && inserted) {
-        const dto = mapDbRowToDiscoveredJob(inserted as Record<string, unknown>, {
-          resumeNameById,
-        });
-        persistedJobs.push(dto);
-        if (scored.priorityScore >= searchConfig.matchScoreThreshold) {
-          matchedCount += 1;
-        }
-      }
-    } catch (err) {
-      warnings.push(
-        `Scoring failed for ${candidate.company}: ${
-          err instanceof Error ? err.message : "unknown error"
-        }`
-      );
+  const CONCURRENCY = 6;
+  for (let offset = 0; offset < toProcess.length; offset += CONCURRENCY) {
+    if (offset > 0 && Date.now() >= softDeadlineMs) {
+      hitTimeBudget = true;
+      break;
     }
+
+    const batch = toProcess.slice(offset, offset + CONCURRENCY);
+    await Promise.all(
+      batch.map(async ({ candidate, dedupeHash }) => {
+        try {
+          evaluatedCount += 1;
+          const extracted = await extractEaJobDetails(candidate, userId);
+
+          // Guard against degenerate 1-char/punctuation extracted titles (e.g. ",")
+          const cleanTitle =
+            extracted.title && /[a-z0-9]{2,}/i.test(extracted.title)
+              ? extracted.title
+              : candidate.title && /[a-z0-9]{2,}/i.test(candidate.title)
+                ? candidate.title
+                : "Executive Assistant";
+          extracted.title = cleanTitle;
+
+          const affinity = await computeFourTierAffinity({
+            supabase,
+            userId,
+            company: extracted.company,
+            companyDomain: candidate.companyDomain,
+            description: candidate.description,
+            profileAffiliations: ctx.profileAffiliations,
+          });
+
+          const scored = await scoreAndEmbedJob({
+            supabase,
+            userId,
+            candidate,
+            extracted,
+            affinity,
+            searchConfig,
+            memoryRules: ctx.memoryRules,
+            dealbreakers: ctx.dealbreakers,
+            resumeVariants: ctx.resumeVariants,
+          });
+
+          const insertPayload: Record<string, unknown> = {
+            user_id: userId,
+            canonical_url: candidate.canonicalUrl,
+            dedupe_hash: dedupeHash,
+            apply_url: candidate.applyUrl,
+            external_job_id: candidate.externalJobId ?? null,
+            source_kind: candidate.sourceKind,
+            discovery_channel: candidate.discoveryChannel,
+            source: candidate.source,
+            title: extracted.title,
+            company: extracted.company,
+            company_domain: candidate.companyDomain,
+            company_stage: extracted.companyStage ?? null,
+            remote_status: extracted.remoteStatus,
+            remote_verification: extracted.remoteVerification,
+            employment_type: extracted.employmentType,
+            healthcare_status: extracted.healthcareStatus,
+            employer_kind: extracted.employerKind,
+            location: extracted.location,
+            salary_min_usd: extracted.salaryMinUsd ?? null,
+            salary_max_usd: extracted.salaryMaxUsd ?? null,
+            comp_raw_text: extracted.compRawText ?? null,
+            benefits_summary: extracted.benefitsSummary ?? null,
+            status: "inbox",
+            is_expired: false,
+            fit_score: scored.fitScore,
+            conversion_score: scored.conversionScore,
+            priority_score: scored.priorityScore,
+            match_breakdown: scored.matchBreakdown,
+            score_explanations: scored.scoreExplanations,
+            best_connection_tier: affinity.bestConnectionTier,
+            connection_summary: affinity.connectionSummary,
+            scored_config_version: searchConfig.configVersion,
+            recommended_resume_variant_id: scored.recommendedResumeVariantId,
+            agent_summary: scored.agentSummary,
+            agent_rationale: scored.agentRationale,
+            match_strengths: scored.matchStrengths,
+            match_gaps: scored.matchGaps,
+            description: candidate.description.slice(0, 14_000),
+            responsibilities: extracted.responsibilities,
+            requirements: extracted.requirements,
+            skills: extracted.skills,
+            exa_document_id: candidate.exaDocumentId ?? null,
+            exa_published_date: candidate.publishedAt ?? null,
+            scan_run_id: runId,
+          };
+
+          if (scored.embeddingLiteral) {
+            insertPayload.embedding = scored.embeddingLiteral;
+          }
+
+          const { data: inserted, error: insertErr } = await supabase
+            .from("discovered_jobs")
+            .upsert(insertPayload, { onConflict: "user_id,canonical_url" })
+            .select("*")
+            .single();
+
+          if (!insertErr && inserted) {
+            const dto = mapDbRowToDiscoveredJob(inserted as Record<string, unknown>, {
+              resumeNameById,
+            });
+            persistedJobs.push(dto);
+            if (scored.fitScore >= searchConfig.matchScoreThreshold) {
+              matchedCount += 1;
+            }
+          }
+        } catch (err) {
+          warnings.push(
+            `Scoring failed for ${candidate.company}: ${
+              err instanceof Error ? err.message : "unknown error"
+            }`
+          );
+        }
+      })
+    );
   }
 
   const finalStatus: "completed" | "partial" | "failed" =
     channelFailures > 0 && persistedJobs.length === 0 && rawCandidates.length === 0
       ? "failed"
-      : truncated || channelFailures > 0
+      : truncated || hitTimeBudget || channelFailures > 0
         ? "partial"
         : "completed";
 
